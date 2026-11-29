@@ -45,12 +45,14 @@ private:
         , max_padding_size_(max_padding_size)
         , verify_(verify)
         , content_ecb(
-              [this]() {
+              [this]()
+              {
                   return std::make_unique<AES_ECB>(content_master_key_.data(),
                                                    content_master_key_.size());
               })
         , padding_ecb(
-              [this]() {
+              [this]()
+              {
                   return std::make_unique<AES_ECB>(padding_master_key_.data(),
                                                    padding_master_key_.size());
               })
