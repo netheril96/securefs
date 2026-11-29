@@ -68,68 +68,65 @@ struct StrongType
 
     // Arithmetic operators
     template <typename U = T>
-    auto operator+(const StrongType& other) const -> decltype(std::declval<U>() + std::declval<U>(),
-                                                              StrongType(std::declval<U>()))
+    auto operator+(const StrongType& other) const
+        -> decltype(std::declval<U>() + std::declval<U>(), StrongType(std::declval<U>()))
     {
         return StrongType(value + other.value);
     }
 
     template <typename U = T>
-    auto operator-(const StrongType& other) const -> decltype(std::declval<U>() - std::declval<U>(),
-                                                              StrongType(std::declval<U>()))
+    auto operator-(const StrongType& other) const
+        -> decltype(std::declval<U>() - std::declval<U>(), StrongType(std::declval<U>()))
     {
         return StrongType(value - other.value);
     }
 
     template <typename U = T>
-    auto operator*(const StrongType& other) const -> decltype(std::declval<U>() * std::declval<U>(),
-                                                              StrongType(std::declval<U>()))
+    auto operator*(const StrongType& other) const
+        -> decltype(std::declval<U>() * std::declval<U>(), StrongType(std::declval<U>()))
     {
         return StrongType(value * other.value);
     }
 
     template <typename U = T>
-    auto operator/(const StrongType& other) const -> decltype(std::declval<U>() / std::declval<U>(),
-                                                              StrongType(std::declval<U>()))
+    auto operator/(const StrongType& other) const
+        -> decltype(std::declval<U>() / std::declval<U>(), StrongType(std::declval<U>()))
     {
         return StrongType(value / other.value);
     }
 
     // Comparison operators
     template <typename U = T>
-    auto operator<(const StrongType& other) const -> decltype(std::declval<U>() < std::declval<U>(),
-                                                              bool())
+    auto operator<(const StrongType& other) const
+        -> decltype(std::declval<U>() < std::declval<U>(), bool())
     {
         return value < other.value;
     }
 
     template <typename U = T>
-    auto operator>(const StrongType& other) const -> decltype(std::declval<U>() > std::declval<U>(),
-                                                              bool())
+    auto operator>(const StrongType& other) const
+        -> decltype(std::declval<U>() > std::declval<U>(), bool())
     {
         return value > other.value;
     }
 
     template <typename U = T>
-    auto operator==(const StrongType& other) const -> decltype(std::declval<U>()
-                                                                   == std::declval<U>(),
-                                                               bool())
+    auto operator==(const StrongType& other) const
+        -> decltype(std::declval<U>() == std::declval<U>(), bool())
     {
         return value == other.value;
     }
 
     template <typename U = T>
-    auto operator<=(const StrongType& other) const -> decltype(std::declval<U>()
-                                                                   <= std::declval<U>(),
-                                                               bool())
+    auto operator<=(const StrongType& other) const
+        -> decltype(std::declval<U>() <= std::declval<U>(), bool())
     {
         return value <= other.value;
     }
 
     template <typename U = T>
-    auto operator>=(const StrongType& other) const -> decltype(std::declval<U>()
-                                                                   >= std::declval<U>(),
-                                                               bool())
+    auto operator>=(const StrongType& other) const
+        -> decltype(std::declval<U>() >= std::declval<U>(), bool())
     {
         return value >= other.value;
     }

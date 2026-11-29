@@ -149,7 +149,8 @@ namespace
         explicit AESSIVBasedNameTranslator(const key_type& name_master_key)
             : name_master_key_(name_master_key)
             , name_aes_siv_(
-                  [this]() {
+                  [this]()
+                  {
                       return std::make_unique<AES_SIV>(name_master_key_.data(),
                                                        name_master_key_.size());
                   })
