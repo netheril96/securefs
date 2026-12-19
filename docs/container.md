@@ -68,6 +68,51 @@ The helper script [`scripts/podman-build.sh`](../scripts/podman-build.sh) automa
 
 ---
 
+## Local Iterative Development with Podman (`Containerfile.dev`)
+
+While [`Containerfile`](../Containerfile) builds a static LTO release binary on Alpine, [`Containerfile.dev`](../Containerfile.dev) is designed for fast local edit–compile–test loops with Podman:
+
+- **Base image**: `debian:trixie-slim` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-format`, `clang-tidy`, `cmake-format`, `libfuse-dev`, `fuse3`, and `python3-xattr`.
+- **Two stages**:
+  - `format`: Minimal image with `clang-format`, `cmake-format`, and the UID `1000` `dev` user (no vcpkg build). Used by both `./scripts/podman-dev.sh format` and the `format-all-sources` GitHub Actions job so local formatting matches CI quickly.
+  - `dev`: Extends `format` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-tidy`, `libfuse-dev`, `fuse3`, `python3-xattr`, and pre-installed `vcpkg.json` dependencies in `/opt/vcpkg_installed` (`x64-linux-asan` on `amd64`, `arm64-linux` on `arm64`), without copying the repository source tree.
+- **Persistent container & UID mapping**: [`scripts/podman-dev.sh`](../scripts/podman-dev.sh) runs a long-lived `securefs-dev` container with `--userns=keep-id:uid=1000,gid=1000` (mapping any host UID/GID cleanly to the container's `dev` user at UID `1000`), `--device /dev/fuse`, `--cap-add SYS_ADMIN`, `--cap-add SYS_PTRACE`, and named volumes for `ccache` and `vcpkg`.
+- **Fast incremental builds**: [`CMakePresets.json`](../CMakePresets.json) configures Ninja + Clang + `lld` + `ccache` with `VCPKG_MANIFEST_INSTALL=OFF` against `/opt/vcpkg_installed` and writes build artifacts into `./build-dev/<preset>/`.
+
+### Quick Start with `scripts/podman-dev.sh`
+
+```bash
+# Build the dev image once (only needs rebuilding when Containerfile.dev or vcpkg.json changes)
+./scripts/podman-dev.sh build
+
+# Configure, build, and run unit + FUSE integration tests (default preset: dev-debug-asan on x86_64)
+./scripts/podman-dev.sh test
+
+# Fast unit tests only
+./scripts/podman-dev.sh test-unit
+
+# Run non-LTO Release build and tests
+./scripts/podman-dev.sh test dev-release
+
+# Format C++/proto/CMake files using the exact same 'format' image as CI
+./scripts/podman-dev.sh format
+
+# Run any command or open a shell inside the persistent container
+./scripts/podman-dev.sh exec ninja -C build-dev/debug-asan
+./scripts/podman-dev.sh shell
+
+# Stop and remove the container (preserves build-dev/ and named cache volumes)
+./scripts/podman-dev.sh down
+```
+
+If you modify `vcpkg.json`, either rebuild the image (`./scripts/podman-dev.sh build`) or update `/opt/vcpkg_installed` inside the running container:
+```bash
+./scripts/podman-dev.sh exec bash -c \
+  'vcpkg install --x-manifest-root=. --x-install-root=/opt/vcpkg_installed ${VCPKG_OVERLAY_TRIPLETS:+--overlay-triplets="$VCPKG_OVERLAY_TRIPLETS"} --triplet="$VCPKG_DEFAULT_TRIPLET" --host-triplet="$VCPKG_DEFAULT_HOST_TRIPLET"'
+```
+
+---
+
 ## Direct Podman and Docker Commands
 
 If you prefer using container commands directly:
