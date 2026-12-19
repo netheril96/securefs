@@ -3,14 +3,20 @@
 #include "mystring.h"
 #include "myutils.h"
 #include "platform.h"
+#include "test_common.h"
 #include <doctest/doctest.h>
 
 #include <cryptopp/base32.h>
 #include <uni_algo/all.h>
 
 #include <array>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 TEST_CASE("Test endian")
@@ -434,5 +440,270 @@ TEST_CASE("string comparison functions")
                 }
             }
         }
+    }
+}
+
+TEST_CASE("PODArray byte sizing for multi-byte and single-byte element types")
+{
+    using namespace securefs;
+
+    SUBCASE("PODArray<uint32_t, 4>")
+    {
+        const PODArray<uint32_t, 4> zeros;
+        for (size_t i = 0; i < zeros.size(); ++i)
+        {
+            CHECK(zeros.data()[i] == 0u);
+        }
+
+        const PODArray<uint32_t, 4> filled(0x12345678u);
+        for (size_t i = 0; i < filled.size(); ++i)
+        {
+            CHECK(filled.data()[i] == 0x12345678u);
+        }
+
+        const uint32_t raw[4] = {0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+        const PODArray<uint32_t, 4> orig(raw, 4);
+        CHECK_THROWS_AS((PODArray<uint32_t, 4>(raw, 3)), std::runtime_error);
+        CHECK_THROWS_AS((PODArray<uint32_t, 4>(raw, 5)), std::runtime_error);
+
+        // Copy constructor must copy all 16 bytes, not just 4 bytes.
+        const PODArray<uint32_t, 4> copied(orig);
+        for (size_t i = 0; i < 4; ++i)
+        {
+            CHECK(copied.data()[i] == raw[i]);
+        }
+        CHECK(copied == orig);
+        CHECK_FALSE(copied != orig);
+
+        // Copy assignment and self-assignment.
+        PODArray<uint32_t, 4> assigned;
+        assigned = orig;
+        for (size_t i = 0; i < 4; ++i)
+        {
+            CHECK(assigned.data()[i] == raw[i]);
+        }
+        CHECK(assigned == orig);
+
+        const PODArray<uint32_t, 4>* self_ptr = &assigned;
+        assigned = *self_ptr;
+        for (size_t i = 0; i < 4; ++i)
+        {
+            CHECK(assigned.data()[i] == raw[i]);
+        }
+
+        // operator== / operator!= must inspect elements beyond byte offset Size (indices 1..3).
+        for (size_t idx = 0; idx < 4; ++idx)
+        {
+            PODArray<uint32_t, 4> mutated(orig);
+            mutated.data()[idx] ^= 0x80000000u;
+            CHECK(mutated != orig);
+            CHECK_FALSE(mutated == orig);
+        }
+    }
+
+    SUBCASE("PODArray<byte, 16>")
+    {
+        const PODArray<byte, 16> zeros;
+        CHECK(is_all_zeros(zeros.data(), zeros.size()));
+
+        const PODArray<byte, 16> filled(0xA5);
+        CHECK(is_all_equal(filled.data(), filled.data() + filled.size(), byte{0xA5}));
+
+        std::array<byte, 16> raw{};
+        for (size_t i = 0; i < raw.size(); ++i)
+        {
+            raw[i] = static_cast<byte>(i + 1);
+        }
+        const PODArray<byte, 16> a(raw.data(), raw.size());
+        PODArray<byte, 16> b(a);
+        CHECK(a == b);
+        b.data()[15] ^= 1;
+        CHECK(a != b);
+        b = a;
+        CHECK(a == b);
+    }
+}
+
+TEST_CASE("checked_cast boundaries and error messages")
+{
+    using namespace securefs;
+
+    CHECK(checked_cast<size_t>(0) == 0u);
+    CHECK(checked_cast<size_t>(1) == 1u);
+    CHECK(checked_cast<size_t>(std::numeric_limits<int>::max())
+          == static_cast<size_t>(std::numeric_limits<int>::max()));
+    CHECK_THROWS_AS(checked_cast<size_t>(-1), std::range_error);
+    CHECK_THROWS_AS(checked_cast<size_t>(std::numeric_limits<int>::min()), std::range_error);
+
+    CHECK(checked_cast<int>(size_t{0}) == 0);
+    CHECK(checked_cast<int>(size_t{1}) == 1);
+    const size_t max_int = static_cast<size_t>(std::numeric_limits<int>::max());
+    CHECK(checked_cast<int>(max_int) == std::numeric_limits<int>::max());
+
+    for (const size_t bad_val : {max_int + 1, std::numeric_limits<size_t>::max()})
+    {
+        bool threw = false;
+        try
+        {
+            (void)checked_cast<int>(bad_val);
+        }
+        catch (const std::range_error& ex)
+        {
+            threw = true;
+            const std::string msg = ex.what();
+            CHECK(msg.find("negative int") == std::string::npos);
+            CHECK(msg.find("int") != std::string::npos);
+            CHECK((msg.find("Overflow") != std::string::npos
+                   || msg.find("overflow") != std::string::npos));
+        }
+        CHECK(threw);
+    }
+}
+
+TEST_CASE("find_all_ids traverses nested directories and validates .meta files")
+{
+    using namespace securefs;
+
+    SUBCASE("empty directory")
+    {
+        testing::TempDir tmp("find_ids_empty_");
+        CHECK(find_all_ids(tmp.path()).empty());
+    }
+
+    SUBCASE("valid nested .meta files and ignored non-meta files")
+    {
+        testing::TempDir tmp("find_ids_valid_");
+        auto os = tmp.os_service();
+
+        id_type id1, id2, id3;
+        for (size_t i = 0; i < id_type::size(); ++i)
+        {
+            id1.data()[i] = static_cast<byte>(i);
+            id2.data()[i] = static_cast<byte>(0x10 + i);
+            id3.data()[i] = static_cast<byte>(0x80 + i);
+        }
+        const std::string hex1 = hexify(id1);
+        const std::string hex2 = hexify(id2);
+        const std::string hex3 = hexify(id3);
+
+        // 1-level directory layout (like v2/v3/v4): <2-hex>/<62-hex>.meta
+        os->ensure_directory(hex1.substr(0, 2), 0755);
+        os->open_file_stream(
+              hex1.substr(0, 2) + "/" + hex1.substr(2) + ".meta", O_WRONLY | O_CREAT, 0644)
+            ->close();
+        // Matching data file without .meta extension must be ignored.
+        os->open_file_stream(hex1.substr(0, 2) + "/" + hex1.substr(2), O_WRONLY | O_CREAT, 0644)
+            ->close();
+
+        // 2-level directory layout (like v1): <2-hex>/<2-hex>/<60-hex>.meta
+        os->ensure_directory(hex2.substr(0, 2), 0755);
+        os->ensure_directory(hex2.substr(0, 2) + "/" + hex2.substr(2, 2), 0755);
+        os->open_file_stream(hex2.substr(0, 2) + "/" + hex2.substr(2, 2) + "/" + hex2.substr(4)
+                                 + ".meta",
+                             O_WRONLY | O_CREAT,
+                             0644)
+            ->close();
+
+        // Flat layout with uppercase .META extension (EndsWithIgnoreCase)
+        os->open_file_stream(hex3 + ".META", O_WRONLY | O_CREAT, 0644)->close();
+
+        // Unrelated files must be ignored.
+        os->open_file_stream(".securefs.json", O_WRONLY | O_CREAT, 0644)->close();
+        os->open_file_stream("readme.txt", O_WRONLY | O_CREAT, 0644)->close();
+
+        const auto found = find_all_ids(tmp.path());
+        CHECK(found.size() == 3);
+        CHECK(found.count(id1) == 1);
+        CHECK(found.count(id2) == 1);
+        CHECK(found.count(id3) == 1);
+    }
+
+    SUBCASE("invalid .meta filename throws")
+    {
+        testing::TempDir tmp("find_ids_invalid_");
+        auto os = tmp.os_service();
+        os->open_file_stream("not_a_valid_id.meta", O_WRONLY | O_CREAT, 0644)->close();
+        CHECK_THROWS_AS(find_all_ids(tmp.path()), std::runtime_error);
+    }
+}
+
+TEST_CASE("myutils bit/hash/key helpers")
+{
+    using namespace securefs;
+
+    SUBCASE("popcount")
+    {
+        CHECK(popcount(nullptr, 0) == 0);
+        const byte zeros[4] = {0, 0, 0, 0};
+        CHECK(popcount(zeros, sizeof(zeros)) == 0);
+        const byte ones[4] = {0xff, 0xff, 0xff, 0xff};
+        CHECK(popcount(ones, sizeof(ones)) == 32);
+        const byte mixed[4] = {0xAA, 0x55, 0x01, 0x80};
+        CHECK(popcount(mixed, sizeof(mixed)) == 10);
+    }
+
+    SUBCASE("to_inode_number and id_hash")
+    {
+        const id_type zero_id;
+        CHECK(to_inode_number(zero_id) == ~uint64_t{0});
+
+        id_type id_one;
+        id_one.data()[0] = 1;
+        CHECK(to_inode_number(id_one) == ~uint64_t{1});
+
+        id_type id_a, id_b;
+        for (size_t i = 0; i < id_type::size(); ++i)
+        {
+            id_a.data()[i] = static_cast<byte>(i);
+            id_b.data()[i] = static_cast<byte>(i);
+        }
+        id_b.data()[id_type::size() - 1] ^= 0x01;
+
+        id_hash hasher;
+        size_t expected_a = 0;
+        std::memcpy(&expected_a, id_a.data() + (id_type::size() - sizeof(size_t)), sizeof(size_t));
+        CHECK(hasher(id_a) == expected_a);
+        CHECK(hasher(id_a) != hasher(id_b));
+
+        std::unordered_set<id_type, id_hash> id_set;
+        id_set.insert(zero_id);
+        id_set.insert(id_a);
+        id_set.insert(id_b);
+        CHECK(id_set.size() == 3);
+    }
+
+    SUBCASE("is_all_zeros and is_all_equal")
+    {
+        const byte buf[4] = {0, 0, 0, 0};
+        CHECK(is_all_zeros(nullptr, 0));
+        CHECK(is_all_zeros(buf, sizeof(buf)));
+
+        const byte nz_start[3] = {1, 0, 0};
+        const byte nz_mid[3] = {0, 2, 0};
+        const byte nz_end[3] = {0, 0, 3};
+        CHECK_FALSE(is_all_zeros(nz_start, sizeof(nz_start)));
+        CHECK_FALSE(is_all_zeros(nz_mid, sizeof(nz_mid)));
+        CHECK_FALSE(is_all_zeros(nz_end, sizeof(nz_end)));
+
+        const int empty_arr[1] = {42};
+        CHECK(is_all_equal(empty_arr, empty_arr, 99));
+        const int eq_arr[3] = {7, 7, 7};
+        CHECK(is_all_equal(eq_arr, eq_arr + 3, 7));
+        CHECK_FALSE(is_all_equal(eq_arr, eq_arr + 3, 8));
+        const int diff_arr[3] = {7, 8, 7};
+        CHECK_FALSE(is_all_equal(diff_arr, diff_arr + 3, 7));
+    }
+
+    SUBCASE("warn_if_key_not_random does not throw")
+    {
+        const key_type zero_key;
+        const key_type ones_key(0xff);
+        key_type random_key;
+        generate_random(random_key.data(), random_key.size());
+
+        warn_if_key_not_random(zero_key, __FILE__, __LINE__);
+        warn_if_key_not_random(ones_key, __FILE__, __LINE__);
+        warn_if_key_not_random(random_key, __FILE__, __LINE__);
+        warn_if_key_not_random(zero_key.data(), zero_key.size(), __FILE__, __LINE__);
     }
 }
