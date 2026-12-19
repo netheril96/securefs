@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.12 FATAL_ERROR)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT CMAKE_CXX_STANDARD)
@@ -19,6 +19,10 @@ option(SECUREFS_LINK_PROFILER "Enable linking with gperftools profiler" OFF)
 option(SECUREFS_ENABLE_MIMALLOC "Enable linking with mimalloc." OFF)
 option(SECUREFS_ENABLE_JEMALLOC "Enable linking with jemalloc." OFF)
 option(SECUREFS_ADDRESS_SANITIZE "Enable address sanitizer" OFF)
+option(SECUREFS_WERROR "Treat compiler warnings as errors" OFF)
+if(POLICY CMP0092)
+    cmake_policy(SET CMP0092 NEW)
+endif()
 project(securefs)
 enable_testing()
 
@@ -74,10 +78,27 @@ endif()
 
 include_directories(BEFORE sources)
 
-file(GLOB SOURCES sources/*.cpp sources/*.h
+file(GLOB SOURCES CONFIGURE_DEPENDS sources/*.cpp sources/*.h
      ${SECUREFS_GENERATED_DIR}/git-version.cpp)
-file(GLOB TEST_SOURCES test/*.h test/*.cpp)
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS test/*.h test/*.cpp)
 add_library(securefs-static STATIC ${SOURCES})
+
+function(securefs_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /wd4100)
+        if(SECUREFS_WERROR)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra
+                                                 -Wno-unused-parameter)
+        if(SECUREFS_WERROR)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+endfunction()
+
+securefs_apply_warnings(securefs-static)
 
 # Add generated headers directory for is_fuse_t.h to securefs-static's include
 # directories
@@ -90,6 +111,7 @@ else()
     add_executable(securefs main.cpp)
 endif()
 target_link_libraries(securefs PRIVATE securefs-static)
+securefs_apply_warnings(securefs)
 
 find_package(Threads REQUIRED)
 target_link_libraries(securefs-static PUBLIC Threads::Threads)
@@ -113,7 +135,7 @@ target_link_libraries(
 add_library(securefs-proto OBJECT protos/params.proto)
 target_link_libraries(securefs-proto PUBLIC protobuf::libprotobuf)
 set(PROTO_BINARY_DIR "${SECUREFS_GENERATED_DIR}")
-target_include_directories(securefs-proto
+target_include_directories(securefs-proto SYSTEM
                            PUBLIC "$<BUILD_INTERFACE:${PROTO_BINARY_DIR}>")
 protobuf_generate(TARGET securefs-proto IMPORT_DIRS "protos" PROTOC_OUT_DIR
                   "${PROTO_BINARY_DIR}")
@@ -205,6 +227,7 @@ endif()
 
 if(SECUREFS_ENABLE_UNIT_TEST)
     add_executable(securefs_test ${TEST_SOURCES})
+    securefs_apply_warnings(securefs_test)
     find_package(doctest CONFIG REQUIRED)
     target_link_libraries(securefs_test PRIVATE doctest::doctest
                                                 securefs-static)

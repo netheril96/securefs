@@ -24,7 +24,8 @@
                 "VCPKG_TARGET_TRIPLET": "$env{VCPKG_DEFAULT_TRIPLET}",
                 "VCPKG_HOST_TRIPLET": "$env{VCPKG_DEFAULT_HOST_TRIPLET}",
                 "SECUREFS_ENABLE_UNIT_TEST": "ON",
-                "SECUREFS_ENABLE_INTEGRATION_TEST": "ON"
+                "SECUREFS_ENABLE_INTEGRATION_TEST": "ON",
+                "SECUREFS_WERROR": "ON"
             }
         },
         {
