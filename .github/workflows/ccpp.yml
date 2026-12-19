@@ -21,8 +21,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Build formatting image
-        run: ./scripts/podman-dev.sh build-format
       - name: Format all sources
         run: ./scripts/podman-dev.sh format
       - name: Create PR to update sources

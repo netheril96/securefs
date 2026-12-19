@@ -76,16 +76,17 @@ While [`Containerfile`](../Containerfile) builds a static LTO release binary on 
 - **Two stages**:
   - `format`: Minimal image with `clang-format`, `cmake-format`, and the UID `1000` `dev` user (no vcpkg build). Used by both `./scripts/podman-dev.sh format` and the `format-all-sources` GitHub Actions job so local formatting matches CI quickly.
   - `dev`: Extends `format` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-tidy`, `libfuse-dev`, `fuse3`, `python3-xattr`, and pre-installed `vcpkg.json` dependencies in `/opt/vcpkg_installed` (`x64-linux-asan` on `amd64`, `arm64-linux` on `arm64`), without copying the repository source tree.
+- **Prebuilt GHCR images**: Multi-arch (`amd64` + `arm64`) images are built and published weekly (Mondays at 07:41 UTC) and whenever `Containerfile.dev`, `vcpkg.json`, or `overlay_triplets/x64-linux-asan.cmake` changes by [`.github/workflows/dev-container.yml`](../.github/workflows/dev-container.yml):
+  - `ghcr.io/netheril96/securefs-dev:latest` — full `dev` image (also published as `:sha-<short>`)
+  - `ghcr.io/netheril96/securefs-dev:format` — minimal `format` image
 - **Persistent container & UID mapping**: [`scripts/podman-dev.sh`](../scripts/podman-dev.sh) runs a long-lived `securefs-dev` container with `--userns=keep-id:uid=1000,gid=1000` (mapping any host UID/GID cleanly to the container's `dev` user at UID `1000`), `--device /dev/fuse`, `--cap-add SYS_ADMIN`, `--cap-add SYS_PTRACE`, and named volumes for `ccache` and `vcpkg`.
 - **Fast incremental builds**: [`CMakePresets.json`](../CMakePresets.json) configures Ninja + Clang + `lld` + `ccache` with `VCPKG_MANIFEST_INSTALL=OFF` against `/opt/vcpkg_installed` and writes build artifacts into `./build-dev/<preset>/`.
 
 ### Quick Start with `scripts/podman-dev.sh`
 
 ```bash
-# Build the dev image once (only needs rebuilding when Containerfile.dev or vcpkg.json changes)
-./scripts/podman-dev.sh build
-
 # Configure, build, and run unit + FUSE integration tests (default preset: dev-debug-asan on x86_64)
+# Automatically pulls ghcr.io/netheril96/securefs-dev:latest (falls back to local build if unavailable)
 ./scripts/podman-dev.sh test
 
 # Fast unit tests only
@@ -101,9 +102,17 @@ While [`Containerfile`](../Containerfile) builds a static LTO release binary on 
 ./scripts/podman-dev.sh exec ninja -C build-dev/debug-asan
 ./scripts/podman-dev.sh shell
 
+# Refresh the prebuilt dev image from GHCR
+./scripts/podman-dev.sh pull
+
 # Stop and remove the container (preserves build-dev/ and named cache volumes)
 ./scripts/podman-dev.sh down
+
+# Build the dev image locally instead of pulling from GHCR
+./scripts/podman-dev.sh build
 ```
+
+You can override the default image tags with `SECUREFS_DEV_IMAGE` and `SECUREFS_FORMAT_IMAGE` (for example, `SECUREFS_DEV_IMAGE=securefs:dev ./scripts/podman-dev.sh test-unit`).
 
 If you modify `vcpkg.json`, either rebuild the image (`./scripts/podman-dev.sh build`) or update `/opt/vcpkg_installed` inside the running container:
 ```bash

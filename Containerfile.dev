@@ -7,9 +7,13 @@
 #   - dev:    Full C++ development image extending 'format' with Clang/lld/Ninja/ccache/FUSE
 #             and pre-installed vcpkg dependencies.
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 
 FROM docker.io/library/debian:trixie-slim AS format
+
+LABEL org.opencontainers.image.source="https://github.com/netheril96/securefs" \
+      org.opencontainers.image.description="securefs Debian 13 (trixie-slim) development container" \
+      org.opencontainers.image.licenses="MIT"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
