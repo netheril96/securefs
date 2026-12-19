@@ -19,14 +19,14 @@ namespace internal
     public:
         void lock() ABSL_EXCLUSIVE_LOCK_FUNCTION(*this) ABSL_NO_THREAD_SAFETY_ANALYSIS
         {
-            db_.mutex().Lock();
+            db_.mutex().lock();
             begin();
         }
 
         void unlock() ABSL_UNLOCK_FUNCTION(*this) ABSL_NO_THREAD_SAFETY_ANALYSIS
         {
             finish();
-            db_.mutex().Unlock();
+            db_.mutex().unlock();
         }
 
     protected:

@@ -119,8 +119,8 @@ private:
     securefs::Mutex m_lock;
 
 public:
-    void lock(bool exclusive = true) override ABSL_EXCLUSIVE_LOCK_FUNCTION() { m_lock.Lock(); }
-    void unlock() noexcept override ABSL_UNLOCK_FUNCTION() { m_lock.Unlock(); }
+    void lock(bool exclusive = true) override ABSL_EXCLUSIVE_LOCK_FUNCTION() { m_lock.lock(); }
+    void unlock() noexcept override ABSL_UNLOCK_FUNCTION() { m_lock.unlock(); }
     Directory* as_dir() noexcept override { return this; }
 
     // Redeclare the methods in `DirectoryTraverser` to add thread safe annotations.
@@ -177,21 +177,21 @@ public:
     }
     void lock(bool exclusive = true) override ABSL_EXCLUSIVE_LOCK_FUNCTION()
     {
-        m_lock.Lock();
+        m_lock.lock();
         try
         {
             m_file_stream->lock(exclusive);
         }
         catch (...)
         {
-            m_lock.Unlock();
+            m_lock.unlock();
             throw;
         }
     }
     void unlock() noexcept override ABSL_UNLOCK_FUNCTION()
     {
         m_file_stream->unlock();
-        m_lock.Unlock();
+        m_lock.unlock();
     }
     File* as_file() noexcept override { return this; }
 };
@@ -305,10 +305,10 @@ private:
         , opener_(std::move(opener))
         , name_trans_(std::move(name_trans))
         , xattr_(std::move(xattr))
-        , enable_xattr_(enable_xattr)
         , xattr_name_cryptor_(
               [xattr_key]()
               { return std::make_unique<AES_SIV>(xattr_key.data(), xattr_key.size()); })
+        , enable_xattr_(enable_xattr)
     {
     }
 

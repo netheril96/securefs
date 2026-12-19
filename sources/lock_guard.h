@@ -43,18 +43,18 @@ public:
     {
         if (exclusive)
         {
-            m_lock->Lock();
+            m_lock->lock();
         }
         else
         {
-            m_lock->ReaderLock();
+            m_lock->lock_shared();
         }
     }
     explicit LockGuard(Lockable& lock) ABSL_EXCLUSIVE_LOCK_FUNCTION(&lock) : m_lock(&lock)
     {
-        m_lock->Lock();
+        m_lock->lock();
     }
-    ~LockGuard() ABSL_UNLOCK_FUNCTION() { m_lock->Unlock(); }
+    ~LockGuard() ABSL_UNLOCK_FUNCTION() { m_lock->unlock(); }
     LockGuard(LockGuard&&) = delete;
     LockGuard(const LockGuard&) = delete;
     LockGuard& operator=(LockGuard&&) = delete;
@@ -149,13 +149,13 @@ public:
     explicit UniqueLock(Lockable& lock) ABSL_EXCLUSIVE_LOCK_FUNCTION(&lock)
         : m_lock(&lock), m_owns_lock(true)
     {
-        m_lock->Lock();
+        m_lock->lock();
     }
 
     UniqueLock(Lockable& lock, std::defer_lock_t) noexcept : m_lock(&lock), m_owns_lock(false) {}
 
     UniqueLock(Lockable& lock, std::try_to_lock_t) ABSL_EXCLUSIVE_LOCK_FUNCTION(&lock)
-        : m_lock(&lock), m_owns_lock(m_lock->TryLock())
+        : m_lock(&lock), m_owns_lock(m_lock->try_lock())
     {
     }
 
@@ -163,7 +163,7 @@ public:
     {
         if (m_owns_lock)
         {
-            m_lock->Unlock();
+            m_lock->unlock();
         }
     }
 
@@ -171,7 +171,7 @@ public:
     {
         if (!m_owns_lock)
         {
-            m_lock->Lock();
+            m_lock->lock();
             m_owns_lock = true;
         }
     }
@@ -180,7 +180,7 @@ public:
     {
         if (!m_owns_lock)
         {
-            m_owns_lock = m_lock->TryLock();
+            m_owns_lock = m_lock->try_lock();
         }
         return m_owns_lock;
     }
@@ -189,7 +189,7 @@ public:
     {
         if (m_owns_lock)
         {
-            m_lock->Unlock();
+            m_lock->unlock();
             m_owns_lock = false;
         }
     }

@@ -339,8 +339,8 @@ namespace
                                unsigned long_name_threshold,
                                std::string long_name_suffix)
             : AESSIVBasedNameTranslator(name_master_key)
-            , threshold_(long_name_threshold)
             , long_name_suffix_(std::move(long_name_suffix))
+            , threshold_(long_name_threshold)
         {
             if (long_name_suffix_.empty())
             {

@@ -754,7 +754,7 @@ public:
                void* data,
                const fuse_context* ctx) override
     {
-        if (cmd == OSService::get_cmd_for_query_ioctl())
+        if (static_cast<unsigned>(cmd) == OSService::get_cmd_for_query_ioctl())
         {
 #ifdef _IOC_SIZE
             if (_IOC_SIZE(cmd) != sizeof(unsigned))
@@ -766,7 +766,7 @@ public:
             TRACE_LOG("Received request for magic status");
             return 0;
         }
-        else if (cmd == OSService::get_cmd_for_trigger_unmount_ioctl())
+        else if (static_cast<unsigned>(cmd) == OSService::get_cmd_for_trigger_unmount_ioctl())
         {
             TRACE_LOG("Received request for clean exit");
             securefs::clean_exit_fuse();

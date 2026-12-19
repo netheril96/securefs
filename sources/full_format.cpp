@@ -267,9 +267,9 @@ int FuseHighLevelOps::vchown(const char* path,
         return -ENOENT;
     }
     FileLockGuard fg(**opened);
-    if (uid != -1)
+    if (uid != static_cast<fuse_uid_t>(-1))
         (**opened).set_uid(uid);
-    if (gid != -1)
+    if (gid != static_cast<fuse_gid_t>(-1))
         (**opened).set_gid(gid);
     return 0;
 };
