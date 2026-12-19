@@ -7,9 +7,12 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
 #include <doctest/doctest.h>
-#include <string_view>
 
+#include <filesystem>
+#include <memory>
 #include <random>
+#include <string>
+#include <string_view>
 #include <vector>
 
 std::mt19937& get_random_number_engine();
@@ -40,6 +43,22 @@ struct doctest::StringMaker<std::vector<std::string>>
 
 namespace securefs::testing
 {
+
+class TempDir final
+{
+private:
+    std::filesystem::path fs_path_;
+    std::string path_;
+
+public:
+    DISABLE_COPY_MOVE(TempDir)
+
+    explicit TempDir(std::string_view prefix = "securefs_test_");
+    ~TempDir() noexcept;
+
+    const std::string& path() const noexcept { return path_; }
+    std::shared_ptr<OSService> os_service() const;
+};
 
 enum class CaseSensitivity
 {

@@ -1,5 +1,6 @@
 #include "test_common.h"
 #include "crypto.h"
+#include "exceptions.h"
 #include "fuse_high_level_ops_base.h"
 #include "lite_format.h"
 #include "lite_long_name_lookup_table.h"
@@ -9,10 +10,14 @@
 #include <cryptopp/osrng.h>
 #include <fuse.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 std::mt19937& get_random_number_engine()
@@ -48,6 +53,58 @@ std::mt19937& get_random_number_engine()
 
 namespace securefs::testing
 {
+TempDir::TempDir(std::string_view prefix)
+{
+    if (prefix.find_first_of(std::string_view("/\\\0", 3)) != std::string_view::npos)
+    {
+        throwInvalidArgumentException("TempDir prefix must not contain path separators or NUL");
+    }
+
+    const auto base = std::filesystem::temp_directory_path();
+    constexpr int kMaxAttempts = 128;
+    std::array<byte, 16> random{};
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
+    {
+        generate_random(random.data(), random.size());
+        auto dir_name = absl::StrCat(prefix, hexify(random));
+        auto candidate = base / std::filesystem::u8path(dir_name);
+        auto candidate_path = candidate.u8string();
+        if (std::filesystem::create_directory(candidate))
+        {
+            fs_path_ = std::move(candidate);
+            path_ = std::move(candidate_path);
+            return;
+        }
+    }
+    throw_runtime_error("Failed to create unique temporary directory");
+}
+
+TempDir::~TempDir() noexcept
+{
+    if (!fs_path_.empty())
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(fs_path_, ec);
+        if (ec)
+        {
+            try
+            {
+                WARN_LOG("Failed to remove temporary directory %s: %s",
+                         path_.c_str(),
+                         ec.message().c_str());
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+}
+
+std::shared_ptr<OSService> TempDir::os_service() const
+{
+    return std::make_shared<OSService>(path_);
+}
+
 namespace
 {
     constexpr std::string_view kLongFileNameExample1
