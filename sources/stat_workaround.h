@@ -10,7 +10,7 @@ namespace securefs
 #define GENERATE_TIME_HELPER(PREFIX)                                                               \
     template <typename Stat>                                                                       \
     constexpr inline auto has_##PREFIX##tim(std::nullptr_t)                                        \
-        -> decltype(std::declval<Stat>().st_##PREFIX##tim, true)                                   \
+        ->decltype(std::declval<Stat>().st_##PREFIX##tim, true)                                    \
     {                                                                                              \
         return true;                                                                               \
     }                                                                                              \
