@@ -1,0 +1,146 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 28,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "dev-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "toolchainFile": "/opt/vcpkg/scripts/buildsystems/vcpkg.cmake",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+                "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+                "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld",
+                "CMAKE_SHARED_LINKER_FLAGS": "-fuse-ld=lld",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "VCPKG_MANIFEST_INSTALL": "OFF",
+                "VCPKG_INSTALLED_DIR": "/opt/vcpkg_installed",
+                "VCPKG_TARGET_TRIPLET": "$env{VCPKG_DEFAULT_TRIPLET}",
+                "VCPKG_HOST_TRIPLET": "$env{VCPKG_DEFAULT_HOST_TRIPLET}",
+                "SECUREFS_ENABLE_UNIT_TEST": "ON",
+                "SECUREFS_ENABLE_INTEGRATION_TEST": "ON"
+            }
+        },
+        {
+            "name": "dev-debug-asan",
+            "displayName": "Dev Debug + ASan (x64)",
+            "description": "Fast incremental Debug + ASan build inside Containerfile.dev (x86_64)",
+            "inherits": "dev-base",
+            "binaryDir": "${sourceDir}/build-dev/debug-asan",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "SECUREFS_ADDRESS_SANITIZE": "ON"
+            }
+        },
+        {
+            "name": "dev-debug",
+            "displayName": "Dev Debug",
+            "description": "Fast incremental Debug build inside Containerfile.dev (non-ASan triplet)",
+            "inherits": "dev-base",
+            "binaryDir": "${sourceDir}/build-dev/debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "SECUREFS_ADDRESS_SANITIZE": "OFF"
+            }
+        },
+        {
+            "name": "dev-release",
+            "displayName": "Dev Release (no LTO)",
+            "description": "Fast incremental non-LTO Release build inside Containerfile.dev",
+            "inherits": "dev-base",
+            "binaryDir": "${sourceDir}/build-dev/release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "SECUREFS_ADDRESS_SANITIZE": "OFF"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "dev-debug-asan",
+            "configurePreset": "dev-debug-asan"
+        },
+        {
+            "name": "dev-debug",
+            "configurePreset": "dev-debug"
+        },
+        {
+            "name": "dev-release",
+            "configurePreset": "dev-release"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "dev-debug-asan",
+            "configurePreset": "dev-debug-asan",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "timeout": 600
+            }
+        },
+        {
+            "name": "dev-debug-asan-unit",
+            "configurePreset": "dev-debug-asan",
+            "filter": {
+                "include": {
+                    "name": "^sec_test$"
+                }
+            },
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "dev-debug",
+            "configurePreset": "dev-debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "timeout": 600
+            }
+        },
+        {
+            "name": "dev-debug-unit",
+            "configurePreset": "dev-debug",
+            "filter": {
+                "include": {
+                    "name": "^sec_test$"
+                }
+            },
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "dev-release",
+            "configurePreset": "dev-release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "timeout": 600
+            }
+        },
+        {
+            "name": "dev-release-unit",
+            "configurePreset": "dev-release",
+            "filter": {
+                "include": {
+                    "name": "^sec_test$"
+                }
+            },
+            "output": {
+                "outputOnFailure": true
+            }
+        }
+    ]
+}

@@ -1,0 +1,120 @@
+# Development container for local iterative C++ development and CI formatting with Podman.
+# Based on Debian 13 (trixie-slim) with Clang/lld/Ninja/ccache/FUSE and pre-installed vcpkg deps.
+#
+# Stages:
+#   - format: Minimal image with clang-format, cmake-format, and UID 1000 'dev' user.
+#             Used by the format-all-sources CI job and fast local formatting.
+#   - dev:    Full C++ development image extending 'format' with Clang/lld/Ninja/ccache/FUSE
+#             and pre-installed vcpkg dependencies.
+
+ARG TARGETARCH=amd64
+
+FROM docker.io/library/debian:trixie-slim AS format
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang-format \
+    cmake-format \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root 'dev' user (UID 1000, GID 1000) so Podman
+# --userns=keep-id:uid=1000,gid=1000 maps any host UID cleanly.
+RUN groupadd -g 1000 dev && \
+    useradd -m -u 1000 -g 1000 -s /bin/bash dev
+
+USER dev
+
+FROM format AS dev-base
+
+USER root
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    tar \
+    bzip2 \
+    xz-utils \
+    zip \
+    unzip \
+    pkg-config \
+    build-essential \
+    autoconf \
+    automake \
+    libtool \
+    m4 \
+    cmake \
+    ninja-build \
+    clang \
+    libclang-rt-dev \
+    lld \
+    clangd \
+    clang-tidy \
+    gdb \
+    lldb \
+    ccache \
+    libfuse-dev \
+    fuse3 \
+    python3 \
+    python3-xattr \
+    sudo \
+    bash-completion \
+    less \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev && \
+    chmod 0440 /etc/sudoers.d/dev && \
+    mkdir -p /opt/vcpkg \
+             /opt/vcpkg_installed \
+             /opt/vcpkg-overlay-triplets \
+             /home/dev/.cache/vcpkg \
+             /home/dev/.cache/ccache && \
+    chown -R dev:dev /opt/vcpkg \
+                     /opt/vcpkg_installed \
+                     /opt/vcpkg-overlay-triplets \
+                     /home/dev/.cache
+
+USER dev
+
+FROM dev-base AS arch-amd64
+ENV VCPKG_DEFAULT_TRIPLET=x64-linux-asan \
+    VCPKG_DEFAULT_HOST_TRIPLET=x64-linux-asan \
+    VCPKG_OVERLAY_TRIPLETS=/opt/vcpkg-overlay-triplets
+
+FROM dev-base AS arch-arm64
+ENV VCPKG_DEFAULT_TRIPLET=arm64-linux \
+    VCPKG_DEFAULT_HOST_TRIPLET=arm64-linux
+
+FROM arch-${TARGETARCH} AS dev
+
+USER dev
+
+ENV CC=clang \
+    CXX=clang++ \
+    CMAKE_GENERATOR=Ninja \
+    VCPKG_ROOT=/opt/vcpkg \
+    VCPKG_FORCE_SYSTEM_BINARIES=1 \
+    VCPKG_KEEP_ENV_VARS="CC;CXX" \
+    VCPKG_DEFAULT_BINARY_CACHE=/home/dev/.cache/vcpkg \
+    CCACHE_DIR=/home/dev/.cache/ccache \
+    SECUREFS_TEST_FORCE_XATTR=1 \
+    PATH="/opt/vcpkg:${PATH}"
+
+# Fetch vcpkg at the baseline commit pinned in vcpkg.json and bootstrap
+RUN git clone https://github.com/microsoft/vcpkg.git /opt/vcpkg && \
+    cd /opt/vcpkg && \
+    git checkout cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3 && \
+    ./bootstrap-vcpkg.sh -disableMetrics
+
+# Pre-install dependencies from vcpkg.json without copying the source tree.
+# Only copy the ASan triplet overlay so built-in non-LTO triplets are not shadowed.
+COPY --chown=dev:dev vcpkg.json /tmp/vcpkg-manifest/vcpkg.json
+COPY --chown=dev:dev overlay_triplets/x64-linux-asan.cmake /opt/vcpkg-overlay-triplets/x64-linux-asan.cmake
+RUN /opt/vcpkg/vcpkg install \
+    --x-manifest-root=/tmp/vcpkg-manifest \
+    --x-install-root=/opt/vcpkg_installed \
+    ${VCPKG_OVERLAY_TRIPLETS:+--overlay-triplets="${VCPKG_OVERLAY_TRIPLETS}"} \
+    --triplet="${VCPKG_DEFAULT_TRIPLET}" \
+    --host-triplet="${VCPKG_DEFAULT_HOST_TRIPLET}" && \
+    rm -rf /tmp/vcpkg-manifest /opt/vcpkg/buildtrees /opt/vcpkg/downloads /opt/vcpkg/packages
