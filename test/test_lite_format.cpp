@@ -69,9 +69,8 @@ namespace
 
     TEST_CASE("Lite FuseHighLevelOps")
     {
-        auto temp_dir_name = OSService::temp_name("tmp/lite", "dir");
-        OSService::get_default().ensure_directory(temp_dir_name, 0755);
-        auto root = std::make_shared<OSService>(temp_dir_name);
+        testing::TempDir temp_dir("securefs_lite_");
+        auto root = temp_dir.os_service();
 
         DecryptedSecurefsParams params;
         params.mutable_size_params()->set_block_size(4096);

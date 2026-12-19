@@ -236,9 +236,10 @@ TEST_CASE("Test streams")
     securefs::key_type key(0xf4);
     securefs::id_type id(0xee);
     {
-        auto filename = OSService::temp_name("tmp/", ".stream");
-        auto posix_stream
-            = OSService::get_default().open_file_stream(filename, O_RDWR | O_CREAT | O_EXCL, 0644);
+        securefs::testing::TempDir temp_dir("securefs_streams_");
+        auto root = temp_dir.os_service();
+        auto filename = OSService::temp_name("", ".stream");
+        auto posix_stream = root->open_file_stream(filename, O_RDWR | O_CREAT | O_EXCL, 0644);
         test(*posix_stream, 4000);
     }
     {
