@@ -4,8 +4,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PODMAN="${PODMAN:-podman}"
 
-DEV_IMAGE="${SECUREFS_DEV_IMAGE:-securefs:dev}"
-FORMAT_IMAGE="${SECUREFS_FORMAT_IMAGE:-securefs:format}"
+DEV_IMAGE="${SECUREFS_DEV_IMAGE:-ghcr.io/netheril96/securefs-dev:latest}"
+FORMAT_IMAGE="${SECUREFS_FORMAT_IMAGE:-ghcr.io/netheril96/securefs-dev:format}"
 CONTAINER_NAME="${SECUREFS_DEV_CONTAINER:-securefs-dev}"
 CCACHE_VOLUME="${SECUREFS_DEV_CCACHE_VOLUME:-securefs_dev_ccache}"
 VCPKG_CACHE_VOLUME="${SECUREFS_DEV_VCPKG_CACHE_VOLUME:-securefs_dev_vcpkg_cache}"
@@ -14,6 +14,17 @@ if ! command -v "$PODMAN" >/dev/null 2>&1; then
     echo "Error: '$PODMAN' not found in PATH. Please install Podman." >&2
     exit 1
 fi
+
+host_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        *)
+            echo "Error: Unsupported host architecture '$(uname -m)'." >&2
+            exit 1
+            ;;
+    esac
+}
 
 default_preset() {
     case "$(uname -m)" in
@@ -35,6 +46,7 @@ build_format_image() {
     "$PODMAN" build \
         --security-opt seccomp=unconfined \
         --target format \
+        --build-arg TARGETARCH="$(host_arch)" \
         -f "${REPO_ROOT}/Containerfile.dev" \
         -t "$FORMAT_IMAGE" \
         "$REPO_ROOT"
@@ -45,6 +57,7 @@ build_dev_image() {
     "$PODMAN" build \
         --security-opt seccomp=unconfined \
         --target dev \
+        --build-arg TARGETARCH="$(host_arch)" \
         -f "${REPO_ROOT}/Containerfile.dev" \
         -t "$DEV_IMAGE" \
         "$REPO_ROOT"
@@ -52,13 +65,21 @@ build_dev_image() {
 
 ensure_format_image() {
     if ! "$PODMAN" image inspect "$FORMAT_IMAGE" >/dev/null 2>&1; then
-        build_format_image
+        echo "==> Image '${FORMAT_IMAGE}' not found locally; attempting to pull..."
+        if ! "$PODMAN" pull "$FORMAT_IMAGE"; then
+            echo "==> Pull failed; falling back to building locally from Containerfile.dev..."
+            build_format_image
+        fi
     fi
 }
 
 ensure_dev_image() {
     if ! "$PODMAN" image inspect "$DEV_IMAGE" >/dev/null 2>&1; then
-        build_dev_image
+        echo "==> Image '${DEV_IMAGE}' not found locally; attempting to pull..."
+        if ! "$PODMAN" pull "$DEV_IMAGE"; then
+            echo "==> Pull failed; falling back to building locally from Containerfile.dev..."
+            build_dev_image
+        fi
     fi
 }
 
@@ -137,6 +158,7 @@ Local iterative development helper using Podman (--userns=keep-id:uid=1000,gid=1
 and Containerfile.dev (Debian 13 trixie-slim + Clang/lld/Ninja/ccache + vcpkg).
 
 Subcommands:
+  pull                  Pull the latest prebuilt dev image (${DEV_IMAGE})
   build                 Build the full dev image (${DEV_IMAGE})
   build-format          Build only the minimal format image (${FORMAT_IMAGE})
   up                    Start the persistent dev container (${CONTAINER_NAME})
@@ -153,8 +175,8 @@ Subcommands:
 
 Environment variables:
   PODMAN                        Podman binary to use (default: podman)
-  SECUREFS_DEV_IMAGE            Dev image tag (default: securefs:dev)
-  SECUREFS_FORMAT_IMAGE         Format image tag (default: securefs:format)
+  SECUREFS_DEV_IMAGE            Dev image tag (default: ghcr.io/netheril96/securefs-dev:latest)
+  SECUREFS_FORMAT_IMAGE         Format image tag (default: ghcr.io/netheril96/securefs-dev:format)
   SECUREFS_DEV_CONTAINER        Persistent container name (default: securefs-dev)
   SECUREFS_DEV_CCACHE_VOLUME    Named volume for ccache (default: securefs_dev_ccache)
   SECUREFS_DEV_VCPKG_CACHE_VOLUME
@@ -166,6 +188,13 @@ COMMAND="${1:-help}"
 shift || true
 
 case "$COMMAND" in
+    pull)
+        echo "==> Pulling '${DEV_IMAGE}'..."
+        "$PODMAN" pull "$DEV_IMAGE"
+        if container_exists; then
+            echo "==> Note: '${CONTAINER_NAME}' already exists. Run '$(basename "$0") down' to recreate it from the updated image."
+        fi
+        ;;
     build)
         build_dev_image
         ;;

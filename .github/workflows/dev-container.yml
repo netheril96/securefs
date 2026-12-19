@@ -1,0 +1,139 @@
+name: Publish dev container
+
+on:
+  schedule:
+    # Weekly rebuild on Mondays at 07:41 UTC to pick up Debian security updates
+    - cron: '41 7 * * 1'
+  push:
+    branches:
+      - master
+    paths:
+      - Containerfile.dev
+      - vcpkg.json
+      - overlay_triplets/x64-linux-asan.cmake
+      - .github/workflows/dev-container.yml
+  pull_request:
+    paths:
+      - Containerfile.dev
+      - vcpkg.json
+      - overlay_triplets/x64-linux-asan.cmake
+      - .github/workflows/dev-container.yml
+  workflow_dispatch:
+
+concurrency:
+  group: dev-container-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-arch:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            preset: dev-debug-asan
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            preset: dev-debug
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        run: |
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')-dev"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/vcpkg-binary-cache
+          key: dev-container-vcpkg-${{ matrix.arch }}-${{ hashFiles('Containerfile.dev', 'vcpkg.json', 'overlay_triplets/x64-linux-asan.cmake') }}
+          restore-keys: |
+            dev-container-vcpkg-${{ matrix.arch }}-
+
+      - name: Prepare vcpkg cache directory
+        run: |
+          mkdir -p /tmp/vcpkg-binary-cache
+          chmod -R a+rwX /tmp/vcpkg-binary-cache
+
+      - name: Build format image
+        run: |
+          podman build \
+            --security-opt seccomp=unconfined \
+            --target format \
+            --build-arg TARGETARCH="${{ matrix.arch }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            -f Containerfile.dev \
+            -t "${IMAGE}:format-${{ matrix.arch }}" \
+            .
+
+      - name: Build dev image
+        run: |
+          podman build \
+            --security-opt seccomp=unconfined \
+            --target dev \
+            --build-arg TARGETARCH="${{ matrix.arch }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            -v /tmp/vcpkg-binary-cache:/home/dev/.cache/vcpkg \
+            -f Containerfile.dev \
+            -t "${IMAGE}:dev-${{ matrix.arch }}" \
+            .
+          podman unshare chmod -R a+rX /tmp/vcpkg-binary-cache
+
+      - name: Smoke test format and dev images
+        run: |
+          podman run --rm \
+            --userns=keep-id:uid=1000,gid=1000 \
+            --user 1000:1000 \
+            --security-opt label=disable \
+            "${IMAGE}:format-${{ matrix.arch }}" \
+            bash -c 'id && clang-format --version && cmake-format --version'
+
+          podman run --rm \
+            --userns=keep-id:uid=1000,gid=1000 \
+            --user 1000:1000 \
+            --cap-add SYS_PTRACE \
+            --security-opt seccomp=unconfined \
+            --security-opt label=disable \
+            -e PRESET="${{ matrix.preset }}" \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -w "${{ github.workspace }}" \
+            "${IMAGE}:dev-${{ matrix.arch }}" \
+            bash -c 'cmake --preset "$PRESET" && cmake --build --preset "$PRESET" && ctest --preset "${PRESET}-unit" --output-on-failure'
+
+      - name: Log in to GHCR and push per-arch images
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman push "${IMAGE}:format-${{ matrix.arch }}"
+          podman push "${IMAGE}:dev-${{ matrix.arch }}"
+
+  publish-manifest:
+    needs: build-arch
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish multi-arch manifests to GHCR
+        run: |
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')-dev"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          podman manifest create "${IMAGE}:latest"
+          podman manifest add "${IMAGE}:latest" "docker://${IMAGE}:dev-amd64"
+          podman manifest add "${IMAGE}:latest" "docker://${IMAGE}:dev-arm64"
+          podman manifest push --all "${IMAGE}:latest" "docker://${IMAGE}:latest"
+          podman manifest push --all "${IMAGE}:latest" "docker://${IMAGE}:sha-${SHORT_SHA}"
+
+          podman manifest create "${IMAGE}:format"
+          podman manifest add "${IMAGE}:format" "docker://${IMAGE}:format-amd64"
+          podman manifest add "${IMAGE}:format" "docker://${IMAGE}:format-arm64"
+          podman manifest push --all "${IMAGE}:format" "docker://${IMAGE}:format"
