@@ -4,6 +4,9 @@
 
 #include <uni_algo/all.h>
 
+#include <array>
+#include <cstdint>
+
 namespace securefs
 {
 
@@ -168,8 +171,27 @@ std::string hexify(const byte* data, size_t length)
     return result;
 }
 
-static const char* UPPER_BASE32_ALPHABET = "ABCDEFGHIJKMNPQRSTUVWXYZ23456789";
-static const char* LOWER_BASE32_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
+constexpr char UPPER_BASE32_ALPHABET[] = "ABCDEFGHIJKMNPQRSTUVWXYZ23456789";
+constexpr char LOWER_BASE32_ALPHABET[] = "abcdefghijkmnpqrstuvwxyz23456789";
+
+constexpr std::array<int8_t, 256> make_base32_decode_table()
+{
+    std::array<int8_t, 256> table{};
+    for (auto& entry : table)
+    {
+        entry = -1;
+    }
+    static_assert(sizeof(UPPER_BASE32_ALPHABET) - 1 == 32);
+    static_assert(sizeof(LOWER_BASE32_ALPHABET) - 1 == 32);
+    for (int8_t idx = 0; idx < 32; ++idx)
+    {
+        table[static_cast<unsigned char>(UPPER_BASE32_ALPHABET[idx])] = idx;
+        table[static_cast<unsigned char>(LOWER_BASE32_ALPHABET[idx])] = idx;
+    }
+    return table;
+}
+
+constexpr auto kBase32DecodeTable = make_base32_decode_table();
 
 static size_t get_alphabet_index(byte b, byte next, size_t i)
 {
@@ -245,22 +267,12 @@ void base32_decode(const char* input, size_t size, std::string& output)
 
     for (size_t i = 0; i < size; ++i)
     {
-        unsigned group;
-        const char* finded = std::strchr(UPPER_BASE32_ALPHABET, input[i]);
-        if (finded)
-            group = unsigned(finded - UPPER_BASE32_ALPHABET);
-        else
+        const int8_t decoded = kBase32DecodeTable[static_cast<unsigned char>(input[i])];
+        if (decoded < 0)
         {
-            finded = std::strchr(LOWER_BASE32_ALPHABET, input[i]);
-            if (finded)
-            {
-                group = unsigned(finded - LOWER_BASE32_ALPHABET);
-            }
-            else
-            {
-                throwInvalidArgumentException("Cannot decode string with base32");
-            }
+            throwInvalidArgumentException("Cannot decode string with base32");
         }
+        const auto group = static_cast<unsigned>(decoded);
 
         size_t bit_index = i * 5;
         size_t byte_index = bit_index / 8, index_within_byte = bit_index % 8;
