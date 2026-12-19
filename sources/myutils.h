@@ -222,16 +222,16 @@ public:
         {
             throw std::runtime_error("Invalid size");
         }
-        memcpy(m_data, ptr, size);
+        memcpy(m_data, ptr, sizeof(m_data));
     }
-    PODArray(const PODArray& other) noexcept { memcpy(m_data, other.m_data, size()); }
+    PODArray(const PODArray& other) noexcept { memcpy(m_data, other.m_data, sizeof(m_data)); }
     PODArray& operator=(const PODArray& other) noexcept
     {
         if (this == &other)
         {
             return *this;
         }
-        memmove(m_data, other.m_data, size());
+        memmove(m_data, other.m_data, sizeof(m_data));
         return *this;
     }
     const T* data() const noexcept { return m_data; }
@@ -239,7 +239,7 @@ public:
     static constexpr size_t size() noexcept { return Size; };
     bool operator==(const PODArray& other) const noexcept
     {
-        return memcmp(m_data, other.m_data, size()) == 0;
+        return memcmp(m_data, other.m_data, sizeof(m_data)) == 0;
     }
     bool operator!=(const PODArray& other) const noexcept { return !(*this == other); }
     ~PODArray() { CryptoPP::SecureWipeArray(m_data, Size); }
@@ -313,7 +313,7 @@ inline int checked_cast(size_t value)
 {
     if (value > std::numeric_limits<int>::max())
     {
-        throw std::range_error("Converting a negative int to size_t");
+        throw std::range_error("Overflow converting size_t to int");
     }
     return static_cast<int>(value);
 }
