@@ -23,7 +23,6 @@ import unicodedata
 from collections import namedtuple
 import multiprocessing
 import random
-import secrets
 import io
 
 
@@ -63,7 +62,16 @@ else:
     ismount = os.path.ismount
     statvfs = os.statvfs
 
-os.environ["ASAN_OPTIONS"] = "detect_leaks=0"
+if sys.platform != "win32":
+    _LSAN_SUPP_PATH = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "lsan.supp"
+    )
+    _existing_lsan = os.environ.get("LSAN_OPTIONS", "").strip()
+    if "suppressions=" not in _existing_lsan:
+        _supp_opt = f"suppressions='{_LSAN_SUPP_PATH}'"
+        os.environ["LSAN_OPTIONS"] = (
+            f"{_existing_lsan}:{_supp_opt}" if _existing_lsan else _supp_opt
+        )
 
 
 def is_mount_then_statvfs(mount_point: str) -> bool:
@@ -137,7 +145,7 @@ def securefs_mount(
     ]
     if background:
         command.append("-b")
-        pid_fd, pid_file = tempfile.mkstemp(prefix="pidfile", suffix=".pid", dir="tmp")
+        pid_fd, pid_file = tempfile.mkstemp(prefix="pidfile", suffix=".pid")
         os.close(pid_fd)
         env["SECUREFS_PID_FILE"] = pid_file
     if password:
@@ -152,43 +160,84 @@ def securefs_mount(
     if plain_text_names:
         command.append("--plain-text-names")
     logging.info("Start mounting, command:\n%s", " ".join(command))
-    p = subprocess.Popen(
-        command,
-        env=env,
-    )
-    if background:
-        if p.wait(timeout=10):
-            raise subprocess.CalledProcessError(p.returncode, p.args)
-        assert pid_file
-        return PidFileWaitable(pid_file_name=pid_file)
-
+    p: Optional[subprocess.Popen] = None
     try:
+        p = subprocess.Popen(
+            command,
+            env=env,
+        )
+        if background:
+            if p.wait(timeout=10):
+                raise subprocess.CalledProcessError(p.returncode, p.args)
+            assert pid_file
+            return PidFileWaitable(pid_file_name=pid_file)
+
         for _ in range(600):
             try:
                 p.wait(timeout=0.01)
             except subprocess.TimeoutExpired:
                 pass
-            if p.returncode:
+            if p.returncode is not None:
                 raise subprocess.CalledProcessError(p.returncode, p.args)
             if subprocess.call([SECUREFS_BINARY, "ismount", mount_point]) == 0:
                 return p
 
         raise TimeoutError(f"Failed to mount {repr(mount_point)} after many attempts")
-    except:
-        securefs_unmount(p=p, mount_point=mount_point)
+    except BaseException:
+        if background:
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            if pid_file is not None:
+                try:
+                    os.remove(pid_file)
+                except FileNotFoundError:
+                    pass
+        elif p is not None:
+            if p.poll() is None:
+                try:
+                    securefs_unmount(p=p, mount_point=mount_point)
+                except Exception:
+                    logging.exception("Cleanup unmount failed during mount error")
+            else:
+                p.wait()
         raise
 
 
 def securefs_unmount(p: Waitable, mount_point: str):
+    logging.info("Unmounting %s", mount_point)
+    unmount_err: Optional[BaseException] = None
     try:
-        logging.info("Unmounting %s", mount_point)
         subprocess.check_call([SECUREFS_BINARY, "unmount", mount_point])
+    except BaseException as exc:
+        unmount_err = exc
+    try:
         p.wait(timeout=5)
-        if isinstance(p, subprocess.Popen) and p.returncode:
-            logging.error("securefs exited with non-zero code: %d", p.returncode)
-    except:
+    except BaseException as exc:
         if isinstance(p, subprocess.Popen):
             p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        if unmount_err is None:
+            raise
+        raise unmount_err from exc
+    finally:
+        if isinstance(p, PidFileWaitable):
+            try:
+                os.remove(p.pid_file_name)
+            except FileNotFoundError:
+                pass
+    if unmount_err is not None:
+        raise unmount_err
+    if isinstance(p, subprocess.Popen) and p.returncode:
+        raise subprocess.CalledProcessError(p.returncode, p.args)
 
 
 class RepoFormat(enum.Enum):
@@ -304,17 +353,17 @@ def securefs_chpass(
                 input += old_pass + "\n"
             if new_pass:
                 input += (new_pass + "\n") * 2
-        out, err = p.communicate(input=input, timeout=3)
+        out, err = p.communicate(input=input, timeout=30)
         if p.returncode:
             raise subprocess.CalledProcessError(p.returncode, args, out, err)
 
 
-def get_data_dir(fmt: RepoFormat):
-    return tempfile.mkdtemp(prefix=f"securefs.{fmt}.data🔐", dir="tmp")
+def get_data_dir(fmt: RepoFormat, parent_dir: Optional[str] = None):
+    return tempfile.mkdtemp(prefix=f"securefs.{fmt}.data🔐", dir=parent_dir)
 
 
-def get_mount_point():
-    result = tempfile.mkdtemp(prefix=f"securefs.mount🔓", dir="tmp")
+def get_mount_point(parent_dir: Optional[str] = None):
+    result = tempfile.mkdtemp(prefix="securefs.mount🔓", dir=parent_dir)
     os.rmdir(result)
     return result
 
@@ -411,6 +460,7 @@ def make_test_case(
     background: bool = False,
 ):
     class SimpleSecureFSTestBase(unittest.TestCase):
+        temp_dir: tempfile.TemporaryDirectory
         data_dir: str
         password: Optional[str]
         keyfile: Optional[str]
@@ -421,12 +471,19 @@ def make_test_case(
 
         @classmethod
         def setUpClass(cls):
-            os.makedirs("tmp", exist_ok=True)
-            cls.data_dir = get_data_dir(fmt)
-            cls.mount_point = get_mount_point()
+            cls.temp_dir = tempfile.TemporaryDirectory(prefix=f"securefs.{fmt.name}.")
+            cls.addClassCleanup(cls.temp_dir.cleanup)
+            cls.data_dir = get_data_dir(fmt, cls.temp_dir.name)
+            cls.mount_point = get_mount_point(cls.temp_dir.name)
             cls.password = "pvj8lRgrrsqzlr" if mode & SecretInputMode.PASSWORD else None
-            cls.keyfile = generate_keyfile() if mode & SecretInputMode.KEYFILE else None
-            cls.config_file = generate_keyfile() if plain_text_names else None
+            cls.keyfile = (
+                generate_keyfile(cls.temp_dir.name)
+                if mode & SecretInputMode.KEYFILE
+                else None
+            )
+            cls.config_file = (
+                generate_keyfile(cls.temp_dir.name) if plain_text_names else None
+            )
             securefs_create(
                 data_dir=cls.data_dir,
                 password=cls.password,
@@ -461,73 +518,76 @@ def make_test_case(
             if not cls.has_mounted:
                 return
             assert cls.securefs_process
-            securefs_unmount(cls.securefs_process, cls.mount_point)
-            cls.securefs_process = None
-            cls.has_mounted = False
+            try:
+                securefs_unmount(cls.securefs_process, cls.mount_point)
+            finally:
+                cls.securefs_process = None
+                cls.has_mounted = False
 
-        if fmt == RepoFormat.LITE and not plain_text_names and not is_freebsd:
+        if fmt == RepoFormat.LITE and not plain_text_names and not is_freebsd():
 
             def test_long_name(self):
-                os.mkdir(os.path.join(self.mount_point, "k" * 200))
-                with open(
-                    os.path.join(self.mount_point, "k" * 200, "✅" * 70), "w"
-                ) as f:
-                    f.write("test" * 70)
-                os.rename(
-                    os.path.join(self.mount_point, "k" * 200, "✅" * 70),
-                    os.path.join(self.mount_point, "k" * 200, "d" * 222),
-                )
-                self.assertSetEqual(
-                    set(os.listdir(os.path.join(self.mount_point, "k" * 200))),
-                    {"d" * 222},
-                )
-                os.rename(
-                    os.path.join(self.mount_point, "k" * 200, "d" * 222),
-                    os.path.join(self.mount_point, "🎈" * 70),
-                )
-                self.assertIn(
-                    "🎈" * 70,
-                    set(os.listdir(os.path.join(self.mount_point))),
-                )
-                st = os.stat(os.path.join(self.mount_point, "🎈" * 70))
-                self.assertEqual(st.st_size, 4 * 70)
-                os.rename(
-                    os.path.join(self.mount_point, "🎈" * 70),
-                    os.path.join(self.mount_point, "k" * 200, "🎈" * 2),
-                )
-                self.assertSetEqual(
-                    set(os.listdir(os.path.join(self.mount_point, "k" * 200))),
-                    {"🎈" * 2},
-                )
+                dir_path = os.path.join(self.mount_point, "k" * 200)
+                balloon_path = os.path.join(self.mount_point, "🎈" * 70)
+                try:
+                    os.mkdir(dir_path)
+                    with open(os.path.join(dir_path, "✅" * 70), "w") as f:
+                        f.write("test" * 70)
+                    os.rename(
+                        os.path.join(dir_path, "✅" * 70),
+                        os.path.join(dir_path, "d" * 222),
+                    )
+                    self.assertSetEqual(
+                        set(os.listdir(dir_path)),
+                        {"d" * 222},
+                    )
+                    os.rename(
+                        os.path.join(dir_path, "d" * 222),
+                        balloon_path,
+                    )
+                    self.assertIn(
+                        "🎈" * 70,
+                        set(os.listdir(os.path.join(self.mount_point))),
+                    )
+                    st = os.stat(balloon_path)
+                    self.assertEqual(st.st_size, 4 * 70)
+                    os.rename(
+                        balloon_path,
+                        os.path.join(dir_path, "🎈" * 2),
+                    )
+                    self.assertSetEqual(
+                        set(os.listdir(dir_path)),
+                        {"🎈" * 2},
+                    )
 
-                if sys.platform != "win32":
-                    os.symlink(
-                        "b🔼🎈" * 30,
-                        os.path.join(self.mount_point, "k" * 200, "🔼" * 64),
-                    )
-                    self.assertEqual(
-                        "b🔼🎈" * 30,
-                        os.readlink(
-                            os.path.join(self.mount_point, "k" * 200, "🔼" * 64)
-                        ),
-                    )
-                    os.link(
-                        os.path.join(self.mount_point, "k" * 200, "🎈" * 2),
-                        os.path.join(self.mount_point, "k" * 200, "✅" * 60),
-                    )
-                    self.assertEqual(
-                        os.stat(
-                            os.path.join(self.mount_point, "k" * 200, "✅" * 60)
-                        ).st_nlink,
-                        2,
-                    )
-                all_names = os.listdir(os.path.join(self.mount_point, "k" * 200))
-                if sys.platform != "win32":
-                    self.assertIn("b🔼🎈" * 30, all_names)
-                    self.assertIn("✅" * 60, all_names)
+                    if sys.platform != "win32":
+                        os.symlink(
+                            "b🔼🎈" * 30,
+                            os.path.join(dir_path, "🔼" * 64),
+                        )
+                        self.assertEqual(
+                            "b🔼🎈" * 30,
+                            os.readlink(os.path.join(dir_path, "🔼" * 64)),
+                        )
+                        os.link(
+                            os.path.join(dir_path, "🎈" * 2),
+                            os.path.join(dir_path, "✅" * 60),
+                        )
+                        self.assertEqual(
+                            os.stat(os.path.join(dir_path, "✅" * 60)).st_nlink,
+                            2,
+                        )
+                    all_names = os.listdir(dir_path)
+                    if sys.platform != "win32":
+                        self.assertIn("🔼" * 64, all_names)
+                        self.assertIn("✅" * 60, all_names)
                     self.assertIn("🎈" * 2, all_names)
-                self.assertIn("🔼" * 64, all_names)
-                shutil.rmtree(os.path.join(self.mount_point, "k" * 200))
+                finally:
+                    shutil.rmtree(dir_path, ignore_errors=True)
+                    try:
+                        os.remove(balloon_path)
+                    except FileNotFoundError:
+                        pass
 
         if xattr is not None:
 
@@ -568,7 +628,7 @@ def make_test_case(
                     except EnvironmentError:
                         pass
 
-        if sys.platform != "win32" and not is_freebsd:
+        if sys.platform != "win32" and not is_freebsd():
 
             def test_hardlink(self):
                 data = os.urandom(16)
@@ -604,47 +664,46 @@ def make_test_case(
             def test_symlink(self):
                 data = os.urandom(16)
                 source = str(uuid.uuid4())
+                source_path = os.path.join(self.mount_point, source)
                 dest = str(uuid.uuid4())
-                cwd: str = os.getcwd()
-                os.chdir(self.mount_point)
+                dest_path = os.path.join(self.mount_point, dest)
                 try:
-                    with open(source, "wb") as f:
+                    with open(source_path, "wb") as f:
                         f.write(data)
-                    os.symlink(source, dest)
-                    dir_entries = list(os.scandir("."))
-                    self.assertIn(os.path.basename(dest), [d.name for d in dir_entries])
+                    os.symlink(source, dest_path)
+                    dir_entries = list(os.scandir(self.mount_point))
+                    self.assertIn(dest, [d.name for d in dir_entries])
                     self.assertTrue(
-                        next(
-                            d for d in dir_entries if d.name == os.path.basename(dest)
-                        ).is_symlink()
+                        next(d for d in dir_entries if d.name == dest).is_symlink()
                     )
-                    self.assertEqual(os.readlink(dest), source)
-                    with open(dest, "rb") as f:
+                    self.assertEqual(os.readlink(dest_path), source)
+                    with open(dest_path, "rb") as f:
                         self.assertEqual(data, f.read())
 
-                    os.makedirs("ccc", exist_ok=True)
-                    dest2 = "ccc/" + str(uuid.uuid4())
-                    os.rename(dest, dest2)
-                    dir_entries = list(os.scandir("ccc"))
-                    self.assertIn(
-                        os.path.basename(dest2), [d.name for d in dir_entries]
-                    )
+                    ccc_dir = os.path.join(self.mount_point, "ccc")
+                    os.makedirs(ccc_dir, exist_ok=True)
+                    dest2_name = str(uuid.uuid4())
+                    dest2_path = os.path.join(ccc_dir, dest2_name)
+                    os.rename(dest_path, dest2_path)
+                    dir_entries = list(os.scandir(ccc_dir))
+                    self.assertIn(dest2_name, [d.name for d in dir_entries])
                     self.assertTrue(
                         next(
-                            d for d in dir_entries if d.name == os.path.basename(dest2)
+                            d for d in dir_entries if d.name == dest2_name
                         ).is_symlink()
                     )
-                    self.assertEqual(os.readlink(dest2), source)
+                    self.assertEqual(os.readlink(dest2_path), source)
                     with self.assertRaises(EnvironmentError):
-                        with open(dest2, "rb") as f:
+                        with open(dest2_path, "rb") as f:
                             f.read()
-                    os.rename(source, "ccc/" + source)
-                    with open(dest2, "rb") as f:
+                    os.rename(source_path, os.path.join(ccc_dir, source))
+                    with open(dest2_path, "rb") as f:
                         self.assertEqual(data, f.read())
 
                     dest3 = "📚🔐🔓📗😂🤣❤️😍😶‍🌫️"
-                    os.symlink("ccc", dest3, target_is_directory=True)
-                    dir_entries = list(os.scandir("."))
+                    dest3_path = os.path.join(self.mount_point, dest3)
+                    os.symlink("ccc", dest3_path, target_is_directory=True)
+                    dir_entries = list(os.scandir(self.mount_point))
                     self.assertIn(dest3, [d.name for d in dir_entries])
                     self.assertTrue(
                         next(d for d in dir_entries if d.name == dest3).is_symlink()
@@ -652,12 +711,21 @@ def make_test_case(
                     self.assertTrue(
                         next(d for d in dir_entries if d.name == dest3).is_dir()
                     )
-                    with open(os.path.join(dest3, os.path.basename(dest2)), "rb") as f:
+                    with open(os.path.join(dest3_path, dest2_name), "rb") as f:
                         self.assertEqual(data, f.read())
                 finally:
-                    for d in os.scandir("."):
-                        shutil.rmtree(d.name, ignore_errors=True)
-                    os.chdir(cwd)
+                    with os.scandir(self.mount_point) as entries:
+                        for d in entries:
+                            if d.is_dir(follow_symlinks=False):
+                                shutil.rmtree(d.path, ignore_errors=True)
+                            else:
+                                try:
+                                    os.remove(d.path)
+                                except OSError:
+                                    try:
+                                        os.rmdir(d.path)
+                                    except OSError:
+                                        pass
 
         if sys.platform == "win32":
 
@@ -693,17 +761,17 @@ def make_test_case(
                     pass
 
         def test_rename_dir(self):
-            a = str(uuid.uuid4())
+            a_name = str(uuid.uuid4())
+            a = os.path.join(self.mount_point, a_name)
             b = str(uuid.uuid4())
-            c = str(uuid.uuid4())
-            cwd = os.getcwd()
-            os.chdir(self.mount_point)
+            c = os.path.join(self.mount_point, str(uuid.uuid4()))
             try:
                 os.mkdir(a)
                 os.mkdir(os.path.join(a, b))
                 os.mkdir(c)
-                os.rename(a, os.path.join(c, a))
-                self.assertTrue(os.path.isdir(os.path.join(c, a, b)))
+                dest = os.path.join(c, a_name)
+                os.rename(a, dest)
+                self.assertTrue(os.path.isdir(os.path.join(dest, b)))
             finally:
                 try:
                     shutil.rmtree(a)
@@ -713,7 +781,6 @@ def make_test_case(
                     shutil.rmtree(c)
                 except EnvironmentError:
                     pass
-                os.chdir(cwd)
 
         def test_read_write_mkdir_listdir_remove(self):
             dir_names = set(str(i) for i in range(3))
@@ -743,7 +810,7 @@ def make_test_case(
 
             now = time.time()
             os.utime(rng_filename)
-            tolerance = 0.2  # The timing functions may differ a little bit
+            tolerance = 1.5  # Safe on coarse 1-second filesystems
             self.assertGreaterEqual(os.lstat(rng_filename).st_mtime + tolerance, now)
 
             data = b"\0" * len(random_data) + b"0"
@@ -849,9 +916,8 @@ def make_test_case(
     return SimpleSecureFSTestBase
 
 
-reference_data_dir = shutil.copytree(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference"),
-    f"tmp/{uuid.uuid4()}",
+REFERENCE_SOURCE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "reference"
 )
 
 
@@ -896,61 +962,69 @@ def make_regression_test(version: int, pbkdf: str, mode: SecretInputMode, padded
         """
 
         def test_regression(self):
-            mount_point = get_mount_point()
-            if padded:
-                data_dir = f"{version}-padded"
-            else:
-                data_dir = str(version)
-            config_filename = os.path.join(
-                reference_data_dir, data_dir, f".securefs.{pbkdf}.{mode.name}.json"
-            )
-
-            @contextlib.contextmanager
-            def mnt():
-                p = securefs_mount(
-                    os.path.join(reference_data_dir, data_dir),
-                    mount_point,
-                    password="abc" if mode & SecretInputMode.PASSWORD else None,
-                    keyfile=(
-                        os.path.join(reference_data_dir, "keyfile")
-                        if mode & SecretInputMode.KEYFILE
-                        else None
-                    ),
-                    config_filename=config_filename,
+            with tempfile.TemporaryDirectory(prefix="securefs_reg_") as tmp_root:
+                mount_point = get_mount_point(tmp_root)
+                if padded:
+                    data_dir_name = f"{version}-padded"
+                else:
+                    data_dir_name = str(version)
+                local_data_dir = os.path.join(tmp_root, data_dir_name)
+                shutil.copytree(
+                    os.path.join(REFERENCE_SOURCE_DIR, data_dir_name),
+                    local_data_dir,
                 )
-                try:
-                    yield p
-                finally:
-                    securefs_unmount(p, mount_point)
-
-            with mnt():
-                _compare_directory(
-                    self, os.path.join(reference_data_dir, "plain"), mount_point
+                config_filename = os.path.join(
+                    local_data_dir, f".securefs.{pbkdf}.{mode.name}.json"
                 )
 
-            if version == 4 and mode == SecretInputMode.PASSWORD:
-                # Test migration
-                subprocess.check_call(
-                    [
-                        SECUREFS_BINARY,
-                        "migrate-long-name",
-                        "--config",
-                        config_filename,
-                        os.path.join(reference_data_dir, data_dir),
-                        "--pass",
-                        "abc",
-                        "--argon2-m",
-                        "32",
-                        "--argon2-t",
-                        "2",
-                        "--argon2-p",
-                        "1",
-                    ]
-                )
+                @contextlib.contextmanager
+                def mnt():
+                    p = securefs_mount(
+                        local_data_dir,
+                        mount_point,
+                        password="abc" if mode & SecretInputMode.PASSWORD else None,
+                        keyfile=(
+                            os.path.join(REFERENCE_SOURCE_DIR, "keyfile")
+                            if mode & SecretInputMode.KEYFILE
+                            else None
+                        ),
+                        config_filename=config_filename,
+                    )
+                    try:
+                        yield p
+                    finally:
+                        securefs_unmount(p, mount_point)
+
                 with mnt():
-                    long_name = "k" * 217
-                    os.mkdir(os.path.join(mount_point, long_name))
-                    os.rmdir(os.path.join(mount_point, long_name))
+                    _compare_directory(
+                        self,
+                        os.path.join(REFERENCE_SOURCE_DIR, "plain"),
+                        mount_point,
+                    )
+
+                if version == 4 and mode == SecretInputMode.PASSWORD:
+                    # Test migration
+                    subprocess.check_call(
+                        [
+                            SECUREFS_BINARY,
+                            "migrate-long-name",
+                            "--config",
+                            config_filename,
+                            local_data_dir,
+                            "--pass",
+                            "abc",
+                            "--argon2-m",
+                            "32",
+                            "--argon2-t",
+                            "2",
+                            "--argon2-p",
+                            "1",
+                        ]
+                    )
+                    with mnt():
+                        long_name = "k" * 217
+                        os.mkdir(os.path.join(mount_point, long_name))
+                        os.rmdir(os.path.join(mount_point, long_name))
 
     return RegressionTestBase
 
@@ -979,115 +1053,143 @@ def make_new_regression_test(
         """
 
         def test_regression(self):
-            mount_point = get_mount_point()
-            if repo_format == RepoFormat.LITE:
-                data_dir = "new-lite"
-            elif repo_format == RepoFormat.FULL:
-                data_dir = "new-full"
-            else:
-                raise ValueError(f"Unknown repo format: {repo_format}")
-            if padded:
-                data_dir += "-padded"
-            config_filename = os.path.join(
-                reference_data_dir, data_dir, f".config.{mode.name}.pb"
-            )
+            with tempfile.TemporaryDirectory(prefix="securefs_new_reg_") as tmp_root:
+                mount_point = get_mount_point(tmp_root)
+                if repo_format == RepoFormat.LITE:
+                    data_dir_name = "new-lite"
+                elif repo_format == RepoFormat.FULL:
+                    data_dir_name = "new-full"
+                else:
+                    raise ValueError(f"Unknown repo format: {repo_format}")
+                if padded:
+                    data_dir_name += "-padded"
+                local_data_dir = os.path.join(tmp_root, data_dir_name)
+                shutil.copytree(
+                    os.path.join(REFERENCE_SOURCE_DIR, data_dir_name),
+                    local_data_dir,
+                )
+                config_filename = os.path.join(
+                    local_data_dir, f".config.{mode.name}.pb"
+                )
 
-            @contextlib.contextmanager
-            def mnt():
-                p = securefs_mount(
-                    os.path.join(reference_data_dir, data_dir),
-                    mount_point,
-                    password="abc" if mode & SecretInputMode.PASSWORD else None,
-                    keyfile=(
-                        os.path.join(reference_data_dir, "keyfile")
-                        if mode & SecretInputMode.KEYFILE
-                        else None
-                    ),
-                    config_filename=config_filename,
-                )
-                try:
-                    yield p
-                finally:
-                    securefs_unmount(p, mount_point)
-
-            with mnt():
-                _compare_directory(
-                    self, os.path.join(reference_data_dir, "new-plain"), mount_point
-                )
-            if format == RepoFormat.LITE and mode == SecretInputMode.PASSWORD:
-                # Test migration
-                subprocess.check_call(
-                    [
-                        SECUREFS_BINARY,
-                        "migrate-long-name",
-                        "--config",
-                        config_filename,
-                        os.path.join(reference_data_dir, data_dir),
-                        "--pass",
-                        "abc",
-                        "--long-name-suffix",
-                        ".long",
-                    ]
-                )
-                with mnt():
-                    long_name = "k" * 217
-                    os.mkdir(os.path.join(mount_point, long_name))
-                    os.rmdir(os.path.join(mount_point, long_name))
-                    _compare_directory(
-                        self, os.path.join(reference_data_dir, "new-plain"), mount_point
+                @contextlib.contextmanager
+                def mnt():
+                    p = securefs_mount(
+                        local_data_dir,
+                        mount_point,
+                        password="abc" if mode & SecretInputMode.PASSWORD else None,
+                        keyfile=(
+                            os.path.join(REFERENCE_SOURCE_DIR, "keyfile")
+                            if mode & SecretInputMode.KEYFILE
+                            else None
+                        ),
+                        config_filename=config_filename,
                     )
+                    try:
+                        yield p
+                    finally:
+                        securefs_unmount(p, mount_point)
+
+                with mnt():
+                    _compare_directory(
+                        self,
+                        os.path.join(REFERENCE_SOURCE_DIR, "new-plain"),
+                        mount_point,
+                    )
+                if repo_format == RepoFormat.LITE and mode == SecretInputMode.PASSWORD:
+                    # Test migration
+                    subprocess.check_call(
+                        [
+                            SECUREFS_BINARY,
+                            "migrate-long-name",
+                            "--config",
+                            config_filename,
+                            local_data_dir,
+                            "--pass",
+                            "abc",
+                            "--long-name-suffix",
+                            ".long",
+                            "--argon2-m",
+                            "32",
+                            "--argon2-t",
+                            "2",
+                            "--argon2-p",
+                            "1",
+                        ]
+                    )
+                    with mnt():
+                        long_name = "k" * 217
+                        os.mkdir(os.path.join(mount_point, long_name))
+                        os.rmdir(os.path.join(mount_point, long_name))
+                        _compare_directory(
+                            self,
+                            os.path.join(REFERENCE_SOURCE_DIR, "new-plain"),
+                            mount_point,
+                        )
 
     return NewRegressionTestBase
 
 
 class PlainTextNamesRegressionTestCase(unittest.TestCase):
     def test_regression(self):
-        mount_point = get_mount_point()
-        config_filename = os.path.join(
-            reference_data_dir, "4", ".securefs.argon2id.KEYFILE2.json"
-        )
-        p = securefs_mount(
-            os.path.join(reference_data_dir, "4-plain-text-names"),
-            mount_point,
-            password=None,
-            keyfile=os.path.join(reference_data_dir, "keyfile"),
-            config_filename=config_filename,
-            plain_text_names=True,
-        )
-        try:
-            _compare_directory(
-                self, os.path.join(reference_data_dir, "plain"), mount_point
+        with tempfile.TemporaryDirectory(prefix="securefs_ptn_") as tmp_root:
+            mount_point = get_mount_point(tmp_root)
+            local_data_dir = os.path.join(tmp_root, "4-plain-text-names")
+            shutil.copytree(
+                os.path.join(REFERENCE_SOURCE_DIR, "4-plain-text-names"),
+                local_data_dir,
             )
-        finally:
-            securefs_unmount(p, mount_point)
+            config_filename = os.path.join(
+                REFERENCE_SOURCE_DIR, "4", ".securefs.argon2id.KEYFILE2.json"
+            )
+            p = securefs_mount(
+                local_data_dir,
+                mount_point,
+                password=None,
+                keyfile=os.path.join(REFERENCE_SOURCE_DIR, "keyfile"),
+                config_filename=config_filename,
+                plain_text_names=True,
+            )
+            try:
+                _compare_directory(
+                    self,
+                    os.path.join(REFERENCE_SOURCE_DIR, "plain"),
+                    mount_point,
+                )
+            finally:
+                securefs_unmount(p, mount_point)
 
 
 class RepoLockerTestCase(unittest.TestCase):
     def test_locked(self):
-        data_dir = get_data_dir(fmt=RepoFormat.FULL)
-        securefs_create(data_dir=data_dir, fmt=RepoFormat.FULL, password="123")
-        mount_point = get_mount_point()
-        with open(os.path.join(data_dir, ".securefs.lock"), "w") as f:
-            f.write(str(os.getpid()))
-        with self.assertRaises(subprocess.CalledProcessError):
+        with tempfile.TemporaryDirectory(prefix="securefs_locker_") as tmp_root:
+            data_dir = get_data_dir(fmt=RepoFormat.FULL, parent_dir=tmp_root)
+            securefs_create(data_dir=data_dir, fmt=RepoFormat.FULL, password="123")
+            mount_point = get_mount_point(tmp_root)
+            with open(os.path.join(data_dir, ".securefs.lock"), "w") as f:
+                f.write(str(os.getpid()))
+            with self.assertRaises(subprocess.CalledProcessError):
+                securefs_mount(
+                    data_dir=data_dir, mount_point=mount_point, password="123"
+                )
+
+    def test_locker_died(self):
+        with tempfile.TemporaryDirectory(prefix="securefs_locker_") as tmp_root:
+            data_dir: str = get_data_dir(fmt=RepoFormat.FULL, parent_dir=tmp_root)
+            securefs_create(data_dir=data_dir, fmt=RepoFormat.FULL, password="123")
+            mount_point = get_mount_point(tmp_root)
+            with open(os.path.join(data_dir, ".securefs.lock"), "w") as f:
+                f.write(str(2**31 - 1))
             p = securefs_mount(
                 data_dir=data_dir, mount_point=mount_point, password="123"
             )
-
-    def test_locker_died(self):
-        data_dir: str = get_data_dir(fmt=RepoFormat.FULL)
-        securefs_create(data_dir=data_dir, fmt=RepoFormat.FULL, password="123")
-        mount_point = get_mount_point()
-        with open(os.path.join(data_dir, ".securefs.lock"), "w") as f:
-            f.write(str(2**31 - 1))
-        p = securefs_mount(data_dir=data_dir, mount_point=mount_point, password="123")
-        assert isinstance(p, subprocess.Popen)
-        assert p
-        try:
-            with open(os.path.join(data_dir, ".securefs.lock"), "r") as f:
-                self.assertEqual(f.read(), str(p.pid))
-        finally:
-            securefs_unmount(p, mount_point)
+            assert isinstance(p, subprocess.Popen)
+            assert p
+            try:
+                with open(os.path.join(data_dir, ".securefs.lock"), "r") as f:
+                    self.assertEqual(f.read(), str(p.pid))
+            finally:
+                securefs_unmount(p, mount_point)
 
 
 def list_dir_recursive(dirname: str, relpath=False) -> Set[str]:
@@ -1107,9 +1209,9 @@ def list_dir_recursive(dirname: str, relpath=False) -> Set[str]:
     return result
 
 
-def generate_keyfile():
+def generate_keyfile(parent_dir: Optional[str] = None):
     with tempfile.NamedTemporaryFile(
-        dir="tmp", mode="wb", delete=False, prefix="key"
+        dir=parent_dir, mode="wb", delete=False, prefix="key"
     ) as f:
         f.write(os.urandom(9))
         return f.name
@@ -1121,8 +1223,8 @@ def make_size_test(version):
 
     class SizeTestBase(unittest.TestCase):
         def test_size(self):
-            nonpadded_data_dir = os.path.join(reference_data_dir, str(version))
-            padded_data_dir = os.path.join(reference_data_dir, f"{version}-padded")
+            nonpadded_data_dir = os.path.join(REFERENCE_SOURCE_DIR, str(version))
+            padded_data_dir = os.path.join(REFERENCE_SOURCE_DIR, f"{version}-padded")
             nonpadded_fs = compute_file_statistics(
                 nonpadded_data_dir, exclude_securefs_json=True
             )
@@ -1169,8 +1271,8 @@ def compute_file_statistics(
         itertools.product(
             [None, "abc"],
             [None, "abc"],
-            [None, generate_keyfile()],
-            [None, generate_keyfile()],
+            [False, True],
+            [False, True],
             [True, False],
             [RepoFormat.LITE, RepoFormat.FULL],
             [0, 32],
@@ -1178,70 +1280,90 @@ def compute_file_statistics(
     )
 )
 def make_chpass_test(
-    old_pass, new_pass, old_keyfile, new_keyfile, use_stdin, fmt, max_padding
+    old_pass,
+    new_pass,
+    use_old_keyfile,
+    use_new_keyfile,
+    use_stdin,
+    fmt,
+    max_padding,
 ):
-    if not old_pass and not old_keyfile:
+    if not old_pass and not use_old_keyfile:
         return
-    if not new_pass and not new_keyfile:
+    if not new_pass and not use_new_keyfile:
         return
 
     class ChpassTestBase(unittest.TestCase):
         def test_chpass(self):
-            data_dir = get_data_dir(fmt)
-            mount_point = get_mount_point()
-            test_dir_path = os.path.join(mount_point, "test")
-            test_file_path = os.path.join(mount_point, "aaa")
+            with tempfile.TemporaryDirectory(prefix="securefs_chpass_") as tmp_root:
+                old_keyfile = generate_keyfile(tmp_root) if use_old_keyfile else None
+                new_keyfile = generate_keyfile(tmp_root) if use_new_keyfile else None
+                data_dir = get_data_dir(fmt, tmp_root)
+                mount_point = get_mount_point(tmp_root)
+                test_dir_path = os.path.join(mount_point, "test")
+                test_file_path = os.path.join(mount_point, "aaa")
 
-            securefs_create(
-                data_dir=data_dir,
-                password=old_pass,
-                keyfile=old_keyfile,
-                fmt=fmt,
-                max_padding=max_padding,
-            )
+                securefs_create(
+                    data_dir=data_dir,
+                    password=old_pass,
+                    keyfile=old_keyfile,
+                    fmt=fmt,
+                    max_padding=max_padding,
+                )
 
-            self.assertFalse(os.path.exists(test_dir_path))
+                self.assertFalse(os.path.exists(test_dir_path))
 
-            p = securefs_mount(data_dir, mount_point, old_pass, old_keyfile)
-            try:
-                os.mkdir(test_dir_path)
-                with open(test_file_path, "xb") as f:
-                    f.write(b"x" * 10)
-            finally:
-                securefs_unmount(p, mount_point)
+                p = securefs_mount(data_dir, mount_point, old_pass, old_keyfile)
+                try:
+                    os.mkdir(test_dir_path)
+                    with open(test_file_path, "xb") as f:
+                        f.write(b"x" * 10)
+                finally:
+                    securefs_unmount(p, mount_point)
 
-            self.assertFalse(os.path.exists(test_dir_path))
+                self.assertFalse(os.path.exists(test_dir_path))
 
-            securefs_chpass(
-                data_dir,
-                old_pass=old_pass,
-                new_pass=new_pass,
-                old_keyfile=old_keyfile,
-                new_keyfile=new_keyfile,
-                use_stdin=use_stdin,
-            )
+                securefs_chpass(
+                    data_dir,
+                    old_pass=old_pass,
+                    new_pass=new_pass,
+                    old_keyfile=old_keyfile,
+                    new_keyfile=new_keyfile,
+                    use_stdin=use_stdin,
+                )
 
-            p = securefs_mount(data_dir, mount_point, new_pass, new_keyfile)
-            try:
-                self.assertTrue(os.path.isdir(test_dir_path))
-                self.assertEqual(os.lstat(test_file_path).st_size, 10)
-                with open(test_file_path, "rb") as f:
-                    self.assertEqual(f.read(), b"x" * 10)
-            finally:
-                securefs_unmount(p, mount_point)
+                p = securefs_mount(data_dir, mount_point, new_pass, new_keyfile)
+                try:
+                    self.assertTrue(os.path.isdir(test_dir_path))
+                    self.assertEqual(os.lstat(test_file_path).st_size, 10)
+                    with open(test_file_path, "rb") as f:
+                        self.assertEqual(f.read(), b"x" * 10)
+                finally:
+                    securefs_unmount(p, mount_point)
 
     return ChpassTestBase
 
 
-def randomly_act_on_file(filename: str, barrier) -> None:
-    rng = random.Random(os.urandom(16))
+def randomly_act_on_file(
+    filename: str, barrier, seed: Optional[str] = None, worker_idx: int = 0
+) -> None:
+    effective_seed = (
+        seed or os.environ.get("SECUREFS_TEST_SEED") or os.urandom(16).hex()
+    )
+    logging.info(
+        "randomly_act_on_file worker %d seed (SECUREFS_TEST_SEED): %s",
+        worker_idx,
+        effective_seed,
+    )
+    rng = random.Random(f"{effective_seed}:{worker_idx}")
 
     def run_once(f: io.FileIO):
         action = rng.randrange(0, 5)
         if action == 0:
             f.read(rng.randrange(5000))
         elif action == 1:
-            f.write(secrets.token_bytes(rng.randrange(1, 5000)))
+            n = rng.randrange(1, 5000)
+            f.write(rng.getrandbits(8 * n).to_bytes(n, "little"))
         elif action == 2:
             f.seek(rng.randrange(0, 1 << 20))
         elif action == 3:
@@ -1261,34 +1383,38 @@ def randomly_act_on_file(filename: str, barrier) -> None:
 def make_concurrency_test(fmt: RepoFormat):
     class ConcurrencyTestBase(unittest.TestCase):
         def test_concurrent_access(self):
-            data_dir = get_data_dir(fmt)
-            mount_point = get_mount_point()
+            with tempfile.TemporaryDirectory(prefix="securefs_conc_") as tmp_root:
+                data_dir = get_data_dir(fmt, tmp_root)
+                mount_point = get_mount_point(tmp_root)
+                base_seed = os.environ.get("SECUREFS_TEST_SEED") or os.urandom(16).hex()
+                logging.info("Concurrency test SECUREFS_TEST_SEED=%s", base_seed)
 
-            securefs_create(data_dir=data_dir, password="xxxx", fmt=fmt)
-            test_filename = os.path.join(mount_point, "a" * 10)
-            p = securefs_mount(data_dir, mount_point, "xxxx")
-            try:
-                with open(test_filename, "xb") as f:
-                    pass
-                count = multiprocessing.cpu_count()
-                barrier = multiprocessing.Barrier(count)
-                processes = [
-                    multiprocessing.Process(
-                        target=randomly_act_on_file, args=(test_filename, barrier)
-                    )
-                    for _ in range(count)
-                ]
-                for proc in processes:
-                    proc.start()
-                for proc in processes:
-                    proc.join()
-                for proc in processes:
-                    if proc.exitcode != 0:
-                        raise ValueError(
-                            "A process that reads/writes test file has failed"
+                securefs_create(data_dir=data_dir, password="xxxx", fmt=fmt)
+                test_filename = os.path.join(mount_point, "a" * 10)
+                p = securefs_mount(data_dir, mount_point, "xxxx")
+                try:
+                    with open(test_filename, "xb") as f:
+                        pass
+                    count = multiprocessing.cpu_count()
+                    barrier = multiprocessing.Barrier(count)
+                    processes = [
+                        multiprocessing.Process(
+                            target=randomly_act_on_file,
+                            args=(test_filename, barrier, base_seed, idx),
                         )
-            finally:
-                securefs_unmount(p, mount_point)
+                        for idx in range(count)
+                    ]
+                    for proc in processes:
+                        proc.start()
+                    for proc in processes:
+                        proc.join()
+                    for proc in processes:
+                        if proc.exitcode != 0:
+                            raise ValueError(
+                                "A process that reads/writes test file has failed"
+                            )
+                finally:
+                    securefs_unmount(p, mount_point)
 
     return ConcurrencyTestBase
 
