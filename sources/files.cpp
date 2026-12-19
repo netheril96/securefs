@@ -82,11 +82,11 @@ namespace securefs
 {
 void FileBase::initialize_empty(uint32_t mode, uint32_t uid, uint32_t gid)
 {
-    if (uid == -1)
+    if (uid == static_cast<uint32_t>(-1))
     {
         uid = OSService::get_default().getuid();
     }
-    if (gid == -1)
+    if (gid == static_cast<uint32_t>(-1))
     {
         gid = OSService::get_default().getgid();
     }

@@ -10,7 +10,7 @@ namespace securefs
 ResettableTimer::~ResettableTimer()
 {
     {
-        absl::MutexLock ml(&mu_);
+        absl::MutexLock ml(mu_);
         is_exiting_ = true;
     }
     if (work_thread_.joinable())
@@ -21,7 +21,7 @@ ResettableTimer::~ResettableTimer()
 
 void ResettableTimer::setTimePoint(absl::Time trigger_time)
 {
-    absl::MutexLock ml(&mu_);
+    absl::MutexLock ml(mu_);
     // If the new time point is in the future, then we can just let the work thread wake up
     // naturally.
     should_wake_up_ = trigger_time < this->trigger_time_;
@@ -34,7 +34,7 @@ void ResettableTimer::setTimePoint(absl::Time trigger_time)
             {
                 while (true)
                 {
-                    absl::MutexLock ml(&mu_);
+                    absl::MutexLock ml(mu_);
                     mu_.AwaitWithDeadline(absl::Condition(
                                               +[](const ResettableTimer* t)
                                                    ABSL_EXCLUSIVE_LOCKS_REQUIRED(t->mu_)
