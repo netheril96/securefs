@@ -714,5 +714,208 @@ namespace
         CHECK(read_file(*reopened, p_long_nested, 16) == "long-nested-data");
         CHECK(read_file(*reopened, p_long_nested2, 16) == "deep-nested-data");
     }
+
+    TEST_CASE("Lite vrmdir verifies emptiness before deleting .long_names.db")
+    {
+        testing::TempDir temp_dir("securefs_lite_vrmdir_");
+        auto root = temp_dir.os_service();
+
+        DecryptedSecurefsParams params;
+        params.mutable_size_params()->set_block_size(4096);
+        params.mutable_size_params()->set_iv_size(16);
+        params.mutable_size_params()->set_max_padding_size(0);
+        auto k = make_lite_test_key(13);
+        std::string key_str(reinterpret_cast<const char*>(k.data()), k.size());
+        params.mutable_lite_format_params()->set_content_key(key_str);
+        params.mutable_lite_format_params()->set_padding_key(key_str);
+        params.mutable_lite_format_params()->set_name_key(key_str);
+        params.mutable_lite_format_params()->set_xattr_key(key_str);
+        params.mutable_lite_format_params()->set_long_name_threshold(10);
+        params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+
+        auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+        fuse_context ctx{};
+
+        auto expect_errno = [&](auto&& fn, int expected_errno)
+        {
+            try
+            {
+                fn();
+                FAIL("Expected ExceptionBase with errno " << expected_errno);
+            }
+            catch (const ExceptionBase& ex)
+            {
+                CHECK(ex.error_number() == expected_errno);
+            }
+        };
+
+        auto list_dir = [&](const char* path)
+        {
+            fuse_file_info dinfo{};
+            REQUIRE(ops->vopendir(path, &dinfo, &ctx) == 0);
+            std::vector<std::string> names;
+            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            {
+                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                return 0;
+            };
+            REQUIRE(ops->vreaddir(path, &names, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops->vreleasedir(path, &dinfo, &ctx) == 0);
+            std::sort(names.begin(), names.end());
+            return names;
+        };
+
+        auto count_long_name_tables = [&]()
+        {
+            int count = 0;
+            root->recursive_traverse(".",
+                                     [&](const std::string&, const std::string& name, int)
+                                     {
+                                         if (name == kLongNameTableFileName)
+                                             ++count;
+                                     });
+            return count;
+        };
+
+        // 1. Short-named directory containing a long-named file (so .long_names.db exists inside)
+        REQUIRE(ops->vmkdir("/shortdir", 0755, &ctx) == 0);
+        const char* child_long = "/shortdir/very_long_child_filename_inside_dir.txt";
+        {
+            fuse_file_info info{};
+            REQUIRE(ops->vcreate(child_long, 0644, &info, &ctx) == 0);
+            REQUIRE(ops->vwrite(child_long, "keep-child", 10, 0, &info, &ctx) == 10);
+            REQUIRE(ops->vrelease(child_long, &info, &ctx) == 0);
+        }
+        REQUIRE(count_long_name_tables() == 1);
+
+        expect_errno([&] { ops->vrmdir("/shortdir", &ctx); }, ENOTEMPTY);
+        CHECK(count_long_name_tables() == 1);
+        CHECK(list_dir("/shortdir")
+              == std::vector<std::string>{".", "..", "very_long_child_filename_inside_dir.txt"});
+        {
+            fuse_file_info info{};
+            info.flags = O_RDONLY;
+            REQUIRE(ops->vopen(child_long, &info, &ctx) == 0);
+            char buf[10]{};
+            CHECK(ops->vread(child_long, buf, sizeof(buf), 0, &info, &ctx) == 10);
+            CHECK(std::string_view(buf, 10) == "keep-child");
+            REQUIRE(ops->vrelease(child_long, &info, &ctx) == 0);
+        }
+
+        // 2. Non-empty long-named directory: vrmdir fails with ENOTEMPTY and preserves parent
+        // .long_names.db mapping for the directory itself
+        const char* long_dir = "/this_is_a_very_long_directory_name";
+        const char* long_dir_child
+            = "/this_is_a_very_long_directory_name/another_very_long_child_name.txt";
+        REQUIRE(ops->vmkdir(long_dir, 0755, &ctx) == 0);
+        {
+            fuse_file_info info{};
+            REQUIRE(ops->vcreate(long_dir_child, 0644, &info, &ctx) == 0);
+            REQUIRE(ops->vrelease(long_dir_child, &info, &ctx) == 0);
+        }
+        REQUIRE(count_long_name_tables() == 3);
+        expect_errno([&] { ops->vrmdir(long_dir, &ctx); }, ENOTEMPTY);
+        CHECK(count_long_name_tables() == 3);
+        CHECK(list_dir(long_dir)
+              == std::vector<std::string>{".", "..", "another_very_long_child_name.txt"});
+        {
+            auto root_entries = list_dir("/");
+            CHECK(std::find(root_entries.begin(),
+                            root_entries.end(),
+                            "this_is_a_very_long_directory_name")
+                  != root_entries.end());
+        }
+
+        // 3. Regular file fails with ENOTDIR (and stays intact), missing path fails with ENOENT
+        {
+            fuse_file_info info{};
+            REQUIRE(ops->vcreate("/regular.txt", 0644, &info, &ctx) == 0);
+            REQUIRE(ops->vwrite("/regular.txt", "abc", 3, 0, &info, &ctx) == 3);
+            REQUIRE(ops->vrelease("/regular.txt", &info, &ctx) == 0);
+        }
+        expect_errno([&] { ops->vrmdir("/regular.txt", &ctx); }, ENOTDIR);
+        fuse_stat st{};
+        CHECK(ops->vgetattr("/regular.txt", &st, &ctx) == 0);
+        expect_errno([&] { ops->vrmdir("/missing_dir", &ctx); }, ENOENT);
+
+        // 4. Empty directory that still has .long_names.db inside succeeds cleanly
+        REQUIRE(ops->vunlink(child_long, &ctx) == 0);
+        CHECK(ops->vrmdir("/shortdir", &ctx) == 0);
+        CHECK(ops->vgetattr("/shortdir", &st, &ctx) == -ENOENT);
+        CHECK(count_long_name_tables() == 2);
+
+        REQUIRE(ops->vunlink(long_dir_child, &ctx) == 0);
+        CHECK(ops->vrmdir(long_dir, &ctx) == 0);
+        CHECK(ops->vgetattr(long_dir, &st, &ctx) == -ENOENT);
+        CHECK(count_long_name_tables() == 1);
+
+        // 5. Symlink (including symlink to an empty directory containing .long_names.db) fails
+        // with ENOTDIR and does not delete target directory or its .long_names.db
+        if (!is_windows())
+        {
+            REQUIRE(ops->vmkdir("/target_empty", 0755, &ctx) == 0);
+            std::string enc_target_empty;
+            {
+                auto trav = root->create_traverser(".");
+                std::string entry_name;
+                fuse_stat entry_st{};
+                while (trav->next(&entry_name, nullptr))
+                {
+                    if (entry_name != "." && entry_name != ".." && root->stat(entry_name, &entry_st)
+                        && (entry_st.st_mode & S_IFMT) == S_IFDIR)
+                    {
+                        enc_target_empty = entry_name;
+                        break;
+                    }
+                }
+            }
+            REQUIRE(!enc_target_empty.empty());
+
+            const char* target_long_file = "/target_empty/very_long_file_to_seed_long_names_db.txt";
+            {
+                fuse_file_info info{};
+                REQUIRE(ops->vcreate(target_long_file, 0644, &info, &ctx) == 0);
+                REQUIRE(ops->vrelease(target_long_file, &info, &ctx) == 0);
+            }
+            REQUIRE(ops->vunlink(target_long_file, &ctx) == 0);
+            REQUIRE(count_long_name_tables() == 2);
+
+            REQUIRE(ops->vsymlink("target_empty", "/vlink_to_target", &ctx) == 0);
+            expect_errno([&] { ops->vrmdir("/vlink_to_target", &ctx); }, ENOTDIR);
+            CHECK(ops->vgetattr("/vlink_to_target", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFLNK);
+            CHECK(count_long_name_tables() == 2);
+
+            std::string enc_link_name;
+            {
+                auto trav = root->create_traverser(".");
+                std::string entry_name;
+                fuse_stat entry_st{};
+                while (trav->next(&entry_name, nullptr))
+                {
+                    if (entry_name != "." && entry_name != ".." && root->stat(entry_name, &entry_st)
+                        && (entry_st.st_mode & S_IFMT) == S_IFLNK)
+                    {
+                        enc_link_name = entry_name;
+                        break;
+                    }
+                }
+            }
+            REQUIRE(!enc_link_name.empty());
+            root->remove_file(enc_link_name);
+            root->symlink(enc_target_empty, enc_link_name);
+
+            expect_errno([&] { ops->vrmdir("/vlink_to_target", &ctx); }, ENOTDIR);
+            CHECK(count_long_name_tables() == 2);
+            CHECK(ops->vgetattr("/target_empty", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+            CHECK(root->stat(enc_link_name, &st));
+            CHECK((st.st_mode & S_IFMT) == S_IFLNK);
+
+            REQUIRE(ops->vunlink("/vlink_to_target", &ctx) == 0);
+            CHECK(ops->vrmdir("/target_empty", &ctx) == 0);
+            CHECK(count_long_name_tables() == 1);
+        }
+    }
 }    // namespace
 }    // namespace securefs::lite_format
