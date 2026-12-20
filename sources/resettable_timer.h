@@ -42,7 +42,8 @@ private:
     std::function<void()> callback_;
     const std::shared_ptr<TimerClock> clock_;
     absl::Time trigger_time_ ABSL_GUARDED_BY(mu_) = absl::UniversalEpoch();
-    bool should_wake_up_ ABSL_GUARDED_BY(mu_) = false;
+    bool armed_ ABSL_GUARDED_BY(mu_) = false;
+    bool deadline_changed_ ABSL_GUARDED_BY(mu_) = false;
     bool is_exiting_ ABSL_GUARDED_BY(mu_) = false;
     std::thread work_thread_ ABSL_GUARDED_BY(mu_);
 };

@@ -29,24 +29,29 @@ ResettableTimer::ResettableTimer(std::function<void()> callback, std::shared_ptr
 
 ResettableTimer::~ResettableTimer()
 {
+    std::thread thread_to_join;
     {
         absl::MutexLock ml(mu_);
         is_exiting_ = true;
+        thread_to_join = std::move(work_thread_);
+        clock_->notify();
     }
-    if (work_thread_.joinable())
+    if (thread_to_join.joinable())
     {
-        work_thread_.join();
+        thread_to_join.join();
     }
 }
 
 void ResettableTimer::setTimePoint(absl::Time trigger_time)
 {
     absl::MutexLock ml(mu_);
-    // If the new time point is in the future, then we can just let the work thread wake up
-    // naturally.
-    should_wake_up_ = trigger_time < this->trigger_time_;
-    this->trigger_time_ = trigger_time;
-    clock_->notify();
+    if (is_exiting_)
+    {
+        return;
+    }
+    trigger_time_ = trigger_time;
+    armed_ = true;
+    deadline_changed_ = true;
 
     if (!work_thread_.joinable())
     {
@@ -55,28 +60,50 @@ void ResettableTimer::setTimePoint(absl::Time trigger_time)
             {
                 while (true)
                 {
-                    absl::MutexLock ml(mu_);
-                    clock_->await_with_deadline(
-                        mu_,
-                        absl::Condition(
-                            +[](const ResettableTimer* t) ABSL_EXCLUSIVE_LOCKS_REQUIRED(t->mu_)
-                            { return t->should_wake_up_ || t->is_exiting_; },
-                            this),
-                        this->trigger_time_);
-                    if (is_exiting_)
+                    bool should_fire = false;
                     {
-                        return;
+                        absl::MutexLock ml(mu_);
+                        while (!is_exiting_)
+                        {
+                            if (!armed_)
+                            {
+                                clock_->await_with_deadline(
+                                    mu_,
+                                    absl::Condition(
+                                        +[](const ResettableTimer* t) ABSL_EXCLUSIVE_LOCKS_REQUIRED(
+                                             t->mu_) { return t->is_exiting_ || t->armed_; },
+                                        this),
+                                    absl::InfiniteFuture());
+                                continue;
+                            }
+                            deadline_changed_ = false;
+                            if (clock_->now() >= trigger_time_)
+                            {
+                                armed_ = false;
+                                should_fire = true;
+                                break;
+                            }
+                            clock_->await_with_deadline(
+                                mu_,
+                                absl::Condition(
+                                    +[](const ResettableTimer* t) ABSL_EXCLUSIVE_LOCKS_REQUIRED(
+                                         t->mu_) { return t->is_exiting_ || t->deadline_changed_; },
+                                    this),
+                                trigger_time_);
+                        }
+                        if (is_exiting_)
+                        {
+                            return;
+                        }
                     }
-                    should_wake_up_ = false;
-                    auto now = clock_->now();
-                    if (now >= this->trigger_time_)
+                    if (should_fire)
                     {
-                        break;
+                        callback_();
                     }
                 }
-                callback_();
             });
     }
+    clock_->notify();
 }
 
 }    // namespace securefs
