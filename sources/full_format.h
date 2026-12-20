@@ -10,19 +10,28 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
 
 namespace securefs::full_format
 {
+struct ProcessProbe
+{
+    std::function<pid_t()> current_pid = OSService::get_current_process_id;
+    std::function<bool(pid_t)> is_running = OSService::is_process_running;
+};
+
 class RepoLocker
 {
 public:
     static inline constexpr const char* kLockFileName = ".securefs.lock";
 
-    RepoLocker(std::shared_ptr<OSService> root, StrongType<bool, tReadOnly> readonly)
-        : root_(std::move(root))
+    RepoLocker(std::shared_ptr<OSService> root,
+               StrongType<bool, tReadOnly> readonly,
+               ProcessProbe probe = {})
+        : root_(std::move(root)), probe_(normalize_probe(std::move(probe)))
     {
         if (readonly.get())
         {
@@ -44,10 +53,24 @@ public:
 private:
     DISABLE_COPY_MOVE(RepoLocker)
 
+    static ProcessProbe normalize_probe(ProcessProbe probe)
+    {
+        if (!probe.current_pid)
+        {
+            probe.current_pid = OSService::get_current_process_id;
+        }
+        if (!probe.is_running)
+        {
+            probe.is_running = OSService::is_process_running;
+        }
+        return probe;
+    }
+
     void check_lock_file();
     std::shared_ptr<FileStream> open_lock_stream_checked();
 
     std::shared_ptr<OSService> root_;
+    const ProcessProbe probe_;
     std::shared_ptr<FileStream> lock_stream_;
 };
 class FuseHighLevelOps : public ::securefs::FuseHighLevelOpsBase
