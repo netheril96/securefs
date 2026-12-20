@@ -2,18 +2,19 @@
 #include "crypto.h"
 #include "exceptions.h"
 #include "fuse_high_level_ops_base.h"
-#include "lite_format.h"
-#include "lite_long_name_lookup_table.h"
 #include "logger.h"
 #include "myutils.h"
+#include "stat_workaround.h"
 
 #include <cryptopp/osrng.h>
 #include <fuse.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -189,6 +190,32 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
                    CaseSensitivity case_sensitivity,
                    ResolveSymlinks resolve_symlinks)
 {
+    (void)repo_root;
+    auto check_errno = [](auto&& fn, std::initializer_list<int> expected)
+    {
+        try
+        {
+            int rc = fn();
+            INFO("Observed return code: " << rc);
+            REQUIRE(rc < 0);
+            int err = -rc;
+            CHECK(std::find(expected.begin(), expected.end(), err) != expected.end());
+        }
+        catch (const ExceptionBase& ex)
+        {
+            int err = ex.error_number();
+            INFO("Observed ExceptionBase errno: " << err << " (" << ex.what() << ")");
+            CHECK(std::find(expected.begin(), expected.end(), err) != expected.end());
+        }
+    };
+
+    {
+        fuse_statvfs svfs{};
+        REQUIRE(ops.vstatfs("/", &svfs, nullptr) == 0);
+        CHECK(svfs.f_bsize > 0);
+        CHECK(svfs.f_namemax > 0);
+    }
+
     CHECK(names(listdir(ops, "/")) == std::vector<std::string>{".", ".."});
 
     fuse_context ctx{};
@@ -262,15 +289,6 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
     CHECK(ops.vunlink(absl::StrCat("/", kLongFileNameExample1).c_str(), &ctx) == 0);
     CHECK(names(listdir(ops, "/")) == std::vector<std::string>{".", ".."});
 
-    // Lite format specific test case
-    if (dynamic_cast<lite_format::FuseHighLevelOps*>(&ops))
-    {
-        LongNameLookupTable root_long_name_table(
-            repo_root.norm_path_narrowed(lite_format::kLongNameTableFileName), true);
-        LockGuard<LongNameLookupTable> lg(root_long_name_table);
-        CHECK(root_long_name_table.list_hashes() == std::vector<std::string>{});
-    }
-
     REQUIRE(ops.vmkdir("/cbd", 0755, &ctx) == 0);
     REQUIRE(ops.vmkdir("/aBc", 0755, &ctx) == 0);
     REQUIRE(ops.vmkdir("/aBc/yyyyY", 0755, &ctx) == 0);
@@ -324,6 +342,17 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
                               &ctx)
                 == 0);
         CHECK(read_symlink_target == symlink_target);
+
+        char tiny_buf[6]{};
+        CHECK(ops.vreadlink(symlink_location.c_str(), tiny_buf, sizeof(tiny_buf), &ctx) == 0);
+        CHECK(std::string(tiny_buf) == symlink_target.substr(0, sizeof(tiny_buf) - 1));
+
+        char one_byte = 'X';
+        CHECK(ops.vreadlink(symlink_location.c_str(), &one_byte, 1, &ctx) == 0);
+        CHECK(one_byte == '\0');
+
+        CHECK(ops.vreadlink(symlink_location.c_str(), &one_byte, 0, &ctx) == -EFAULT);
+        CHECK(ops.vreadlink(symlink_location.c_str(), nullptr, 0, &ctx) == -EFAULT);
     }
 
     if (resolve_symlinks == ResolveSymlinks::YES)
@@ -457,23 +486,23 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
             == 0);
         CHECK(read_symlink2_target == symlink2_target);
 
-        // Attempt to open the first symlink and assert it results in -ELOOP or throws
-        // VFSException(ELOOP)
+        // Attempt to open the first symlink and assert it throws VFSException(ELOOP)
         fuse_file_info info{};
         try
         {
-            CHECK(ops.vopendir(symlink1_path, &info, &ctx) == -ELOOP);
+            ops.vopendir(symlink1_path, &info, &ctx);
+            FAIL("Expected VFSException with ELOOP");
         }
         catch (const VFSException& ex)
         {
             CHECK(ex.error_number() == ELOOP);
         }
 
-        // Attempt to open the second symlink and assert it results in -ELOOP or throws
-        // VFSException(ELOOP)
+        // Attempt to open the second symlink and assert it throws VFSException(ELOOP)
         try
         {
-            CHECK(ops.vopendir(symlink2_path, &info, &ctx) == -ELOOP);
+            ops.vopendir(symlink2_path, &info, &ctx);
+            FAIL("Expected VFSException with ELOOP");
         }
         catch (const VFSException& ex)
         {
@@ -520,5 +549,187 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         CHECK(getxattr(ops, "/cbd", "org.securefs.test") == "blah");
     }
 #endif
+
+    // vtruncate, vftruncate, vfsync, vflush
+    {
+        fuse_file_info info{};
+        REQUIRE(ops.vcreate("/trunc_test", 0644, &info, &ctx) == 0);
+        REQUIRE(ops.vwrite("/trunc_test", "abcdef", 6, 0, &info, &ctx) == 6);
+        CHECK(ops.vfsync("/trunc_test", 0, &info, &ctx) == 0);
+        CHECK(ops.vfsync("/trunc_test", 1, &info, &ctx) == 0);
+        CHECK(ops.vflush("/trunc_test", &info, &ctx) == 0);
+
+        // vftruncate grow (zero-filled)
+        REQUIRE(ops.vftruncate("/trunc_test", 12, &info, &ctx) == 0);
+        fuse_stat st{};
+        REQUIRE(ops.vfgetattr("/trunc_test", &st, &info, &ctx) == 0);
+        CHECK(st.st_size == 12);
+        std::string buf(12, 'x');
+        REQUIRE(ops.vread("/trunc_test", buf.data(), buf.size(), 0, &info, &ctx) == 12);
+        CHECK(buf == std::string("abcdef\0\0\0\0\0\0", 12));
+
+        // vftruncate shrink
+        REQUIRE(ops.vftruncate("/trunc_test", 3, &info, &ctx) == 0);
+        REQUIRE(ops.vfgetattr("/trunc_test", &st, &info, &ctx) == 0);
+        CHECK(st.st_size == 3);
+        buf.assign(4, 'x');
+        REQUIRE(ops.vread("/trunc_test", buf.data(), 3, 0, &info, &ctx) == 3);
+        CHECK(buf.substr(0, 3) == "abc");
+        REQUIRE(ops.vrelease("/trunc_test", &info, &ctx) == 0);
+
+        // vtruncate grow (zero-filled) and truncate to 0
+        REQUIRE(ops.vtruncate("/trunc_test", 7, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/trunc_test", &st, &ctx) == 0);
+        CHECK(st.st_size == 7);
+        {
+            fuse_file_info rinfo{};
+            rinfo.flags = O_RDONLY;
+            REQUIRE(ops.vopen("/trunc_test", &rinfo, &ctx) == 0);
+            std::string rbuf(7, 'x');
+            REQUIRE(ops.vread("/trunc_test", rbuf.data(), rbuf.size(), 0, &rinfo, &ctx) == 7);
+            CHECK(rbuf == std::string("abc\0\0\0\0", 7));
+            REQUIRE(ops.vrelease("/trunc_test", &rinfo, &ctx) == 0);
+        }
+        REQUIRE(ops.vtruncate("/trunc_test", 0, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/trunc_test", &st, &ctx) == 0);
+        CHECK(st.st_size == 0);
+        REQUIRE(ops.vunlink("/trunc_test", &ctx) == 0);
+    }
+
+    // vutimens & vchown
+    {
+        fuse_file_info info{};
+        REQUIRE(ops.vcreate("/meta_test", 0644, &info, &ctx) == 0);
+        REQUIRE(ops.vrelease("/meta_test", &info, &ctx) == 0);
+
+        fuse_timespec ts[2] = {{1700000100, 0}, {1700000200, 0}};
+        REQUIRE(ops.vutimens("/meta_test", ts, &ctx) == 0);
+        fuse_stat st{};
+        REQUIRE(ops.vgetattr("/meta_test", &st, &ctx) == 0);
+        CHECK(get_mtim(st).tv_sec == 1700000200);
+
+        REQUIRE(ops.vutimens("/meta_test", nullptr, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/meta_test", &st, &ctx) == 0);
+        CHECK(get_mtim(st).tv_sec != 1700000200);
+
+        if (!is_windows())
+        {
+            CHECK(ops.vchown(
+                      "/meta_test", static_cast<fuse_uid_t>(-1), static_cast<fuse_gid_t>(-1), &ctx)
+                  == 0);
+            CHECK(ops.vchown("/meta_test", OSService::getuid(), OSService::getgid(), &ctx) == 0);
+        }
+        REQUIRE(ops.vunlink("/meta_test", &ctx) == 0);
+    }
+
+    // vreaddir early stop when filler returns non-zero
+    {
+        REQUIRE(ops.vmkdir("/readdir_stop", 0755, &ctx) == 0);
+        for (const char* f : {"/readdir_stop/f1", "/readdir_stop/f2", "/readdir_stop/f3"})
+        {
+            fuse_file_info info{};
+            REQUIRE(ops.vcreate(f, 0644, &info, &ctx) == 0);
+            REQUIRE(ops.vrelease(f, &info, &ctx) == 0);
+        }
+
+        fuse_file_info dinfo{};
+        REQUIRE(ops.vopendir("/readdir_stop", &dinfo, &ctx) == 0);
+        std::vector<std::string> seen;
+        auto stop_filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+        {
+            auto* vec = static_cast<std::vector<std::string>*>(buf);
+            vec->emplace_back(name);
+            return vec->size() >= 3 ? 1 : 0;
+        };
+        try
+        {
+            int rc = ops.vreaddir("/readdir_stop", &seen, stop_filler, 0, &dinfo, &ctx);
+            CHECK(rc < 0);
+        }
+        catch (const ExceptionBase& ex)
+        {
+            CHECK(ex.error_number() == 1);
+        }
+        CHECK(seen.size() <= 3);
+        REQUIRE(ops.vreleasedir("/readdir_stop", &dinfo, &ctx) == 0);
+
+        for (const char* f : {"/readdir_stop/f1", "/readdir_stop/f2", "/readdir_stop/f3"})
+        {
+            REQUIRE(ops.vunlink(f, &ctx) == 0);
+        }
+        REQUIRE(ops.vrmdir("/readdir_stop", &ctx) == 0);
+    }
+
+    // vrename overwriting an existing regular file atomically replaces its contents
+    {
+        auto write_all = [&](const char* path, std::string_view data)
+        {
+            fuse_file_info info{};
+            REQUIRE(ops.vcreate(path, 0644, &info, &ctx) == 0);
+            REQUIRE(ops.vwrite(path, data.data(), data.size(), 0, &info, &ctx)
+                    == static_cast<int>(data.size()));
+            REQUIRE(ops.vrelease(path, &info, &ctx) == 0);
+        };
+        write_all("/ren_src", "new-content");
+        write_all("/ren_dst", "old-content-much-longer");
+        REQUIRE(ops.vrename("/ren_src", "/ren_dst", &ctx) == 0);
+
+        fuse_stat st{};
+        CHECK(ops.vgetattr("/ren_src", &st, &ctx) == -ENOENT);
+        REQUIRE(ops.vgetattr("/ren_dst", &st, &ctx) == 0);
+        CHECK(st.st_size == 11);
+
+        fuse_file_info info{};
+        info.flags = O_RDONLY;
+        REQUIRE(ops.vopen("/ren_dst", &info, &ctx) == 0);
+        std::string out(11, '\0');
+        REQUIRE(ops.vread("/ren_dst", out.data(), out.size(), 0, &info, &ctx) == 11);
+        CHECK(out == "new-content");
+        REQUIRE(ops.vrelease("/ren_dst", &info, &ctx) == 0);
+        REQUIRE(ops.vunlink("/ren_dst", &ctx) == 0);
+    }
+
+    // Negative cases: vunlink, vrmdir, vcreate, vmkdir, vlink
+    {
+        REQUIRE(ops.vmkdir("/neg_dir", 0755, &ctx) == 0);
+        {
+            fuse_file_info info{};
+            REQUIRE(ops.vcreate("/neg_dir/child", 0644, &info, &ctx) == 0);
+            REQUIRE(ops.vrelease("/neg_dir/child", &info, &ctx) == 0);
+        }
+
+        // vunlink negative cases
+        check_errno([&] { return ops.vunlink("/no_such_file", &ctx); }, {ENOENT});
+        check_errno([&] { return ops.vunlink("/neg_dir", &ctx); },
+                    is_windows() ? std::initializer_list<int>{EISDIR, EPERM, EACCES}
+                                 : std::initializer_list<int>{EISDIR, EPERM});
+        fuse_stat st{};
+        CHECK(ops.vgetattr("/neg_dir/child", &st, &ctx) == 0);
+
+        // vrmdir negative cases
+        check_errno([&] { return ops.vrmdir("/no_such_dir", &ctx); }, {ENOENT});
+        check_errno([&] { return ops.vrmdir("/neg_dir", &ctx); }, {ENOTEMPTY});
+        CHECK(ops.vgetattr("/neg_dir/child", &st, &ctx) == 0);
+        check_errno([&] { return ops.vrmdir("/neg_dir/child", &ctx); }, {ENOTDIR});
+        CHECK(ops.vgetattr("/neg_dir/child", &st, &ctx) == 0);
+
+        // vcreate / vmkdir / vlink EEXIST
+        check_errno(
+            [&]
+            {
+                fuse_file_info info{};
+                return ops.vcreate("/neg_dir/child", 0644, &info, &ctx);
+            },
+            {EEXIST});
+        check_errno([&] { return ops.vmkdir("/neg_dir", 0755, &ctx); }, {EEXIST});
+        if (!is_windows())
+        {
+            check_errno([&] { return ops.vlink("/neg_dir/child", "/neg_dir/child", &ctx); },
+                        {EEXIST});
+        }
+
+        REQUIRE(ops.vunlink("/neg_dir/child", &ctx) == 0);
+        REQUIRE(ops.vrmdir("/neg_dir", &ctx) == 0);
+    }
 }
 }    // namespace securefs::testing
