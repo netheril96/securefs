@@ -541,7 +541,7 @@ private:
     };
 
     std::map<std::string, std::pair<id_type, int>, Less> m_table{Less{this->cmpfn_}};
-    bool m_dirty;
+    bool m_dirty = false;
 
 private:
     void initialize() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this);
