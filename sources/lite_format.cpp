@@ -93,9 +93,14 @@ std::vector<byte> XattrCryptor::encrypt(const char* value, size_t size)
 }
 void XattrCryptor::decrypt(const byte* input, size_t size, byte* output, size_t out_size)
 {
-    if (size < infer_encrypted_size(out_size))
+    if (size < iv_size_ + kMacSize)
     {
-        throwInvalidArgumentException("Insufficent output buffer size");
+        throw XattrVerificationException();
+    }
+    const size_t plaintext_size = size - iv_size_ - kMacSize;
+    if (plaintext_size > out_size)
+    {
+        throwInvalidArgumentException("Insufficient output buffer size");
     }
     bool success = crypt_.get().dec.DecryptAndVerify(output,
                                                      input + (size - kMacSize),
@@ -105,7 +110,7 @@ void XattrCryptor::decrypt(const byte* input, size_t size, byte* output, size_t 
                                                      nullptr,
                                                      0,
                                                      input + iv_size_,
-                                                     size - iv_size_ - kMacSize);
+                                                     plaintext_size);
     if (!success && verify_)
     {
         throw XattrVerificationException();
@@ -1093,7 +1098,7 @@ int FuseHighLevelOps::vgetxattr(const char* path,
     }
     std::string wrapped_name = generic_xattr::encrypt_xattr_name(xattr_name_cryptor_.get(), name);
 
-    if (!value)
+    if (!value || size == 0)
     {
         ssize_t rc = root_->getxattr(name_trans_->encrypt_full_path(path, nullptr).c_str(),
                                      wrapped_name.c_str(),
@@ -1101,9 +1106,14 @@ int FuseHighLevelOps::vgetxattr(const char* path,
                                      0);
         if (rc < 0)
         {
-            return rc;
+            return static_cast<int>(rc);
         }
-        return static_cast<int>(xattr_->infer_decrypted_size(rc));
+        const size_t encrypted_size = static_cast<size_t>(rc);
+        if (encrypted_size < xattr_->infer_encrypted_size(0))
+        {
+            throw XattrVerificationException();
+        }
+        return static_cast<int>(xattr_->infer_decrypted_size(encrypted_size));
     }
     std::vector<byte> underlying_data(xattr_->infer_encrypted_size(size));
     auto rc = root_->getxattr(name_trans_->encrypt_full_path(path, nullptr).c_str(),
@@ -1114,9 +1124,9 @@ int FuseHighLevelOps::vgetxattr(const char* path,
     {
         return static_cast<int>(rc);
     }
-    xattr_->decrypt(
-        underlying_data.data(), underlying_data.size(), reinterpret_cast<byte*>(value), size);
-    return static_cast<int>(xattr_->infer_decrypted_size(rc));
+    const size_t encrypted_size = static_cast<size_t>(rc);
+    xattr_->decrypt(underlying_data.data(), encrypted_size, reinterpret_cast<byte*>(value), size);
+    return static_cast<int>(xattr_->infer_decrypted_size(encrypted_size));
 }
 int FuseHighLevelOps::vsetxattr(const char* path,
                                 const char* name,
