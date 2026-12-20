@@ -2,11 +2,11 @@
 # coding: utf-8
 import ctypes
 import faulthandler
+import json
 import logging
 import os
 import inspect
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -15,7 +15,7 @@ import time
 import traceback
 import unittest
 import uuid
-from typing import Any, List, Optional, Sequence, Protocol, Set
+from typing import Any, List, Optional, Sequence, Protocol, Set, Type
 import enum
 import unicodedata
 from collections import namedtuple
@@ -1058,7 +1058,7 @@ def make_regression_test(version: int, pbkdf: str, mode: SecretInputMode, padded
 )
 def make_new_regression_test(
     repo_format: RepoFormat, mode: SecretInputMode, padded: bool
-) -> type[unittest.TestCase]:
+) -> Type[unittest.TestCase]:
     class NewRegressionTestBase(unittest.TestCase):
         """
         Ensures that future versions of securefs can read old versions just fine.
@@ -1410,10 +1410,354 @@ class ChpassWrongPasswordTestCase(unittest.TestCase):
                 new_pass="def",
                 use_stdin=False,
             )
-            with self.assertRaises(subprocess.CalledProcessError):
-                securefs_mount(data_dir, mount_point, "abc")
+            try:
+                p = securefs_mount(data_dir, mount_point, "abc")
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                securefs_unmount(p, mount_point)
+                self.fail("Expected mounting with old password after chpass to fail")
             p = securefs_mount(data_dir, mount_point, "def")
-            securefs_unmount(p, mount_point)
+            try:
+                pass
+            finally:
+                securefs_unmount(p, mount_point)
+
+
+def _wait_for_mount_ready(
+    p: subprocess.Popen, mount_point: str, timeout_seconds: float = 15.0
+) -> None:
+    """Polls until mount_point is mounted or raises if the child process exits early."""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            p.wait(timeout=0.01)
+        except subprocess.TimeoutExpired:
+            pass
+        if p.returncode is not None:
+            raise subprocess.CalledProcessError(p.returncode, p.args)
+        if subprocess.call([SECUREFS_BINARY, "ismount", mount_point]) == 0:
+            return
+    raise TimeoutError(f"Failed to mount {repr(mount_point)} within {timeout_seconds}s")
+
+
+class CLIContractTestCase(unittest.TestCase):
+    def test_version(self):
+        res = subprocess.run(
+            [SECUREFS_BINARY, "version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("securefs", res.stdout)
+
+    def test_doc(self):
+        res = subprocess.run(
+            [SECUREFS_BINARY, "doc"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("# securefs", res.stdout)
+        self.assertIn("## mount", res.stdout)
+        self.assertIn("## create", res.stdout)
+
+    def test_info_masked_and_unmask(self):
+        with tempfile.TemporaryDirectory(prefix="securefs_cli_info_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.FULL, tmp_root)
+            securefs_create(
+                data_dir=data_dir,
+                fmt=RepoFormat.FULL,
+                password="abc",
+            )
+            masked = subprocess.run(
+                [SECUREFS_BINARY, "info", "--pass", "abc", data_dir],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(masked.returncode, 0, masked.stderr)
+            masked_json = json.loads(masked.stdout)
+            self.assertEqual(masked_json["full_format_params"]["master_key"], "")
+
+            unmasked = subprocess.run(
+                [SECUREFS_BINARY, "info", "--unmask", "--pass", "abc", data_dir],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(unmasked.returncode, 0, unmasked.stderr)
+            unmasked_json = json.loads(unmasked.stdout)
+            raw_master_key = unmasked_json["full_format_params"]["master_key"]
+            self.assertTrue(raw_master_key)
+            self.assertNotIn(raw_master_key, masked.stdout)
+            self.assertNotEqual(masked.stdout, unmasked.stdout)
+
+    def test_ismount_and_unmount_error(self):
+        with tempfile.TemporaryDirectory(prefix="securefs_cli_ismount_") as tmp_root:
+            nonexistent_dir = os.path.join(tmp_root, "nonexistent")
+            unmount_missing = subprocess.run(
+                [SECUREFS_BINARY, "unmount", nonexistent_dir],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(unmount_missing.returncode, 0)
+
+            plain_dir = os.path.join(tmp_root, "plain")
+            os.mkdir(plain_dir)
+            self.assertEqual(
+                subprocess.call([SECUREFS_BINARY, "ismount", plain_dir]),
+                1,
+            )
+            if sys.platform != "darwin":
+                # On macOS FUSE-T, trigger_unmount_by_fuse removes a special file ignoring ENOENT.
+                unmount_res = subprocess.run(
+                    [SECUREFS_BINARY, "unmount", plain_dir],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(unmount_res.returncode, 0)
+
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(data_dir=data_dir, fmt=RepoFormat.LITE, password="abc")
+            p = securefs_mount(data_dir, mount_point, password="abc")
+            try:
+                self.assertEqual(
+                    subprocess.call([SECUREFS_BINARY, "ismount", mount_point]),
+                    0,
+                )
+            finally:
+                securefs_unmount(p, mount_point)
+            self.assertEqual(
+                subprocess.call([SECUREFS_BINARY, "ismount", mount_point]),
+                1,
+            )
+
+    def test_invalid_subcommand_and_flags(self):
+        bogus_cmd = subprocess.run(
+            [SECUREFS_BINARY, "bogus-subcommand"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(bogus_cmd.returncode, 1)
+
+        with tempfile.TemporaryDirectory(prefix="securefs_cli_flags_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            bad_norm = subprocess.run(
+                [
+                    SECUREFS_BINARY,
+                    "mount",
+                    "--normalization",
+                    "bogus",
+                    data_dir,
+                    mount_point,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(bad_norm.returncode, 5)
+
+            bad_ino = subprocess.run(
+                [
+                    SECUREFS_BINARY,
+                    "mount",
+                    "--use-ino",
+                    "bogus",
+                    data_dir,
+                    mount_point,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(bad_ino.returncode, 5)
+
+    def test_piped_stdin_create_and_mount(self):
+        with tempfile.TemporaryDirectory(prefix="securefs_cli_stdin_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            create_res = subprocess.run(
+                [
+                    SECUREFS_BINARY,
+                    "create",
+                    "--format",
+                    "lite",
+                    "--argon2-m",
+                    "32",
+                    "--argon2-t",
+                    "2",
+                    "--argon2-p",
+                    "1",
+                    data_dir,
+                ],
+                input="secret_stdin_pw\n",
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(create_res.returncode, 0, create_res.stderr)
+
+            p = subprocess.Popen(
+                [
+                    SECUREFS_BINARY,
+                    "mount",
+                    data_dir,
+                    mount_point,
+                    "--normalization",
+                    "none",
+                ],
+                stdin=subprocess.PIPE,
+            )
+            try:
+                assert p.stdin is not None
+                p.stdin.write(b"secret_stdin_pw\n")
+                p.stdin.close()
+                _wait_for_mount_ready(p, mount_point)
+                sample = os.path.join(mount_point, "stdin_test.txt")
+                with open(sample, "wb") as f:
+                    f.write(b"hello stdin")
+                with open(sample, "rb") as f:
+                    self.assertEqual(f.read(), b"hello stdin")
+            finally:
+                if p.stdin:
+                    try:
+                        p.stdin.close()
+                    except OSError:
+                        pass
+                if p.poll() is None:
+                    securefs_unmount(p, mount_point)
+                else:
+                    p.wait()
+
+            bad_p = subprocess.Popen(
+                [
+                    SECUREFS_BINARY,
+                    "mount",
+                    data_dir,
+                    mount_point,
+                    "--normalization",
+                    "none",
+                ],
+                stdin=subprocess.PIPE,
+            )
+            try:
+                assert bad_p.stdin is not None
+                bad_p.stdin.write(b"wrong_stdin_pw\n")
+                bad_p.stdin.close()
+                rc = bad_p.wait(timeout=15)
+                self.assertNotEqual(rc, 0)
+            finally:
+                if bad_p.stdin:
+                    try:
+                        bad_p.stdin.close()
+                    except OSError:
+                        pass
+                if bad_p.poll() is None:
+                    securefs_unmount(bad_p, mount_point)
+
+    def test_max_idle_seconds_auto_unmount(self):
+        with tempfile.TemporaryDirectory(prefix="securefs_cli_idle_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(data_dir=data_dir, fmt=RepoFormat.LITE, password="abc")
+            p = subprocess.Popen(
+                [
+                    SECUREFS_BINARY,
+                    "mount",
+                    data_dir,
+                    mount_point,
+                    "--normalization",
+                    "none",
+                    "--pass",
+                    "abc",
+                    "--max-idle-seconds",
+                    "2",
+                ]
+            )
+            try:
+                _wait_for_mount_ready(p, mount_point)
+                self.assertEqual(
+                    subprocess.call([SECUREFS_BINARY, "ismount", mount_point]),
+                    0,
+                )
+                sample = os.path.join(mount_point, "idle.txt")
+                with open(sample, "wb") as f:
+                    f.write(b"active")
+                with open(sample, "rb") as f:
+                    self.assertEqual(f.read(), b"active")
+
+                rc = p.wait(timeout=15)
+                self.assertEqual(rc, 0)
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if subprocess.call([SECUREFS_BINARY, "ismount", mount_point]) != 0:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    subprocess.call([SECUREFS_BINARY, "ismount", mount_point]),
+                    1,
+                )
+            finally:
+                if p.poll() is None:
+                    securefs_unmount(p, mount_point)
+
+
+class SpacesInPathTestCase(unittest.TestCase):
+    def test_spaces_in_paths(self):
+        for fmt in (RepoFormat.LITE, RepoFormat.FULL):
+            with self.subTest(fmt=fmt):
+                with tempfile.TemporaryDirectory(
+                    prefix="securefs spaces root "
+                ) as tmp_root:
+                    data_dir = os.path.join(tmp_root, f"my data dir {fmt.name}")
+                    mount_point = os.path.join(tmp_root, f"my mount point {fmt.name}")
+                    securefs_create(
+                        data_dir=data_dir,
+                        fmt=fmt,
+                        password="abc",
+                    )
+                    info_res = subprocess.run(
+                        [SECUREFS_BINARY, "info", "--pass", "abc", data_dir],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(info_res.returncode, 0, info_res.stderr)
+
+                    p = securefs_mount(data_dir, mount_point, password="abc")
+                    try:
+                        self.assertEqual(
+                            subprocess.call([SECUREFS_BINARY, "ismount", mount_point]),
+                            0,
+                        )
+                        sub_dir = os.path.join(mount_point, "sub dir")
+                        os.mkdir(sub_dir)
+                        file_a = os.path.join(sub_dir, "hello world.txt")
+                        file_b = os.path.join(sub_dir, "renamed file.txt")
+                        with open(file_a, "wb") as f:
+                            f.write(b"spaces payload")
+                        self.assertEqual(os.listdir(sub_dir), ["hello world.txt"])
+                        os.rename(file_a, file_b)
+                        with open(file_b, "rb") as f:
+                            self.assertEqual(f.read(), b"spaces payload")
+                        os.remove(file_b)
+                        os.rmdir(sub_dir)
+                    finally:
+                        securefs_unmount(p, mount_point)
+
+                    self.assertEqual(
+                        subprocess.call([SECUREFS_BINARY, "ismount", mount_point]),
+                        1,
+                    )
 
 
 def randomly_act_on_file(
