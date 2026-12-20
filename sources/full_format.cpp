@@ -231,17 +231,33 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
 
     {
         FileLockGuard lg(*dirholder);
-        if (!dirholder->cast_as<Directory>()->remove_entry(last_component, id, type))
+        if (!dirholder->cast_as<Directory>()->get_entry(last_component, id, type))
         {
             return -ENOENT;
+        }
+        if (type != Directory::class_type())
+        {
+            return -ENOTDIR;
         }
     }
 
     auto fp = ft_->open_as(id, type);
-    FileLockGuard lg(*fp);
-    fp->cast_as<Directory>()->iterate_over_entries(
-        [](const std::string& name, const id_type& id, int type) -> bool
-        { throwVFSException(ENOTEMPTY); });
+    DoubleFileLockGuard lg(*dirholder, *fp);
+    id_type id2;
+    int type2;
+    if (!dirholder->cast_as<Directory>()->get_entry(last_component, id2, type2))
+    {
+        return -ENOENT;
+    }
+    if (id2 != id || type2 != type)
+    {
+        return -EBUSY;
+    }
+    if (!fp->cast_as<Directory>()->empty())
+    {
+        return -ENOTEMPTY;
+    }
+    dirholder->cast_as<Directory>()->remove_entry(last_component, id, type);
     fp->unlink();
     return 0;
 };
@@ -478,34 +494,51 @@ int FuseHighLevelOps::vgetpath(
     absl::InlinedVector<std::string_view, 7> splits = absl::StrSplit(path, '/', absl::SkipEmpty());
     auto parent_id = kRootId;
     FilePtrHolder holder = ft_->open_as(kRootId, Directory::class_type());
-    for (auto& split : splits)
+    std::string result;
+    result.reserve(strlen(path) + 31);
+    for (auto split : splits)
     {
         id_type id;
         int type;
-        std::string_view normed_name;
         {
             FileLockGuard lg(*holder);
             auto get_result = holder->cast_as<Directory>()->get_entry(split, id, type);
             if (!get_result.has_value())
             {
-                throwVFSException(ENOENT);
+                return -ENOENT;
             }
-            normed_name = *get_result;
+            result.push_back('/');
+            result.append(get_result->data(), get_result->size());
         }
         holder = ft_->open_as(id, type);
         holder->set_parent_id(parent_id);
         parent_id = holder->get_id();
-        split = normed_name;
     }
-    std::string result;
-    result.reserve(strlen(path) + 31);
-    for (auto p : splits)
+    if (result.empty())
     {
         result.push_back('/');
-        result.append(p.data(), p.size());
     }
     return copy_and_return(result);
 };
+
+std::optional<FilePtrHolder> FuseHighLevelOps::resolve_symlink(id_type parent_id,
+                                                               FilePtrHolder parent,
+                                                               std::string_view target,
+                                                               int recursion_depth)
+{
+    if (target.empty())
+    {
+        return {};
+    }
+    absl::InlinedVector<std::string_view, 7> new_splits
+        = absl::StrSplit(target, '/', absl::SkipEmpty());
+    if (target[0] == '/')
+    {
+        return generic_open(
+            kRootId, ft_->open_as(kRootId, Directory::class_type()), new_splits, recursion_depth);
+    }
+    return generic_open(parent_id, std::move(parent), new_splits, recursion_depth);
+}
 
 std::optional<FilePtrHolder>
 FuseHighLevelOps::generic_open(id_type parent_id,
@@ -548,10 +581,8 @@ FuseHighLevelOps::generic_open(id_type parent_id,
                 FileLockGuard lg(*child);
                 target = child->cast_as<Symlink>()->get();
             }
-            absl::InlinedVector<std::string_view, 7> new_splits
-                = absl::StrSplit(target, '/', absl::SkipEmpty());
             auto resolved
-                = generic_open(parent_id, std::move(parent), new_splits, recursion_depth + 1);
+                = resolve_symlink(parent_id, std::move(parent), target, recursion_depth + 1);
             if (!resolved)
             {
                 return {};
@@ -636,11 +667,8 @@ std::optional<FilePtrHolder> FuseHighLevelOps::open_all(absl::string_view path,
             FileLockGuard lock_guard(*holder);
             target = holder->cast_as<Symlink>()->get();
         }
-        absl::InlinedVector<std::string_view, 7> new_splits
-            = absl::StrSplit(target, '/', absl::SkipEmpty());
         auto current_parent_id = base_dir->get_id();    // Evaluate get_id() first and store the ID
-        auto resolved = generic_open(
-            current_parent_id, std::move(base_dir), new_splits);    // Now the move is safe
+        auto resolved = resolve_symlink(current_parent_id, std::move(base_dir), target);
         if (!resolved)
         {
             return {};
