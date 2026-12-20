@@ -207,10 +207,15 @@ int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
 
     {
         FileLockGuard lg(*dirholder);
-        if (!dirholder->cast_as<Directory>()->remove_entry(last_component, id, type))
+        if (!dirholder->cast_as<Directory>()->get_entry(last_component, id, type))
         {
             return -ENOENT;
         }
+        if (type == Directory::class_type())
+        {
+            return -EISDIR;
+        }
+        dirholder->cast_as<Directory>()->remove_entry(last_component, id, type);
     }
 
     auto fp = ft_->open_as(id, type);
@@ -320,7 +325,7 @@ int FuseHighLevelOps::vlink(const char* src, const char* dest, const fuse_contex
 };
 int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const fuse_context* ctx)
 {
-    if (!size)
+    if (!buf || !size)
     {
         return -EFAULT;
     }

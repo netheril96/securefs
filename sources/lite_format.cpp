@@ -1060,19 +1060,37 @@ int FuseHighLevelOps::vlink(const char* src, const char* dest, const fuse_contex
 }
 int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const fuse_context* ctx)
 {
-    memset(buf, 0, size);
-    if (size <= 1)
+    if (!buf || !size)
     {
-        return 0;
+        return -EFAULT;
     }
 
-    auto max_size = size * 2 + 127;
-    std::vector<char> buffer(max_size);
-    root_->readlink(name_trans_->encrypt_full_path(path, nullptr), buffer.data(), max_size - 1);
-    std::string resolved = name_trans_->decrypt_path_from_symlink(std::string_view(buffer.data()));
-    size_t copy_size = std::min(resolved.size(), size - 1);
-    memcpy(buf, resolved.data(), copy_size);
-    buf[copy_size] = '\0';
+    auto enc_path = name_trans_->encrypt_full_path(path, nullptr);
+    fuse_stat st{};
+    if (!root_->stat(enc_path, &st))
+    {
+        return -ENOENT;
+    }
+    if ((st.st_mode & S_IFMT) != S_IFLNK)
+    {
+        return -EINVAL;
+    }
+
+    std::string buffer(std::max<size_t>(st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0, 256),
+                       '\0');
+    ssize_t rc = root_->readlink(enc_path, buffer.data(), buffer.size());
+    std::string_view raw_target(buffer.data(), static_cast<size_t>(rc));
+    std::string resolved;
+    if (!name_trans_->is_no_op())
+    {
+        resolved = name_trans_->decrypt_path_from_symlink(raw_target);
+    }
+    else
+    {
+        resolved.assign(raw_target);
+    }
+    memset(buf, 0, size);
+    memcpy(buf, resolved.data(), std::min(resolved.size(), size - 1));
     return 0;
 }
 int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_context* ctx)
