@@ -502,15 +502,19 @@ namespace internal
             byte* iv = buffer.get();
             byte* mac = iv + get_iv_size();
             byte* ciphertext = mac + get_mac_size();
-            m_dec.DecryptAndVerify(static_cast<byte*>(output),
-                                   mac,
-                                   get_mac_size(),
-                                   iv,
-                                   get_iv_size(),
-                                   id().data(),
-                                   id().size(),
-                                   ciphertext,
-                                   get_header_size());
+            bool success = m_dec.DecryptAndVerify(static_cast<byte*>(output),
+                                                  mac,
+                                                  get_mac_size(),
+                                                  iv,
+                                                  get_iv_size(),
+                                                  id().data(),
+                                                  id().size(),
+                                                  ciphertext,
+                                                  get_header_size());
+            if (!success && m_check)
+            {
+                throw CorruptedMetaDataException(id(), "Header decryption/verification failed");
+            }
             return get_header_size();
         }
 

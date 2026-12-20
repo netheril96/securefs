@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "crypto.h"
+#include "exceptions.h"
 #include "lite_stream.h"
 #include "logger.h"
 #include "myutils.h"
@@ -10,6 +11,8 @@
 #include "test_common.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <random>
 #include <string.h>
 #include <vector>
@@ -58,6 +61,8 @@ namespace
 
         void resize(length_type size) override { m_buffer.resize(size); }
         bool is_sparse() const noexcept override { return true; }
+
+        void flip_byte(offset_type offset, byte mask = 0x01) { m_buffer.at(offset) ^= mask; }
     };
 }    // namespace
 }    // namespace securefs
@@ -81,6 +86,11 @@ static void test(securefs::StreamBase& stream, unsigned times)
 
     std::uniform_int_distribution<int> flags_dist(0, 4);
     std::uniform_int_distribution<int> length_dist(0, 7 * 4096 + 1);
+    size_t write_count = 0;
+    size_t read_count = 0;
+    size_t resize_grow_count = 0;
+    size_t resize_shrink_count = 0;
+    size_t flush_count = 0;
     for (size_t i = 0; i < times; ++i)
     {
         auto a = length_dist(mt);
@@ -91,6 +101,7 @@ static void test(securefs::StreamBase& stream, unsigned times)
         case 0:
             stream.write(data.data(), a, std::min<size_t>(b, data.size()));
             memory_stream.write(data.data(), a, std::min<size_t>(b, data.size()));
+            ++write_count;
             break;
 
         case 1:
@@ -102,6 +113,7 @@ static void test(securefs::StreamBase& stream, unsigned times)
             CHECK(read_sz == memory_read_sz);
             if (read_sz == memory_read_sz)
                 CHECK(memcmp(buffer.data(), memory_buffer.data(), read_sz) == 0);
+            ++read_count;
             break;
         }
 
@@ -110,20 +122,34 @@ static void test(securefs::StreamBase& stream, unsigned times)
             break;
 
         case 3:
+        {
+            auto old_size = memory_stream.size();
             stream.resize(a);
             memory_stream.resize(a);
             CHECK(stream.size() == size_t(a));
             CHECK(memory_stream.size() == size_t(a));
+            if (size_t(a) > old_size)
+                ++resize_grow_count;
+            else if (size_t(a) < old_size)
+                ++resize_shrink_count;
             break;
+        }
 
         case 4:
             stream.flush();
             memory_stream.flush();
+            ++flush_count;
+            break;
 
         default:
             break;
         }
     }
+    CHECK(write_count > 0);
+    CHECK(read_count > 0);
+    CHECK(resize_grow_count > 0);
+    CHECK(resize_shrink_count > 0);
+    CHECK(flush_count > 0);
 }
 
 namespace securefs::dummy
@@ -315,5 +341,566 @@ TEST_CASE("Test streams")
         padding_aes.ProcessData(ciphertext, plaintext, sizeof(ciphertext));
         second_padding_aes.ProcessData(second_ciphertext, plaintext, sizeof(second_ciphertext));
         REQUIRE(memcmp(ciphertext, second_ciphertext, sizeof(ciphertext)) == 0);
+    }
+}
+
+TEST_CASE("AESGCMCryptStream header AEAD verification and check=false")
+{
+    securefs::key_type data_key{};
+    securefs::key_type meta_key{};
+    securefs::id_type id{};
+    securefs::generate_random(data_key.data(), data_key.size());
+    securefs::generate_random(meta_key.data(), meta_key.size());
+    securefs::generate_random(id.data(), id.size());
+
+    constexpr unsigned kBlockSize = 64;
+    constexpr unsigned kIvSize = 12;
+    constexpr unsigned kHeaderSize = 32;
+    constexpr securefs::offset_type kHmacPrefixSize = 32;
+
+    auto make_populated = [&](std::shared_ptr<securefs::MemoryStream>& data_mem,
+                              std::shared_ptr<securefs::MemoryStream>& meta_mem,
+                              bool check)
+    {
+        data_mem = std::make_shared<securefs::MemoryStream>();
+        meta_mem = std::make_shared<securefs::MemoryStream>();
+        auto pair = securefs::make_cryptstream_aes_gcm(
+            data_mem, meta_mem, data_key, meta_key, id, check, kBlockSize, kIvSize, kHeaderSize);
+        std::array<byte, kHeaderSize> header{};
+        for (size_t i = 0; i < header.size(); ++i)
+            header[i] = static_cast<byte>(0xA0u + i);
+        pair.second->write_header(header.data(), header.size());
+        pair.second->flush_header();
+        return pair;
+    };
+
+    // Layout inside meta_mem: [32B HMACStream MAC][12B header IV][16B header MAC][32B header ct]
+    const std::array<securefs::offset_type, 3> tamper_offsets = {
+        kHmacPrefixSize,                   // header IV
+        kHmacPrefixSize + kIvSize + 16,    // header ciphertext
+        kHmacPrefixSize + kIvSize,         // header MAC
+    };
+
+    for (auto tamper_off : tamper_offsets)
+    {
+        CAPTURE(tamper_off);
+        std::shared_ptr<securefs::MemoryStream> data_mem;
+        std::shared_ptr<securefs::MemoryStream> meta_mem;
+
+        auto checked_pair = make_populated(data_mem, meta_mem, true);
+        meta_mem->flip_byte(tamper_off);
+        std::array<byte, kHeaderSize> out{};
+        CHECK_THROWS_AS(checked_pair.second->read_header(out.data(), out.size()),
+                        securefs::CorruptedMetaDataException);
+        CHECK_THROWS_AS(checked_pair.second->read_header(out.data(), kHeaderSize - 1),
+                        securefs::CorruptedMetaDataException);
+
+        // When check == false, reading tampered header does not throw
+        auto unchecked_pair = securefs::make_cryptstream_aes_gcm(
+            data_mem, meta_mem, data_key, meta_key, id, false, kBlockSize, kIvSize, kHeaderSize);
+        CHECK_NOTHROW(unchecked_pair.second->read_header(out.data(), out.size()));
+        CHECK_NOTHROW(unchecked_pair.second->read_header(out.data(), kHeaderSize - 1));
+    }
+
+    // Truncated header field still throws CorruptedMetaDataException
+    {
+        std::shared_ptr<securefs::MemoryStream> data_mem;
+        std::shared_ptr<securefs::MemoryStream> meta_mem;
+        auto pair = make_populated(data_mem, meta_mem, true);
+        meta_mem->resize(kHmacPrefixSize + kIvSize + 16 + kHeaderSize - 1);
+        std::array<byte, kHeaderSize> out{};
+        CHECK_THROWS_AS(pair.second->read_header(out.data(), out.size()),
+                        securefs::CorruptedMetaDataException);
+    }
+}
+
+TEST_CASE("Stream tamper detection and verify=false behavior")
+{
+    securefs::key_type data_key{};
+    securefs::key_type meta_key{};
+    securefs::id_type id{};
+    securefs::generate_random(data_key.data(), data_key.size());
+    securefs::generate_random(meta_key.data(), meta_key.size());
+    securefs::generate_random(id.data(), id.size());
+
+    const std::array<byte, 40> payload
+        = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+           0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+           0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28};
+
+    SUBCASE("HMACStream")
+    {
+        auto make_raw = [&]()
+        {
+            auto mem = std::make_shared<securefs::MemoryStream>();
+            auto hs = securefs::make_stream_hmac(data_key, id, mem, true);
+            hs->write(payload.data(), 0, payload.size());
+            hs->flush();
+            return mem;
+        };
+
+        // Tamper data byte (offset >= 32)
+        {
+            auto mem = make_raw();
+            mem->flip_byte(32);
+            CHECK_THROWS_AS(securefs::make_stream_hmac(data_key, id, mem, true),
+                            securefs::InvalidFormatException);
+            std::shared_ptr<securefs::StreamBase> unchecked;
+            REQUIRE_NOTHROW(unchecked = securefs::make_stream_hmac(data_key, id, mem, false));
+            std::array<byte, 40> out{};
+            CHECK(unchecked->read(out.data(), 0, out.size()) == out.size());
+        }
+
+        // Tamper MAC byte (offset < 32)
+        {
+            auto mem = make_raw();
+            mem->flip_byte(0);
+            CHECK_THROWS_AS(securefs::make_stream_hmac(data_key, id, mem, true),
+                            securefs::InvalidFormatException);
+            CHECK_NOTHROW(securefs::make_stream_hmac(data_key, id, mem, false));
+        }
+
+        // Truncate below MAC size (0 < size < 32)
+        {
+            auto mem = make_raw();
+            mem->resize(16);
+            CHECK_THROWS_AS(securefs::make_stream_hmac(data_key, id, mem, true),
+                            securefs::InvalidFormatException);
+            CHECK_NOTHROW(securefs::make_stream_hmac(data_key, id, mem, false));
+        }
+
+        // Wrong key
+        {
+            auto mem = make_raw();
+            auto wrong_key = data_key;
+            wrong_key.data()[0] ^= 0x01;
+            CHECK_THROWS_AS(securefs::make_stream_hmac(wrong_key, id, mem, true),
+                            securefs::InvalidFormatException);
+            std::shared_ptr<securefs::StreamBase> unchecked;
+            REQUIRE_NOTHROW(unchecked = securefs::make_stream_hmac(wrong_key, id, mem, false));
+            std::array<byte, 40> out{};
+            CHECK(unchecked->read(out.data(), 0, out.size()) == out.size());
+        }
+    }
+
+    SUBCASE("AESGCMCryptStream")
+    {
+        constexpr unsigned kBlockSize = 64;
+        constexpr unsigned kIvSize = 12;
+        constexpr unsigned kHeaderSize = 32;
+        constexpr securefs::offset_type kHmacPrefix = 32;
+        constexpr securefs::offset_type kEncHeaderSize = kHeaderSize + kIvSize + 16;
+
+        auto make_populated = [&](std::shared_ptr<securefs::MemoryStream>& data_mem,
+                                  std::shared_ptr<securefs::MemoryStream>& meta_mem)
+        {
+            data_mem = std::make_shared<securefs::MemoryStream>();
+            meta_mem = std::make_shared<securefs::MemoryStream>();
+            auto pair = securefs::make_cryptstream_aes_gcm(
+                data_mem, meta_mem, data_key, meta_key, id, true, kBlockSize, kIvSize, kHeaderSize);
+            pair.first->write(payload.data(), 0, payload.size());
+            pair.first->flush();
+            return pair;
+        };
+
+        // Tamper data ciphertext byte
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            make_populated(data_mem, meta_mem);
+            data_mem->flip_byte(0);
+
+            auto checked = securefs::make_cryptstream_aes_gcm(
+                data_mem, meta_mem, data_key, meta_key, id, true, kBlockSize, kIvSize, kHeaderSize);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(checked.first->read(out.data(), 0, out.size()),
+                            securefs::MessageVerificationException);
+
+            auto unchecked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                                meta_mem,
+                                                                data_key,
+                                                                meta_key,
+                                                                id,
+                                                                false,
+                                                                kBlockSize,
+                                                                kIvSize,
+                                                                kHeaderSize);
+            CHECK_NOTHROW(unchecked.first->read(out.data(), 0, out.size()));
+        }
+
+        // Tamper meta block IV byte (while stream open, bypassing HMACStream ctor)
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            auto open_pair = make_populated(data_mem, meta_mem);
+            meta_mem->flip_byte(kHmacPrefix + kEncHeaderSize);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(open_pair.first->read(out.data(), 0, out.size()),
+                            securefs::MessageVerificationException);
+
+            auto unchecked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                                meta_mem,
+                                                                data_key,
+                                                                meta_key,
+                                                                id,
+                                                                false,
+                                                                kBlockSize,
+                                                                kIvSize,
+                                                                kHeaderSize);
+            CHECK_NOTHROW(unchecked.first->read(out.data(), 0, out.size()));
+        }
+
+        // Tamper meta block MAC byte
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            auto open_pair = make_populated(data_mem, meta_mem);
+            meta_mem->flip_byte(kHmacPrefix + kEncHeaderSize + kIvSize);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(open_pair.first->read(out.data(), 0, out.size()),
+                            securefs::MessageVerificationException);
+
+            auto unchecked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                                meta_mem,
+                                                                data_key,
+                                                                meta_key,
+                                                                id,
+                                                                false,
+                                                                kBlockSize,
+                                                                kIvSize,
+                                                                kHeaderSize);
+            CHECK_NOTHROW(unchecked.first->read(out.data(), 0, out.size()));
+        }
+
+        // Wrong data key
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            make_populated(data_mem, meta_mem);
+            auto wrong_data_key = data_key;
+            wrong_data_key.data()[0] ^= 0x01;
+
+            auto checked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                              meta_mem,
+                                                              wrong_data_key,
+                                                              meta_key,
+                                                              id,
+                                                              true,
+                                                              kBlockSize,
+                                                              kIvSize,
+                                                              kHeaderSize);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(checked.first->read(out.data(), 0, out.size()),
+                            securefs::MessageVerificationException);
+
+            auto unchecked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                                meta_mem,
+                                                                wrong_data_key,
+                                                                meta_key,
+                                                                id,
+                                                                false,
+                                                                kBlockSize,
+                                                                kIvSize,
+                                                                kHeaderSize);
+            CHECK_NOTHROW(unchecked.first->read(out.data(), 0, out.size()));
+        }
+
+        // Wrong id (rejected by HMACStream metadata check in ctor when check == true)
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            make_populated(data_mem, meta_mem);
+            auto wrong_id = id;
+            wrong_id.data()[0] ^= 0x01;
+
+            CHECK_THROWS_AS(securefs::make_cryptstream_aes_gcm(data_mem,
+                                                               meta_mem,
+                                                               data_key,
+                                                               meta_key,
+                                                               wrong_id,
+                                                               true,
+                                                               kBlockSize,
+                                                               kIvSize,
+                                                               kHeaderSize),
+                            securefs::InvalidFormatException);
+
+            auto unchecked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                                meta_mem,
+                                                                data_key,
+                                                                meta_key,
+                                                                wrong_id,
+                                                                false,
+                                                                kBlockSize,
+                                                                kIvSize,
+                                                                kHeaderSize);
+            std::array<byte, 40> out{};
+            CHECK_NOTHROW(unchecked.first->read(out.data(), 0, out.size()));
+        }
+
+        // Truncate meta_mem mid-block-meta (meta_read_len % get_meta_size() != 0)
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            auto open_pair = make_populated(data_mem, meta_mem);
+            meta_mem->resize(kHmacPrefix + kEncHeaderSize + kIvSize);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(open_pair.first->read(out.data(), 0, out.size()),
+                            securefs::MessageVerificationException);
+        }
+
+        // Truncate data_mem mid-block while meta_mem retains full block MAC
+        {
+            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            make_populated(data_mem, meta_mem);
+            data_mem->resize(20);
+
+            auto checked = securefs::make_cryptstream_aes_gcm(
+                data_mem, meta_mem, data_key, meta_key, id, true, kBlockSize, kIvSize, kHeaderSize);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(checked.first->read(out.data(), 0, out.size()),
+                            securefs::MessageVerificationException);
+
+            auto unchecked = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                                meta_mem,
+                                                                data_key,
+                                                                meta_key,
+                                                                id,
+                                                                false,
+                                                                kBlockSize,
+                                                                kIvSize,
+                                                                kHeaderSize);
+            CHECK_NOTHROW(unchecked.first->read(out.data(), 0, out.size()));
+        }
+    }
+
+    SUBCASE("lite::AESGCMCryptStream")
+    {
+        constexpr unsigned kBlockSize = 64;
+        constexpr unsigned kIvSize = 12;
+        constexpr securefs::offset_type kHeaderIdSize = 16;
+
+        auto make_populated = [&]()
+        {
+            auto mem = std::make_shared<securefs::MemoryStream>();
+            securefs::lite::AESGCMCryptStream stream(mem, data_key, kBlockSize, kIvSize, true);
+            stream.write(payload.data(), 0, payload.size());
+            stream.flush();
+            return mem;
+        };
+
+        // Block IV, block ciphertext, block MAC, and header ID tampering
+        const std::array<securefs::offset_type, 4> tamper_offsets = {
+            kHeaderIdSize,                               // block IV
+            kHeaderIdSize + kIvSize,                     // block ciphertext
+            kHeaderIdSize + kIvSize + payload.size(),    // block MAC
+            0,                                           // header ID
+        };
+
+        for (auto off : tamper_offsets)
+        {
+            CAPTURE(off);
+            auto mem = make_populated();
+            mem->flip_byte(off);
+
+            securefs::lite::AESGCMCryptStream checked(mem, data_key, kBlockSize, kIvSize, true);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(checked.read(out.data(), 0, out.size()),
+                            securefs::LiteMessageVerificationException);
+
+            securefs::lite::AESGCMCryptStream unchecked(mem, data_key, kBlockSize, kIvSize, false);
+            CHECK_NOTHROW(unchecked.read(out.data(), 0, out.size()));
+        }
+
+        // Wrong master key
+        {
+            auto mem = make_populated();
+            auto wrong_key = data_key;
+            wrong_key.data()[0] ^= 0x01;
+
+            securefs::lite::AESGCMCryptStream checked(mem, wrong_key, kBlockSize, kIvSize, true);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(checked.read(out.data(), 0, out.size()),
+                            securefs::LiteMessageVerificationException);
+
+            securefs::lite::AESGCMCryptStream unchecked(mem, wrong_key, kBlockSize, kIvSize, false);
+            CHECK_NOTHROW(unchecked.read(out.data(), 0, out.size()));
+        }
+
+        // Truncated block by 1 byte
+        {
+            auto mem = make_populated();
+            mem->resize(mem->size() - 1);
+
+            securefs::lite::AESGCMCryptStream checked(mem, data_key, kBlockSize, kIvSize, true);
+            std::array<byte, 40> out{};
+            CHECK_THROWS_AS(checked.read(out.data(), 0, out.size()),
+                            securefs::LiteMessageVerificationException);
+
+            securefs::lite::AESGCMCryptStream unchecked(mem, data_key, kBlockSize, kIvSize, false);
+            CHECK_NOTHROW(unchecked.read(out.data(), 0, out.size()));
+        }
+
+        // Truncated block below iv + mac returns 0 bytes
+        {
+            auto mem = make_populated();
+            mem->resize(kHeaderIdSize + kIvSize + 8);
+
+            securefs::lite::AESGCMCryptStream checked(mem, data_key, kBlockSize, kIvSize, true);
+            std::array<byte, 40> out{};
+            CHECK(checked.read(out.data(), 0, out.size()) == 0);
+        }
+    }
+}
+
+TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validation, and "
+          "StreamTooLongException")
+{
+    constexpr unsigned kBlockSize = 64;
+    constexpr unsigned kIvSize = 12;
+    constexpr unsigned kIdSize = 16;
+    constexpr unsigned kMetaSize = kIvSize + 16;                     // 28
+    constexpr unsigned kUnderlyingBlock = kBlockSize + kMetaSize;    // 92
+
+    // Exact calculate_real_size boundaries
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(0, kBlockSize, kIvSize) == 0);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(kIdSize - 1, kBlockSize, kIvSize)
+          == 0);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(kIdSize, kBlockSize, kIvSize)
+          == 0);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(kIdSize + 1, kBlockSize, kIvSize)
+          == 0);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(
+              kIdSize + kMetaSize, kBlockSize, kIvSize)
+          == 0);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(
+              kIdSize + kMetaSize + 1, kBlockSize, kIvSize)
+          == 1);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(
+              kIdSize + kUnderlyingBlock, kBlockSize, kIvSize)
+          == kBlockSize);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(
+              kIdSize + kUnderlyingBlock + kMetaSize, kBlockSize, kIvSize)
+          == kBlockSize);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(
+              kIdSize + kUnderlyingBlock + kMetaSize + 1, kBlockSize, kIvSize)
+          == kBlockSize + 1);
+    CHECK(securefs::lite::AESGCMCryptStream::calculate_real_size(
+              kIdSize + 2 * kUnderlyingBlock, kBlockSize, kIvSize)
+          == 2 * kBlockSize);
+
+    securefs::key_type key{};
+    securefs::generate_random(key.data(), key.size());
+    CryptoPP::ECB_Mode<CryptoPP::AES>::Encryption padding_aes(key.data(), key.size());
+
+    // Stream size() boundaries with padding_size == 0 and padding_size > 0
+    for (unsigned max_padding : {0u, 32u})
+    {
+        CAPTURE(max_padding);
+        auto mem = std::make_shared<securefs::MemoryStream>();
+        auto* pad_ptr = max_padding > 0 ? &padding_aes : nullptr;
+        securefs::lite::AESGCMCryptStream stream(
+            mem, key, kBlockSize, kIvSize, true, max_padding, pad_ptr);
+        const auto header_size = stream.get_header_size();
+        CHECK(header_size == kIdSize + stream.get_padding_size());
+        CHECK(stream.size() == 0);
+
+        mem->resize(header_size - 1);
+        CHECK(stream.size() == 0);
+        mem->resize(header_size);
+        CHECK(stream.size() == 0);
+        mem->resize(header_size + kMetaSize);
+        CHECK(stream.size() == 0);
+        mem->resize(header_size + kMetaSize + 1);
+        CHECK(stream.size() == 1);
+        mem->resize(header_size + kUnderlyingBlock);
+        CHECK(stream.size() == kBlockSize);
+        mem->resize(header_size + kUnderlyingBlock + kMetaSize + 1);
+        CHECK(stream.size() == kBlockSize + 1);
+    }
+
+    // Constructor validation
+    {
+        auto mem = std::make_shared<securefs::MemoryStream>();
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(nullptr, key, kBlockSize, kIvSize, true),
+                        securefs::InvalidArgumentException);
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, 11, true),
+                        securefs::InvalidArgumentException);
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, 33, true),
+                        securefs::InvalidArgumentException);
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, 31, kIvSize, true),
+                        securefs::InvalidArgumentException);
+
+        // max_padding_size > 0 with padding_aes == nullptr disables padding (0 padding bytes)
+        {
+            auto no_pad_mem = std::make_shared<securefs::MemoryStream>();
+            securefs::lite::AESGCMCryptStream no_pad_stream(
+                no_pad_mem, key, kBlockSize, kIvSize, true, 32, nullptr);
+            CHECK(no_pad_stream.get_padding_size() == 0);
+        }
+
+        // Truncated ID (1..15 bytes) on non-empty stream throws
+        mem->resize(15);
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, kIvSize, true),
+                        securefs::InvalidArgumentException);
+
+        // Truncated padding on non-empty stream throws
+        struct FixedPadCalc final : public securefs::lite::AESGCMCryptStream::ParamCalculator
+        {
+            void compute_session_key(const std::array<unsigned char, 16>&,
+                                     std::array<unsigned char, 16>& outkey) override
+            {
+                outkey.fill(0x42);
+            }
+            unsigned compute_padding(const std::array<unsigned char, 16>&) override { return 10; }
+        };
+        FixedPadCalc calc;
+        mem->resize(kIdSize + 9);
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, calc, kBlockSize, kIvSize, true),
+                        securefs::InvalidArgumentException);
+    }
+
+    // StreamTooLongException on oversized offset for both lite::AESGCMCryptStream and
+    // AESGCMCryptStream
+    {
+        struct HugeFakeStream final : public securefs::StreamBase
+        {
+            securefs::length_type fake_size = 0;
+            securefs::length_type
+            read(void* output, securefs::offset_type, securefs::length_type length) override
+            {
+                auto n = std::min<securefs::length_type>(length, fake_size);
+                memset(output, 0x11, n);
+                return n;
+            }
+            void write(const void*, securefs::offset_type, securefs::length_type) override {}
+            securefs::length_type size() const override { return fake_size; }
+            void flush() override {}
+            void resize(securefs::length_type) override {}
+        };
+
+        // lite::AESGCMCryptStream: MAX_BLOCKS = (1ULL << 31) - 1
+        {
+            auto mem = std::make_shared<HugeFakeStream>();
+            mem->fake_size = 0;
+            securefs::lite::AESGCMCryptStream lite_stream(mem, key, 32, 12, true);
+            mem->fake_size = ((1ULL << 31) + 1) * (32 + 12 + 16) + 16;
+
+            std::array<byte, 32> buf{};
+            constexpr securefs::offset_type kTooBigOffset = ((1ULL << 31) - 1) * 32;
+            CHECK_THROWS_AS(lite_stream.read(buf.data(), kTooBigOffset, 1),
+                            securefs::StreamTooLongException);
+            CHECK_THROWS_AS(lite_stream.write(buf.data(), kTooBigOffset, buf.size()),
+                            securefs::StreamTooLongException);
+        }
+
+        // AESGCMCryptStream: max_block_number = 1 << 30
+        {
+            auto data_mem = std::make_shared<HugeFakeStream>();
+            auto meta_mem = std::make_shared<securefs::MemoryStream>();
+            auto pair = securefs::make_cryptstream_aes_gcm(
+                data_mem, meta_mem, key, key, securefs::id_type{}, true, 32, 12);
+            data_mem->fake_size = ((1ULL << 30) + 2) * 32;
+
+            std::array<byte, 32> buf{};
+            constexpr securefs::offset_type kTooBigOffset = (1ULL << 30) * 32;
+            CHECK_THROWS_AS(pair.first->read(buf.data(), kTooBigOffset, 1),
+                            securefs::StreamTooLongException);
+            CHECK_THROWS_AS(pair.first->write(buf.data(), kTooBigOffset, buf.size()),
+                            securefs::StreamTooLongException);
+        }
     }
 }
