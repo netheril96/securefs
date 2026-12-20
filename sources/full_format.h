@@ -189,6 +189,10 @@ private:
                                               FilePtrHolder holder,
                                               absl::Span<const std::string_view> path,
                                               int recursion_depth = 0);
+    std::optional<FilePtrHolder> resolve_symlink(id_type parent_id,
+                                                 FilePtrHolder parent,
+                                                 std::string_view target,
+                                                 int recursion_depth = 0);
 
     OpenBaseResult open_base(absl::string_view path);
     FilePtrHolder create(absl::string_view path, unsigned mode, int type, int uid, int gid);
