@@ -1,0 +1,972 @@
+#include "exceptions.h"
+#include "fuse_high_level_ops_base.h"
+#include "fuse_hook.h"
+#include "fuse_tracer_v2.h"
+#include "logger.h"
+#include "manual_timer_clock.h"
+#include "myutils.h"
+#include "platform.h"
+#include "test_common.h"
+
+#include <absl/base/thread_annotations.h>
+#include <absl/synchronization/mutex.h>
+#include <absl/time/time.h>
+#include <doctest/doctest.h>
+
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace securefs
+{
+namespace
+{
+    std::string read_log_file(const std::string& path)
+    {
+        std::ifstream ifs(std::filesystem::u8path(path), std::ios::binary);
+        REQUIRE(ifs.good());
+        return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+
+    class RecordingFuseHook final : public FuseHook
+    {
+    public:
+        RecordingFuseHook() = default;
+        RecordingFuseHook(std::string name, std::vector<std::string>* order_log)
+            : name_(std::move(name)), order_log_(order_log)
+        {
+        }
+
+        void notify_activity() override
+        {
+            ++count_;
+            if (order_log_)
+            {
+                order_log_->push_back(name_);
+            }
+        }
+
+        int count() const { return count_; }
+
+    private:
+        std::string name_;
+        std::vector<std::string>* order_log_ = nullptr;
+        int count_ = 0;
+    };
+
+    class FakeFuseHighLevelOps final : public FuseHighLevelOpsBase
+    {
+    public:
+        bool statfs_enabled = true;
+        bool getattr_enabled = true;
+        bool fgetattr_enabled = true;
+        bool opendir_enabled = true;
+        bool releasedir_enabled = true;
+        bool readdir_enabled = true;
+        bool create_enabled = true;
+        bool open_enabled = true;
+        bool release_enabled = true;
+        bool read_enabled = true;
+        bool write_enabled = true;
+        bool flush_enabled = true;
+        bool ftruncate_enabled = true;
+        bool unlink_enabled = true;
+        bool mkdir_enabled = true;
+        bool rmdir_enabled = true;
+        bool chmod_enabled = true;
+        bool chown_enabled = true;
+        bool symlink_enabled = true;
+        bool link_enabled = true;
+        bool readlink_enabled = true;
+        bool rename_enabled = true;
+        bool fsync_enabled = true;
+        bool truncate_enabled = true;
+        bool utimens_enabled = true;
+        bool listxattr_enabled = true;
+        bool getxattr_enabled = true;
+        bool setxattr_enabled = true;
+        bool removexattr_enabled = true;
+        bool getpath_enabled = false;
+        bool ioctl_enabled = false;
+
+        int ioctl_rc = -ENOSYS;
+        std::function<int(const char*, const char*, char*, size_t, uint32_t, const fuse_context*)>
+            getxattr_handler;
+        std::vector<std::string> calls;
+
+        void initialize(fuse_conn_info*) override { calls.emplace_back("initialize"); }
+
+        bool has_statfs() const override { return statfs_enabled; }
+        int vstatfs(const char*, fuse_statvfs*, const fuse_context*) override
+        {
+            calls.emplace_back("vstatfs");
+            return 101;
+        }
+
+        bool has_getattr() const override { return getattr_enabled; }
+        int vgetattr(const char*, fuse_stat*, const fuse_context*) override
+        {
+            calls.emplace_back("vgetattr");
+            return 102;
+        }
+
+        bool has_fgetattr() const override { return fgetattr_enabled; }
+        int vfgetattr(const char*, fuse_stat*, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vfgetattr");
+            return 103;
+        }
+
+        bool has_opendir() const override { return opendir_enabled; }
+        int vopendir(const char*, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vopendir");
+            return 104;
+        }
+
+        bool has_releasedir() const override { return releasedir_enabled; }
+        int vreleasedir(const char*, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vreleasedir");
+            return 105;
+        }
+
+        bool has_readdir() const override { return readdir_enabled; }
+        int vreaddir(const char*,
+                     void*,
+                     fuse_fill_dir_t,
+                     fuse_off_t,
+                     fuse_file_info*,
+                     const fuse_context*) override
+        {
+            calls.emplace_back("vreaddir");
+            return 106;
+        }
+
+        bool has_create() const override { return create_enabled; }
+        int vcreate(const char*, fuse_mode_t, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vcreate");
+            return 107;
+        }
+
+        bool has_open() const override { return open_enabled; }
+        int vopen(const char*, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vopen");
+            return 108;
+        }
+
+        bool has_release() const override { return release_enabled; }
+        int vrelease(const char*, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vrelease");
+            return 109;
+        }
+
+        bool has_read() const override { return read_enabled; }
+        int
+        vread(const char*, char*, size_t, fuse_off_t, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vread");
+            return 110;
+        }
+
+        bool has_write() const override { return write_enabled; }
+        int vwrite(const char*,
+                   const char*,
+                   size_t,
+                   fuse_off_t,
+                   fuse_file_info*,
+                   const fuse_context*) override
+        {
+            calls.emplace_back("vwrite");
+            return 111;
+        }
+
+        bool has_flush() const override { return flush_enabled; }
+        int vflush(const char*, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vflush");
+            return 112;
+        }
+
+        bool has_ftruncate() const override { return ftruncate_enabled; }
+        int vftruncate(const char*, fuse_off_t, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vftruncate");
+            return 113;
+        }
+
+        bool has_unlink() const override { return unlink_enabled; }
+        int vunlink(const char*, const fuse_context*) override
+        {
+            calls.emplace_back("vunlink");
+            return 114;
+        }
+
+        bool has_mkdir() const override { return mkdir_enabled; }
+        int vmkdir(const char*, fuse_mode_t, const fuse_context*) override
+        {
+            calls.emplace_back("vmkdir");
+            return 115;
+        }
+
+        bool has_rmdir() const override { return rmdir_enabled; }
+        int vrmdir(const char*, const fuse_context*) override
+        {
+            calls.emplace_back("vrmdir");
+            return 116;
+        }
+
+        bool has_chmod() const override { return chmod_enabled; }
+        int vchmod(const char*, fuse_mode_t, const fuse_context*) override
+        {
+            calls.emplace_back("vchmod");
+            return 117;
+        }
+
+        bool has_chown() const override { return chown_enabled; }
+        int vchown(const char*, fuse_uid_t, fuse_gid_t, const fuse_context*) override
+        {
+            calls.emplace_back("vchown");
+            return 118;
+        }
+
+        bool has_symlink() const override { return symlink_enabled; }
+        int vsymlink(const char*, const char*, const fuse_context*) override
+        {
+            calls.emplace_back("vsymlink");
+            return 119;
+        }
+
+        bool has_link() const override { return link_enabled; }
+        int vlink(const char*, const char*, const fuse_context*) override
+        {
+            calls.emplace_back("vlink");
+            return 120;
+        }
+
+        bool has_readlink() const override { return readlink_enabled; }
+        int vreadlink(const char*, char*, size_t, const fuse_context*) override
+        {
+            calls.emplace_back("vreadlink");
+            return 121;
+        }
+
+        bool has_rename() const override { return rename_enabled; }
+        int vrename(const char*, const char*, const fuse_context*) override
+        {
+            calls.emplace_back("vrename");
+            return 122;
+        }
+
+        bool has_fsync() const override { return fsync_enabled; }
+        int vfsync(const char*, int, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vfsync");
+            return 123;
+        }
+
+        bool has_truncate() const override { return truncate_enabled; }
+        int vtruncate(const char*, fuse_off_t, const fuse_context*) override
+        {
+            calls.emplace_back("vtruncate");
+            return 124;
+        }
+
+        bool has_utimens() const override { return utimens_enabled; }
+        int vutimens(const char*, const fuse_timespec*, const fuse_context*) override
+        {
+            calls.emplace_back("vutimens");
+            return 125;
+        }
+
+        bool has_listxattr() const override { return listxattr_enabled; }
+        int vlistxattr(const char*, char*, size_t, const fuse_context*) override
+        {
+            calls.emplace_back("vlistxattr");
+            return 126;
+        }
+
+        bool has_getxattr() const override { return getxattr_enabled; }
+        int vgetxattr(const char* path,
+                      const char* name,
+                      char* value,
+                      size_t size,
+                      uint32_t position,
+                      const fuse_context* ctx) override
+        {
+            calls.emplace_back("vgetxattr");
+            if (getxattr_handler)
+            {
+                return getxattr_handler(path, name, value, size, position, ctx);
+            }
+            return 127;
+        }
+
+        bool has_setxattr() const override { return setxattr_enabled; }
+        int vsetxattr(const char*,
+                      const char*,
+                      const char*,
+                      size_t,
+                      int,
+                      uint32_t,
+                      const fuse_context*) override
+        {
+            calls.emplace_back("vsetxattr");
+            return 128;
+        }
+
+        bool has_removexattr() const override { return removexattr_enabled; }
+        int vremovexattr(const char*, const char*, const fuse_context*) override
+        {
+            calls.emplace_back("vremovexattr");
+            return 129;
+        }
+
+        bool has_getpath() const override { return getpath_enabled; }
+        int vgetpath(const char*, char*, size_t, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vgetpath");
+            return 130;
+        }
+
+        bool has_ioctl() const override { return ioctl_enabled; }
+        int vioctl(const char*,
+                   int,
+                   void*,
+                   struct fuse_file_info*,
+                   unsigned int,
+                   void*,
+                   const fuse_context*) override
+        {
+            calls.emplace_back("vioctl");
+            return ioctl_rc;
+        }
+    };
+
+    TEST_CASE("HookedFuseHighLevelOps, NoOpFuseHook, and MultiFuseHook")
+    {
+        SUBCASE("NoOpFuseHook and empty MultiFuseHook")
+        {
+            NoOpFuseHook noop;
+            noop.notify_activity();
+
+            MultiFuseHook empty_multi;
+            empty_multi.notify_activity();
+        }
+
+        SUBCASE("MultiFuseHook invokes registered hooks in order")
+        {
+            std::vector<std::string> order;
+            auto h1 = std::make_shared<RecordingFuseHook>("first", &order);
+            auto h2 = std::make_shared<RecordingFuseHook>("second", &order);
+            auto h3 = std::make_shared<RecordingFuseHook>("third", &order);
+
+            MultiFuseHook multi;
+            multi.add_hook(h1);
+            multi.add_hook(h2);
+            multi.add_hook(h3);
+
+            multi.notify_activity();
+            REQUIRE(order == std::vector<std::string>{"first", "second", "third"});
+            REQUIRE(h1->count() == 1);
+            REQUIRE(h2->count() == 1);
+            REQUIRE(h3->count() == 1);
+        }
+
+        SUBCASE("HookedFuseHighLevelOps notifies hook and forwards all ops")
+        {
+            auto fake = std::make_shared<FakeFuseHighLevelOps>();
+            auto hook = std::make_shared<RecordingFuseHook>();
+            HookedFuseHighLevelOps hooked(fake, hook);
+
+            fuse_statvfs svfs{};
+            fuse_stat st{};
+            fuse_file_info fi{};
+            fuse_timespec ts[2]{};
+            char buf[16]{};
+
+            REQUIRE(hooked.vstatfs("/", &svfs, nullptr) == 101);
+            REQUIRE(hooked.vgetattr("/", &st, nullptr) == 102);
+            REQUIRE(hooked.vfgetattr("/", &st, &fi, nullptr) == 103);
+            REQUIRE(hooked.vopendir("/", &fi, nullptr) == 104);
+            REQUIRE(hooked.vreleasedir("/", &fi, nullptr) == 105);
+            REQUIRE(hooked.vreaddir("/", buf, nullptr, 0, &fi, nullptr) == 106);
+            REQUIRE(hooked.vcreate("/a", 0644, &fi, nullptr) == 107);
+            REQUIRE(hooked.vopen("/a", &fi, nullptr) == 108);
+            REQUIRE(hooked.vrelease("/a", &fi, nullptr) == 109);
+            REQUIRE(hooked.vread("/a", buf, sizeof(buf), 0, &fi, nullptr) == 110);
+            REQUIRE(hooked.vwrite("/a", buf, sizeof(buf), 0, &fi, nullptr) == 111);
+            REQUIRE(hooked.vflush("/a", &fi, nullptr) == 112);
+            REQUIRE(hooked.vftruncate("/a", 0, &fi, nullptr) == 113);
+            REQUIRE(hooked.vunlink("/a", nullptr) == 114);
+            REQUIRE(hooked.vmkdir("/d", 0755, nullptr) == 115);
+            REQUIRE(hooked.vrmdir("/d", nullptr) == 116);
+            REQUIRE(hooked.vchmod("/a", 0600, nullptr) == 117);
+            REQUIRE(hooked.vchown("/a", 1, 2, nullptr) == 118);
+            REQUIRE(hooked.vsymlink("target", "/link", nullptr) == 119);
+            REQUIRE(hooked.vlink("/a", "/b", nullptr) == 120);
+            REQUIRE(hooked.vreadlink("/link", buf, sizeof(buf), nullptr) == 121);
+            REQUIRE(hooked.vrename("/a", "/b", nullptr) == 122);
+            REQUIRE(hooked.vfsync("/a", 1, &fi, nullptr) == 123);
+            REQUIRE(hooked.vtruncate("/a", 0, nullptr) == 124);
+            REQUIRE(hooked.vutimens("/a", ts, nullptr) == 125);
+            REQUIRE(hooked.vlistxattr("/a", buf, sizeof(buf), nullptr) == 126);
+            REQUIRE(hooked.vgetxattr("/a", "user.k", buf, sizeof(buf), 0, nullptr) == 127);
+            REQUIRE(hooked.vsetxattr("/a", "user.k", "v", 1, 0, 0, nullptr) == 128);
+            REQUIRE(hooked.vremovexattr("/a", "user.k", nullptr) == 129);
+            REQUIRE(hooked.vgetpath("/a", buf, sizeof(buf), &fi, nullptr) == 130);
+            REQUIRE(hooked.vioctl("/a", 0, nullptr, &fi, 0, nullptr, nullptr) == -ENOSYS);
+
+            REQUIRE(hook->count() == 31);
+            REQUIRE(fake->calls.size() == 31);
+        }
+    }
+
+    TEST_CASE("IdleShutdownHook deterministic timeout and activity reset")
+    {
+        struct ShutdownTracker
+        {
+            mutable absl::Mutex mu;
+            int count ABSL_GUARDED_BY(mu) = 0;
+
+            void fire()
+            {
+                absl::MutexLock l(mu);
+                ++count;
+            }
+
+            int get() const
+            {
+                absl::MutexLock l(mu);
+                return count;
+            }
+
+            void wait_for_count(int expected)
+            {
+                absl::MutexLock l(mu);
+                struct State
+                {
+                    const ShutdownTracker* self;
+                    int expected;
+                };
+                State state{this, expected};
+                mu.Await(absl::Condition(
+                    +[](const State* s) ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->self->mu)
+                    { return s->self->count >= s->expected; },
+                    &state));
+            }
+        };
+
+        SUBCASE("notify_activity extends deadline and fires once at new deadline")
+        {
+            const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
+            const absl::Duration timeout = absl::Seconds(60);
+            auto clock = std::make_shared<testing::ManualTimerClock>(t0);
+            ShutdownTracker tracker;
+
+            IdleShutdownHook hook(timeout, [&]() { tracker.fire(); }, clock);
+            clock->wait_until_waiting_for(t0 + timeout);
+
+            clock->advance(absl::Seconds(59));
+            REQUIRE(tracker.get() == 0);
+
+            hook.notify_activity();
+            const absl::Time extended_deadline = t0 + absl::Seconds(59) + timeout;
+            clock->wait_until_waiting_for(extended_deadline);
+
+            clock->advance(absl::Seconds(1));
+            REQUIRE(tracker.get() == 0);
+
+            clock->advance(absl::Seconds(58));
+            REQUIRE(tracker.get() == 0);
+
+            clock->advance(absl::Seconds(1));
+            tracker.wait_for_count(1);
+            REQUIRE(tracker.get() == 1);
+        }
+
+        SUBCASE("destroying IdleShutdownHook before timeout does not trigger shutdown")
+        {
+            const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
+            const absl::Duration timeout = absl::Seconds(60);
+            auto clock = std::make_shared<testing::ManualTimerClock>(t0);
+            ShutdownTracker tracker;
+
+            {
+                IdleShutdownHook hook(timeout, [&]() { tracker.fire(); }, clock);
+                clock->wait_until_waiting_for(t0 + timeout);
+                clock->advance(absl::Seconds(30));
+            }
+            REQUIRE(tracker.get() == 0);
+        }
+    }
+
+    TEST_CASE("wrap_as_unmountable_fuse wrappers")
+    {
+        SUBCASE("use_fuse_t = false uses SpecialIoctlFuseHighLevelOps")
+        {
+            auto fake = std::make_shared<FakeFuseHighLevelOps>();
+            int shutdown_calls = 0;
+            auto wrapped = wrap_as_unmountable_fuse(fake, false, [&]() { ++shutdown_calls; });
+
+            REQUIRE(wrapped->has_ioctl());
+
+            unsigned magic = 0;
+            REQUIRE(wrapped->vioctl("/",
+                                    static_cast<int>(OSService::get_cmd_for_query_ioctl()),
+                                    nullptr,
+                                    nullptr,
+                                    0,
+                                    &magic,
+                                    nullptr)
+                    == 0);
+            REQUIRE(magic == OSService::get_magic_for_mounted_status());
+            REQUIRE(shutdown_calls == 0);
+            REQUIRE(fake->calls.empty());
+
+            REQUIRE(
+                wrapped->vioctl("/",
+                                static_cast<int>(OSService::get_cmd_for_trigger_unmount_ioctl()),
+                                nullptr,
+                                nullptr,
+                                0,
+                                nullptr,
+                                nullptr)
+                == 0);
+            REQUIRE(shutdown_calls == 1);
+            REQUIRE(fake->calls.empty());
+
+            fake->ioctl_rc = -ENOSYS;
+            REQUIRE(wrapped->vioctl("/", 0x1234, nullptr, nullptr, 0, nullptr, nullptr)
+                    == -ENOTSUP);
+            REQUIRE(fake->calls == std::vector<std::string>{"vioctl"});
+
+            fake->ioctl_rc = -EACCES;
+            REQUIRE(wrapped->vioctl("/", 0x1234, nullptr, nullptr, 0, nullptr, nullptr) == -EACCES);
+            REQUIRE(shutdown_calls == 1);
+        }
+
+        SUBCASE("use_fuse_t = true uses SpecialFiledFuseHighLevelOps")
+        {
+            auto fake = std::make_shared<FakeFuseHighLevelOps>();
+            fake->getattr_enabled = false;
+            fake->rmdir_enabled = false;
+            int shutdown_calls = 0;
+            auto wrapped = wrap_as_unmountable_fuse(fake, true, [&]() { ++shutdown_calls; });
+
+            REQUIRE(wrapped->has_getattr());
+            REQUIRE(wrapped->has_rmdir());
+
+            const std::string special_path = "/" + std::string(special_unmount_file_name());
+            fuse_stat st{};
+            fuse_context ctx{};
+            ctx.uid = 1234;
+            ctx.gid = 5678;
+
+            REQUIRE(wrapped->vgetattr(special_path.c_str(), &st, &ctx) == 0);
+            REQUIRE(st.st_mode == (S_IFDIR | 0777));
+            REQUIRE(st.st_nlink == 2);
+            REQUIRE(st.st_uid == 1234);
+            REQUIRE(st.st_gid == 5678);
+            REQUIRE(fake->calls.empty());
+
+            REQUIRE(wrapped->vgetattr("/regular", &st, &ctx) == 102);
+            REQUIRE(fake->calls == std::vector<std::string>{"vgetattr"});
+
+            REQUIRE(wrapped->vrmdir("/regular_dir", &ctx) == 116);
+            REQUIRE(shutdown_calls == 0);
+            REQUIRE(fake->calls == std::vector<std::string>{"vgetattr", "vrmdir"});
+
+            REQUIRE(wrapped->vrmdir(special_path.c_str(), &ctx) == 0);
+            REQUIRE(shutdown_calls == 1);
+            REQUIRE(fake->calls.size() == 2);
+        }
+    }
+
+    TEST_CASE("AllowSensitiveLoggingFuseHighLevelOps, build_ops, and dispatch_getxattr")
+    {
+        SUBCASE("AllowSensitiveLoggingFuseHighLevelOps overrides allow_sensitive_logging")
+        {
+            auto fake = std::make_shared<FakeFuseHighLevelOps>();
+            REQUIRE_FALSE(fake->allow_sensitive_logging());
+
+            AllowSensitiveLoggingFuseHighLevelOps wrapped(fake);
+            REQUIRE(wrapped.allow_sensitive_logging());
+            fuse_stat st{};
+            REQUIRE(wrapped.vgetattr("/x", &st, nullptr) == 102);
+            REQUIRE(fake->calls == std::vector<std::string>{"vgetattr"});
+        }
+
+        SUBCASE("build_ops reflects has_* capability flags")
+        {
+            FakeFuseHighLevelOps enabled;
+            enabled.getpath_enabled = true;
+            enabled.ioctl_enabled = true;
+            fuse_operations ops_on = FuseHighLevelOpsBase::build_ops(&enabled);
+
+            REQUIRE(ops_on.flag_nopath);
+            REQUIRE(ops_on.flag_nullpath_ok);
+            REQUIRE(ops_on.init != nullptr);
+            REQUIRE(ops_on.destroy != nullptr);
+            REQUIRE(ops_on.statfs != nullptr);
+            REQUIRE(ops_on.getattr != nullptr);
+            REQUIRE(ops_on.fgetattr != nullptr);
+            REQUIRE(ops_on.opendir != nullptr);
+            REQUIRE(ops_on.releasedir != nullptr);
+            REQUIRE(ops_on.readdir != nullptr);
+            REQUIRE(ops_on.create != nullptr);
+            REQUIRE(ops_on.open != nullptr);
+            REQUIRE(ops_on.release != nullptr);
+            REQUIRE(ops_on.read != nullptr);
+            REQUIRE(ops_on.write != nullptr);
+            REQUIRE(ops_on.flush != nullptr);
+            REQUIRE(ops_on.truncate != nullptr);
+            REQUIRE(ops_on.ftruncate != nullptr);
+            REQUIRE(ops_on.unlink != nullptr);
+            REQUIRE(ops_on.mkdir != nullptr);
+            REQUIRE(ops_on.rmdir != nullptr);
+            REQUIRE(ops_on.symlink != nullptr);
+            REQUIRE(ops_on.readlink != nullptr);
+            REQUIRE(ops_on.chmod != nullptr);
+            REQUIRE(ops_on.chown != nullptr);
+            REQUIRE(ops_on.link != nullptr);
+#ifdef _WIN32
+            REQUIRE(ops_on.getpath != nullptr);
+#endif
+            REQUIRE(ops_on.rename != nullptr);
+            REQUIRE(ops_on.fsync != nullptr);
+            REQUIRE(ops_on.utimens != nullptr);
+            REQUIRE(ops_on.listxattr != nullptr);
+            REQUIRE(ops_on.getxattr != nullptr);
+            REQUIRE(ops_on.setxattr != nullptr);
+            REQUIRE(ops_on.removexattr != nullptr);
+            REQUIRE(ops_on.ioctl != nullptr);
+
+            FakeFuseHighLevelOps disabled;
+            disabled.statfs_enabled = false;
+            disabled.getattr_enabled = false;
+            disabled.fgetattr_enabled = false;
+            disabled.opendir_enabled = false;
+            disabled.releasedir_enabled = false;
+            disabled.readdir_enabled = false;
+            disabled.create_enabled = false;
+            disabled.open_enabled = false;
+            disabled.release_enabled = false;
+            disabled.read_enabled = false;
+            disabled.write_enabled = false;
+            disabled.flush_enabled = false;
+            disabled.truncate_enabled = false;
+            disabled.ftruncate_enabled = false;
+            disabled.unlink_enabled = false;
+            disabled.mkdir_enabled = false;
+            disabled.rmdir_enabled = false;
+            disabled.symlink_enabled = false;
+            disabled.readlink_enabled = false;
+            disabled.chmod_enabled = false;
+            disabled.chown_enabled = false;
+            disabled.link_enabled = false;
+            disabled.rename_enabled = false;
+            disabled.fsync_enabled = false;
+            disabled.utimens_enabled = false;
+            disabled.listxattr_enabled = false;
+            disabled.getxattr_enabled = false;
+            disabled.setxattr_enabled = false;
+            disabled.removexattr_enabled = false;
+            disabled.getpath_enabled = false;
+            disabled.ioctl_enabled = false;
+
+            fuse_operations ops_off = FuseHighLevelOpsBase::build_ops(&disabled);
+            REQUIRE(ops_off.statfs == nullptr);
+            REQUIRE(ops_off.getattr == nullptr);
+            REQUIRE(ops_off.fgetattr == nullptr);
+            REQUIRE(ops_off.opendir == nullptr);
+            REQUIRE(ops_off.releasedir == nullptr);
+            REQUIRE(ops_off.readdir == nullptr);
+            REQUIRE(ops_off.create == nullptr);
+            REQUIRE(ops_off.open == nullptr);
+            REQUIRE(ops_off.release == nullptr);
+            REQUIRE(ops_off.read == nullptr);
+            REQUIRE(ops_off.write == nullptr);
+            REQUIRE(ops_off.flush == nullptr);
+            REQUIRE(ops_off.truncate == nullptr);
+            REQUIRE(ops_off.ftruncate == nullptr);
+            REQUIRE(ops_off.unlink == nullptr);
+            REQUIRE(ops_off.mkdir == nullptr);
+            REQUIRE(ops_off.rmdir == nullptr);
+            REQUIRE(ops_off.symlink == nullptr);
+            REQUIRE(ops_off.readlink == nullptr);
+            REQUIRE(ops_off.chmod == nullptr);
+            REQUIRE(ops_off.chown == nullptr);
+            REQUIRE(ops_off.link == nullptr);
+#ifdef _WIN32
+            REQUIRE(ops_off.getpath == nullptr);
+#endif
+            REQUIRE(ops_off.rename == nullptr);
+            REQUIRE(ops_off.fsync == nullptr);
+            REQUIRE(ops_off.utimens == nullptr);
+            REQUIRE(ops_off.listxattr == nullptr);
+            REQUIRE(ops_off.getxattr == nullptr);
+            REQUIRE(ops_off.setxattr == nullptr);
+            REQUIRE(ops_off.removexattr == nullptr);
+            REQUIRE(ops_off.ioctl == nullptr);
+        }
+
+        SUBCASE("dispatch_getxattr swallows ENOATTR/ENODATA, maps errors, and redacts sensitive "
+                "values")
+        {
+            testing::TempDir tmp("securefs_dispatch_getxattr_");
+            const std::string log_path = tmp.path() + "/dispatch.log";
+
+            auto saved_logger = std::move(global_logger);
+            DEFER(global_logger = std::move(saved_logger));
+
+            global_logger = Logger::create_file_logger(log_path);
+            global_logger->set_level(LoggingLevel::kLogError);
+
+            auto fake = std::make_shared<FakeFuseHighLevelOps>();
+            char buf[32] = "SECRET_XATTR_PAYLOAD";
+            const size_t payload_len = std::strlen(buf);
+
+            fake->getxattr_handler
+                = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
+            { return 5; };
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        fake.get(), nullptr, "/f", "user.a", buf, payload_len, 0)
+                    == 5);
+
+#ifdef ENODATA
+            fake->getxattr_handler
+                = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
+            { throw POSIXException(ENODATA, "getxattr"); };
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        fake.get(), nullptr, "/f", "user.missing", buf, payload_len, 0)
+                    == -ENODATA);
+#endif
+#ifdef ENOATTR
+            fake->getxattr_handler
+                = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
+            { throw POSIXException(ENOATTR, "getxattr"); };
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        fake.get(), nullptr, "/f", "user.missing2", buf, payload_len, 0)
+                    == -ENOATTR);
+#endif
+            REQUIRE(read_log_file(log_path).empty());
+
+            fake->getxattr_handler
+                = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
+            { throw VFSException(EACCES); };
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        fake.get(), nullptr, "/f", "user.denied", buf, payload_len, 0)
+                    == -EACCES);
+            REQUIRE(read_log_file(log_path).empty());
+
+            fake->getxattr_handler
+                = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
+            { throw POSIXException(EIO, "xattr_read"); };
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        fake.get(), nullptr, "/f", "user.err", buf, payload_len, 0)
+                    == -EIO);
+            REQUIRE(read_log_file(log_path).find("[Error]") != std::string::npos);
+
+            const std::string trace_log_path = tmp.path() + "/dispatch_trace.log";
+            global_logger = Logger::create_file_logger(trace_log_path);
+            global_logger->set_level(LoggingLevel::kLogTrace);
+
+            fake->getxattr_handler
+                = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
+            { return 20; };
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        fake.get(), nullptr, "/redacted", "user.s", buf, payload_len, 0)
+                    == 20);
+            const std::string redacted_log = read_log_file(trace_log_path);
+            REQUIRE(redacted_log.find("<buffer at ") != std::string::npos);
+            REQUIRE(redacted_log.find("SECRET_XATTR_PAYLOAD") == std::string::npos);
+
+            const std::string plain_log_path = tmp.path() + "/dispatch_plain.log";
+            global_logger = Logger::create_file_logger(plain_log_path);
+            global_logger->set_level(LoggingLevel::kLogTrace);
+
+            AllowSensitiveLoggingFuseHighLevelOps sensitive(fake);
+            REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
+                        &sensitive, nullptr, "/plain", "user.s", buf, payload_len, 0)
+                    == 20);
+            const std::string plain_log = read_log_file(plain_log_path);
+            REQUIRE(plain_log.find("SECRET_XATTR_PAYLOAD") != std::string::npos);
+        }
+    }
+
+    TEST_CASE("FuseTracer::traced_call errno mapping, redaction, EEXIST suppression, and null args")
+    {
+        testing::TempDir tmp("securefs_tracer_");
+
+        SUBCASE("exception-to-errno mapping")
+        {
+            const std::string log_path = tmp.path() + "/errno.log";
+            auto logger = Logger::create_file_logger(log_path);
+            logger->set_level(LoggingLevel::kLogError);
+
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { return 42; }, "ok_op", __LINE__, {}, logger.get())
+                    == 42);
+            REQUIRE(trace::FuseTracer::traced_call([]() -> int { throw VFSException(ENOENT); },
+                                                   "vfs_op",
+                                                   __LINE__,
+                                                   {},
+                                                   logger.get())
+                    == -ENOENT);
+            REQUIRE(trace::FuseTracer::traced_call([]() -> int
+                                                   { throw POSIXException(EIO, "io_err"); },
+                                                   "posix_op",
+                                                   __LINE__,
+                                                   {},
+                                                   logger.get())
+                    == -EIO);
+            REQUIRE(trace::FuseTracer::traced_call([]() -> int
+                                                   { throw std::runtime_error("unexpected"); },
+                                                   "std_op",
+                                                   __LINE__,
+                                                   {},
+                                                   logger.get())
+                    == -EPERM);
+
+            const std::string log = read_log_file(log_path);
+            REQUIRE(log.find("vfs_op") == std::string::npos);
+            REQUIRE(log.find("posix_op") != std::string::npos);
+            REQUIRE(log.find("std_op") != std::string::npos);
+        }
+
+        SUBCASE("nullptr logger is safe on normal return and exception")
+        {
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { return 7; }, "null_log_ok", __LINE__, {}, nullptr)
+                    == 7);
+            REQUIRE(trace::FuseTracer::traced_call([]() -> int
+                                                   { throw POSIXException(EIO, "io_err"); },
+                                                   "null_log_err",
+                                                   __LINE__,
+                                                   {},
+                                                   nullptr)
+                    == -EIO);
+        }
+
+        SUBCASE("RedactedRawBuffer vs PlainRawBuffer")
+        {
+            const char secret[] = "TOP_SECRET_BUFFER_DATA";
+            const size_t secret_len = std::strlen(secret);
+
+            const std::string redacted_path = tmp.path() + "/redacted.log";
+            auto redacted_logger = Logger::create_file_logger(redacted_path);
+            redacted_logger->set_level(LoggingLevel::kLogTrace);
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { return 0; },
+                        "read_redacted",
+                        __LINE__,
+                        {{"buf", trace::RedactedRawBuffer{secret, secret_len}}},
+                        redacted_logger.get())
+                    == 0);
+            const std::string redacted_log = read_log_file(redacted_path);
+            REQUIRE(redacted_log.find("<buffer at ") != std::string::npos);
+            REQUIRE(redacted_log.find(secret) == std::string::npos);
+
+            const std::string plain_path = tmp.path() + "/plain.log";
+            auto plain_logger = Logger::create_file_logger(plain_path);
+            plain_logger->set_level(LoggingLevel::kLogTrace);
+            REQUIRE(
+                trace::FuseTracer::traced_call([]() -> int { return 0; },
+                                               "read_plain",
+                                               __LINE__,
+                                               {{"buf", trace::PlainRawBuffer{secret, secret_len}}},
+                                               plain_logger.get())
+                == 0);
+            const std::string plain_log = read_log_file(plain_path);
+            REQUIRE(plain_log.find(secret) != std::string::npos);
+        }
+
+        SUBCASE("EEXIST suppression respects logging level")
+        {
+            const std::string suppressed_path = tmp.path() + "/eexist_suppressed.log";
+            auto suppressed_logger = Logger::create_file_logger(suppressed_path);
+            suppressed_logger->set_level(LoggingLevel::kLogInfo);
+            REQUIRE(trace::FuseTracer::traced_call([]() -> int
+                                                   { throw POSIXException(EEXIST, "exists"); },
+                                                   "mkdir_eexist",
+                                                   __LINE__,
+                                                   {},
+                                                   suppressed_logger.get())
+                    == -EEXIST);
+            REQUIRE(read_log_file(suppressed_path).empty());
+
+            const std::string verbose_path = tmp.path() + "/eexist_verbose.log";
+            auto verbose_logger = Logger::create_file_logger(verbose_path);
+            verbose_logger->set_level(LoggingLevel::kLogVerbose);
+            REQUIRE(trace::FuseTracer::traced_call([]() -> int
+                                                   { throw POSIXException(EEXIST, "exists"); },
+                                                   "mkdir_eexist",
+                                                   __LINE__,
+                                                   {},
+                                                   verbose_logger.get())
+                    == -EEXIST);
+            const std::string verbose_log = read_log_file(verbose_path);
+            REQUIRE(verbose_log.find("[Error]") != std::string::npos);
+            REQUIRE(verbose_log.find("exists") != std::string::npos);
+        }
+
+        SUBCASE("null pointer and structured arg formatting")
+        {
+            const std::string null_path = tmp.path() + "/null_args.log";
+            auto logger = Logger::create_file_logger(null_path);
+            logger->set_level(LoggingLevel::kLogTrace);
+
+            fuse_stat st{};
+            st.st_mode = S_IFREG | 0644;
+            st.st_size = 128;
+            fuse_file_info fi{};
+            fi.fh = 7;
+            fi.flags = 2;
+            fuse_statvfs svfs{};
+            svfs.f_bsize = 4096;
+            fuse_timespec ts{};
+            ts.tv_sec = 1700000000;
+
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { return 0; },
+                        "null_and_struct",
+                        __LINE__,
+                        {
+                            {"cstr", {static_cast<const char*>(nullptr)}},
+                            {"vptr", {static_cast<const void*>(nullptr)}},
+                            {"st_null", {static_cast<const fuse_stat*>(nullptr)}},
+                            {"fi_null", {static_cast<const fuse_file_info*>(nullptr)}},
+                            {"ts_null", {static_cast<const fuse_timespec*>(nullptr)}},
+                            {"svfs_null", {static_cast<const fuse_statvfs*>(nullptr)}},
+                            {"filler_null", {static_cast<fuse_fill_dir_t>(nullptr)}},
+                            {"plain_null", {trace::PlainRawBuffer{nullptr, 0}}},
+                            {"redacted_null", {trace::RedactedRawBuffer{nullptr, 0}}},
+                            {"st", {&st}},
+                            {"fi", {&fi}},
+                            {"ts", {&ts}},
+                            {"svfs", {&svfs}},
+                        },
+                        logger.get())
+                    == 0);
+
+            const std::string log = read_log_file(null_path);
+            REQUIRE(log.find("Function starts with arguments") != std::string::npos);
+            REQUIRE(log.find("Function ends with arguments") != std::string::npos);
+            REQUIRE(log.find("st_size=128") != std::string::npos);
+            REQUIRE(log.find("f_bsize=4096") != std::string::npos);
+        }
+    }
+}    // namespace
+}    // namespace securefs
