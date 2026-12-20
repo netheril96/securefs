@@ -59,8 +59,17 @@ static void aes256_siv_dbl(byte* block)
         CryptoPP::xorbuf(block, aes256_cmac_Rb, 16);
 }
 
+static size_t validated_aes_siv_half_key_size(const void* key, size_t size)
+{
+    if (!key)
+        throwInvalidArgumentException("AES_SIV key cannot be null");
+    if (size != 32 && size != 48 && size != 64)
+        throwInvalidArgumentException("AES_SIV key size must be 32, 48, or 64 bytes");
+    return size / 2;
+}
+
 AES_SIV::AES_SIV(const void* key, size_t size)
-    : m_cmac(static_cast<const byte*>(key), size / 2)
+    : m_cmac(static_cast<const byte*>(key), validated_aes_siv_half_key_size(key, size))
     , m_ctr(static_cast<const byte*>(key) + size / 2, size / 2, aes256_siv_zero_block)
 {
 }
@@ -94,7 +103,10 @@ void AES_SIV::s2v(const void* plaintext,
     {
         aes256_siv_dbl(D);
         byte padded[AES_SIV::IV_SIZE];
-        memcpy(padded, plaintext, text_len);
+        if (text_len > 0)
+        {
+            memcpy(padded, plaintext, text_len);
+        }
         padded[text_len] = aes256_iso_pad;
         for (size_t i = text_len + 1; i < array_length(padded); ++i)
         {
@@ -113,16 +125,19 @@ void AES_SIV::encrypt_and_authenticate(const void* plaintext,
                                        void* siv)
 {
     s2v(plaintext, text_len, additional_data, additional_len, siv);
-    byte modded_iv[AES_SIV::IV_SIZE];
-    memcpy(modded_iv, siv, AES_SIV::IV_SIZE);
+    if (text_len > 0)
+    {
+        byte modded_iv[AES_SIV::IV_SIZE];
+        memcpy(modded_iv, siv, AES_SIV::IV_SIZE);
 
-    // Clear the 31st and 63rd bits in the IV.
-    modded_iv[8] &= 0x7fu;
-    modded_iv[12] &= 0x7fu;
+        // Clear the 31st and 63rd bits in the IV.
+        modded_iv[8] &= 0x7fu;
+        modded_iv[12] &= 0x7fu;
 
-    m_ctr.Resynchronize(modded_iv, array_length(modded_iv));
-    m_ctr.ProcessData(
-        static_cast<byte*>(ciphertext), static_cast<const byte*>(plaintext), text_len);
+        m_ctr.Resynchronize(modded_iv, array_length(modded_iv));
+        m_ctr.ProcessData(
+            static_cast<byte*>(ciphertext), static_cast<const byte*>(plaintext), text_len);
+    }
 }
 
 bool AES_SIV::decrypt_and_verify(const void* ciphertext,
@@ -133,14 +148,17 @@ bool AES_SIV::decrypt_and_verify(const void* ciphertext,
                                  const void* siv)
 {
     byte temp_iv[AES_SIV::IV_SIZE];
-    memcpy(temp_iv, siv, AES_SIV::IV_SIZE);
-    // Clear the 31st and 63rd bits in the IV.
-    temp_iv[8] &= 0x7fu;
-    temp_iv[12] &= 0x7fu;
+    if (text_len > 0)
+    {
+        memcpy(temp_iv, siv, AES_SIV::IV_SIZE);
+        // Clear the 31st and 63rd bits in the IV.
+        temp_iv[8] &= 0x7fu;
+        temp_iv[12] &= 0x7fu;
 
-    m_ctr.Resynchronize(temp_iv, array_length(temp_iv));
-    m_ctr.ProcessData(
-        static_cast<byte*>(plaintext), static_cast<const byte*>(ciphertext), text_len);
+        m_ctr.Resynchronize(temp_iv, array_length(temp_iv));
+        m_ctr.ProcessData(
+            static_cast<byte*>(plaintext), static_cast<const byte*>(ciphertext), text_len);
+    }
 
     s2v(plaintext, text_len, additional_data, additional_len, temp_iv);
     return CryptoPP::VerifyBufsEqual(static_cast<const byte*>(siv), temp_iv, AES_SIV::IV_SIZE);
