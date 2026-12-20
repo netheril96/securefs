@@ -42,7 +42,7 @@ jobs:
         with:
           submodules: true
       - name: install
-        run: sudo apt update && sudo apt upgrade && sudo apt install -y fuse libfuse-dev python3-venv clang
+        run: sudo apt update && sudo apt upgrade && sudo apt install -y fuse libfuse-dev python3-venv clang clang-tidy
       - name: venv
         run: |
           python3 -m venv .venv;
@@ -69,8 +69,13 @@ jobs:
           python build.py --enable_unit_test --enable_integration_test --vcpkg_root=${{ github.workspace }}/vcpkg \
             --build_root=./build --build_type Debug --cmake_defines SECUREFS_ADDRESS_SANITIZE=ON \
             --triplet x64-linux-asan --host_triplet x64-linux-asan \
-            --cmake_defines VCPKG_OVERLAY_TRIPLETS=${{ github.workspace }}/overlay_triplets
+            --cmake_defines VCPKG_OVERLAY_TRIPLETS=${{ github.workspace }}/overlay_triplets \
+            SECUREFS_WERROR=ON CMAKE_EXPORT_COMPILE_COMMANDS=ON
           ./build/securefs doc > docs/usage.md
+      - name: clang-tidy
+        run: |
+          run-clang-tidy -p build -j "$(nproc)" -quiet -header-filter='^.*/sources/.*' \
+            -warnings-as-errors='abseil-*,performance-*,-performance-enum-size' '/sources/[^/]+\.cpp$'
       - name: upload
         uses: actions/upload-artifact@v4
         with:
@@ -95,7 +100,7 @@ jobs:
           sign-commits: true
           branch: create-pull-request/auto-update-usage
 
-  # Compile time validation only.
+  # Compile and run unit tests (including Windows-specific test_win.cpp) + static_bundles.
   build-windows-clang-cl:
     runs-on: windows-latest
     timeout-minutes: 75
@@ -123,7 +128,7 @@ jobs:
           path: ${{ github.workspace }}/build/vcpkg_installed
           key: ccpp-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
       - name: build-test
-        run: python3 build.py --clang_cl --target securefs-static --vcpkg_root=${{ github.workspace }}/vcpkg --build_root=./build --build_type Release
+        run: python3 build.py --clang_cl --enable_unit_test --vcpkg_root=${{ github.workspace }}/vcpkg --build_root=./build --build_type Release
       - name: Upload Logs Always
         if: always()
         uses: actions/upload-artifact@v4
