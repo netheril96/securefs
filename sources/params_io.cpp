@@ -20,6 +20,7 @@
 #include <cryptopp/sha.h>
 #include <cstdint>
 #include <google/protobuf/util/json_util.h>
+#include <limits>
 
 #include <string>
 #include <string_view>
@@ -82,9 +83,126 @@ namespace
         }
         else
         {
-            throw_runtime_error(absl::StrFormat("Unknown pbkdf algorithm %s", legacy.pbkdf()));
+            throwInvalidArgumentException(
+                absl::StrFormat("Unknown pbkdf algorithm %s", legacy.pbkdf()));
         }
         return result;
+    }
+
+    std::string get_version_header(unsigned version)
+    {
+        switch (version)
+        {
+        case 1:
+        case 2:
+        case 3:
+            return "version=1";    // These headers are all the same for backwards compatible
+                                   // behavior with old mistakes
+        case 4:
+            return "version=4";
+        default:
+            throwInvalidArgumentException("Unknown format version");
+        }
+    }
+
+    void validate_legacy_params(const LegacySecurefsJsonParams& legacy,
+                                std::vector<byte>& out_salt,
+                                std::vector<byte>& out_iv,
+                                std::vector<byte>& out_mac,
+                                std::vector<byte>& out_ciphertext)
+    {
+        (void)get_version_header(legacy.version());
+
+        if (legacy.pbkdf() == PBKDF_ALGO_ARGON2ID)
+        {
+            if (legacy.iterations() == 0 || legacy.argon2_m_cost() == 0 || legacy.argon2_p() == 0)
+            {
+                throwInvalidArgumentException("Invalid argon2id parameters in legacy config");
+            }
+        }
+        else if (legacy.pbkdf() == PBKDF_ALGO_SCRYPT)
+        {
+            if (legacy.iterations() == 0 || legacy.scrypt_r() == 0 || legacy.scrypt_p() == 0)
+            {
+                throwInvalidArgumentException("Invalid scrypt parameters in legacy config");
+            }
+        }
+        else if (legacy.pbkdf() == PBKDF_ALGO_PKCS5 || legacy.pbkdf().empty())
+        {
+            if (legacy.iterations() == 0)
+            {
+                throwInvalidArgumentException("PBKDF iterations must be positive");
+            }
+        }
+        else
+        {
+            throwInvalidArgumentException(
+                absl::StrFormat("Unknown pbkdf algorithm %s", legacy.pbkdf()));
+        }
+
+        if (legacy.salt().empty())
+        {
+            throwInvalidArgumentException("Empty salt in legacy config");
+        }
+        out_salt = parse_hex(legacy.salt());
+
+        if (!legacy.has_encrypted_key())
+        {
+            throwInvalidArgumentException("Missing encrypted_key in legacy config");
+        }
+        out_iv = parse_hex(legacy.encrypted_key().iv());
+        out_mac = parse_hex(legacy.encrypted_key().mac());
+        out_ciphertext = parse_hex(legacy.encrypted_key().ciphertext());
+
+        if (out_iv.empty() || out_iv.size() > 32)
+        {
+            throwInvalidArgumentException("Invalid IV size in legacy config");
+        }
+        if (out_mac.size() != kParamMacSize)
+        {
+            throwInvalidArgumentException("Invalid MAC size in legacy config");
+        }
+        if (legacy.version() == 4)
+        {
+            if (out_ciphertext.size() != 3 * key_type::size()
+                && out_ciphertext.size() != 4 * key_type::size())
+            {
+                throwInvalidArgumentException("Invalid encrypted key size for version 4");
+            }
+        }
+        else if (out_ciphertext.size() != key_type::size())
+        {
+            throwInvalidArgumentException("Invalid encrypted key size");
+        }
+    }
+
+    void validate_encrypted_params(const EncryptedSecurefsParams& encparams)
+    {
+        if (encparams.salt().size() != kParamSaltSize)
+        {
+            throwInvalidArgumentException("Invalid salt size in encrypted config");
+        }
+        if (encparams.iv().size() != kParamIvSize)
+        {
+            throwInvalidArgumentException("Invalid IV size in encrypted config");
+        }
+        if (encparams.mac().size() != kParamMacSize)
+        {
+            throwInvalidArgumentException("Invalid MAC size in encrypted config");
+        }
+        if (encparams.ciphertext().empty())
+        {
+            throwInvalidArgumentException("Empty ciphertext in encrypted config");
+        }
+        if (!encparams.has_argon2id_params())
+        {
+            throwInvalidArgumentException("Missing argon2id parameters in encrypted config");
+        }
+        const auto& a2 = encparams.argon2id_params();
+        if (a2.time_cost() == 0 || a2.memory_cost() == 0 || a2.parallelism() == 0)
+        {
+            throwInvalidArgumentException("Invalid argon2id parameters in encrypted config");
+        }
     }
 
     key_type hmac_sha256(absl::Span<const byte> base_key, StreamBase& key_stream)
@@ -109,12 +227,11 @@ namespace
     // Because we have had two historical ways of key derivation when key file is present, we need
     // to try them in sequence.
     bool try_legacy_password_derived_key(const LegacySecurefsJsonParams& legacy,
+                                         absl::Span<const byte> original_salt,
                                          absl::Span<const byte> password,
                                          /* nullable */ StreamBase* key_stream,
                                          absl::FunctionRef<bool(const key_type&)> try_func)
     {
-        auto original_salt = parse_hex(legacy.salt());
-
         if (key_stream == nullptr)
         {
             return try_func(legacy_compute_password_derived_key(legacy, password, original_salt));
@@ -125,21 +242,6 @@ namespace
                 legacy_compute_password_derived_key(legacy, password, original_salt), *key_stream));
     }
 
-    std::string get_version_header(unsigned version)
-    {
-        switch (version)
-        {
-        case 1:
-        case 2:
-        case 3:
-            return "version=1";    // These headers are all the same for backwards compatible
-                                   // behavior with old mistakes
-        case 4:
-            return "version=4";
-        default:
-            throwInvalidArgumentException("Unknown format version");
-        }
-    }
     void assign(std::string* str, absl::Span<const byte> span)
     {
         str->assign(reinterpret_cast<const char*>(span.data()), span.size());
@@ -182,6 +284,9 @@ DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
                                 absl::Span<const byte> password,
                                 /* nullable */ StreamBase* key_stream)
 {
+    std::vector<byte> original_salt, iv, mac, ciphertext;
+    validate_legacy_params(legacy, original_salt, iv, mac, ciphertext);
+    auto header = get_version_header(legacy.version());
 
     DecryptedSecurefsParams result;
     result.mutable_size_params()->set_block_size(legacy.has_block_size() ? legacy.block_size()
@@ -193,15 +298,11 @@ DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
 
     bool success = try_legacy_password_derived_key(
         legacy,
+        original_salt,
         password,
         key_stream,
         [&](const key_type& wrapping_key)
         {
-            auto iv = parse_hex(legacy.encrypted_key().iv());
-            auto mac = parse_hex(legacy.encrypted_key().mac());
-            auto ciphertext = parse_hex(legacy.encrypted_key().ciphertext());
-            auto header = get_version_header(legacy.version());
-
             CryptoPP::GCM<CryptoPP::AES>::Decryption dec;
             dec.SetKeyWithIV(wrapping_key.data(), wrapping_key.size(), iv.data(), iv.size());
             master_key.resize(ciphertext.size());
@@ -224,7 +325,7 @@ DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
     {
         if (master_key.size() != 3 * key_type::size() && master_key.size() != 4 * key_type::size())
         {
-            throw_runtime_error("Invalid master key size");
+            throwInvalidArgumentException("Invalid master key size");
         }
         assign(result.mutable_lite_format_params()->mutable_name_key(),
                {master_key.data(), key_type::size()});
@@ -240,6 +341,10 @@ DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
     }
     else
     {
+        if (master_key.size() != key_type::size())
+        {
+            throwInvalidArgumentException("Invalid master key size");
+        }
         assign(result.mutable_full_format_params()->mutable_master_key(),
                {master_key.data(), master_key.size()});
     }
@@ -280,6 +385,7 @@ DecryptedSecurefsParams decrypt(const EncryptedSecurefsParams& encparams,
                                 absl::Span<const byte> password,
                                 /* nullable */ StreamBase* key_stream)
 {
+    validate_encrypted_params(encparams);
     auto wrapping_key = compute_password_derived_key(encparams, password, key_stream);
     CryptoPP::GCM<CryptoPP::AES>::Decryption dec;
     dec.SetKeyWithIV(wrapping_key.data(),
@@ -302,7 +408,7 @@ DecryptedSecurefsParams decrypt(const EncryptedSecurefsParams& encparams,
     DecryptedSecurefsParams result;
     if (!result.ParseFromArray(plaintext.data(), plaintext.size()))
     {
-        throw_runtime_error(
+        throwInvalidArgumentException(
             "The config file has an invalid format, even though it decrypted successfully");
     }
     return result;
@@ -343,16 +449,24 @@ DecryptedSecurefsParams decrypt(std::string_view content,
                                 absl::Span<const byte> password,
                                 /* nullable */ StreamBase* key_stream)
 {
+    if (content.empty())
+    {
+        throwInvalidArgumentException("Empty configuration content");
+    }
     EncryptedSecurefsParams encparams;
-    if (encparams.ParseFromString({content.data(), content.size()}))
+    if (content.size() <= static_cast<size_t>(std::numeric_limits<int>::max())
+        && encparams.ParseFromArray(content.data(), static_cast<int>(content.size())))
     {
         return decrypt(encparams, password, key_stream);
     }
     LegacySecurefsJsonParams legacy;
-    auto status = google::protobuf::util::JsonStringToMessage(content, &legacy);
+    google::protobuf::util::JsonParseOptions parse_options;
+    parse_options.ignore_unknown_fields = false;
+    auto status = google::protobuf::util::JsonStringToMessage(content, &legacy, parse_options);
     if (!status.ok())
     {
-        throw_runtime_error("The configuration file can neither be parsed as protobuf nor as JSON");
+        throwInvalidArgumentException(
+            "The configuration file can neither be parsed as protobuf nor as JSON");
     }
     return decrypt(legacy, password, key_stream);
 }
