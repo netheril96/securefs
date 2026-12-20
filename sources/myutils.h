@@ -337,6 +337,16 @@ struct id_hash
 
 std::unordered_set<id_type, id_hash> find_all_ids(const std::string& basedir);
 
+void read_password_line_from_reader(const std::function<int()>& get_char,
+                                    CryptoPP::AlignedSecByteBlock* output,
+                                    size_t max_len = 4000);
+
+void get_user_input_until_enter_from_reader(const std::function<int()>& get_char, std::string* str);
+
+void respond_to_user_action_from_reader(
+    const std::function<int()>& get_char,
+    const absl::flat_hash_map<std::string, std::function<void(void)>>& actionMap);
+
 std::string get_user_input_until_enter();
 
 void respond_to_user_action(

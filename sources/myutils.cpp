@@ -65,37 +65,89 @@ std::unordered_set<id_type, id_hash> find_all_ids(const std::string& basedir)
     return result;
 }
 
-std::string get_user_input_until_enter()
+void read_password_line_from_reader(const std::function<int()>& get_char,
+                                    CryptoPP::AlignedSecByteBlock* output,
+                                    size_t max_len)
 {
-    std::string result;
+    if (!output)
+    {
+        throwInvalidArgumentException("Password output buffer must not be null");
+    }
+    CryptoPP::AlignedSecByteBlock buffer(max_len);
+    size_t bufsize = 0;
+
     while (true)
     {
-        int ch = getchar();
+        int c = get_char();
+        if (c == '\r' || c == '\n' || c == EOF)
+        {
+            break;
+        }
+        if (bufsize < max_len)
+        {
+            buffer[bufsize] = static_cast<byte>(c);
+            ++bufsize;
+        }
+        else
+        {
+            throw_runtime_error(absl::StrFormat("Password exceeds %zu characters", max_len));
+        }
+    }
+
+    if (output->size() > 0)
+    {
+        CryptoPP::SecureWipeBuffer(output->data(), output->size());
+    }
+    output->resize(bufsize);
+    if (bufsize > 0)
+    {
+        memcpy(output->data(), buffer.data(), bufsize);
+    }
+}
+
+void get_user_input_until_enter_from_reader(const std::function<int()>& get_char, std::string* str)
+{
+    if (!str)
+    {
+        throwInvalidArgumentException("Output string must not be null");
+    }
+    str->clear();
+    while (true)
+    {
+        int ch = get_char();
         if (ch == EOF)
         {
-            return result;
+            return;
         }
         if (ch == '\r' || ch == '\n')
         {
-            while (!result.empty() && isspace(static_cast<unsigned char>(result.back())))
-                result.pop_back();
-            result.push_back('\n');
-            return result;
+            while (!str->empty() && isspace(static_cast<unsigned char>(str->back())))
+                str->pop_back();
+            str->push_back('\n');
+            return;
         }
-        else if (!result.empty() || !isspace(ch))
+        else if (!str->empty() || !isspace(static_cast<unsigned char>(ch)))
         {
-            result.push_back(static_cast<unsigned char>(ch));
+            str->push_back(static_cast<unsigned char>(ch));
         }
     }
+}
+
+std::string get_user_input_until_enter()
+{
+    std::string result;
+    get_user_input_until_enter_from_reader([]() { return getchar(); }, &result);
     return result;
 }
 
-void respond_to_user_action(
+void respond_to_user_action_from_reader(
+    const std::function<int()>& get_char,
     const absl::flat_hash_map<std::string, std::function<void(void)>>& actionMap)
 {
+    std::string cmd;
     while (true)
     {
-        std::string cmd = get_user_input_until_enter();
+        get_user_input_until_enter_from_reader(get_char, &cmd);
         if (cmd.empty() || cmd.back() != '\n')
         {
             // EOF
@@ -110,6 +162,12 @@ void respond_to_user_action(
         it->second();
         break;
     }
+}
+
+void respond_to_user_action(
+    const absl::flat_hash_map<std::string, std::function<void(void)>>& actionMap)
+{
+    respond_to_user_action_from_reader([]() { return getchar(); }, actionMap);
 }
 
 size_t popcount(const byte* data, size_t size) noexcept
