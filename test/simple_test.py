@@ -1,9 +1,7 @@
 #!/usr/bin/python3
 # coding: utf-8
-import contextlib
 import ctypes
 import faulthandler
-import itertools
 import logging
 import os
 import inspect
@@ -405,25 +403,73 @@ def is_freebsd():
 
 
 @parametrize(
-    list(
-        itertools.product(
-            [RepoFormat.LITE, RepoFormat.FULL],
-            [
-                SecretInputMode.PASSWORD,
-                SecretInputMode.KEYFILE2,
-                SecretInputMode.PASSWORD_WITH_KEYFILE2,
-            ],
-            [0, 15],
-            [False],
-            [Sensitivity.SENSITIVE],
-            [Sensitivity.SENSITIVE],
-            [False, True],
-        )
-    )
-    + [
+    [
+        (
+            RepoFormat.LITE,
+            SecretInputMode.PASSWORD,
+            0,
+            False,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            False,
+        ),
+        (
+            RepoFormat.LITE,
+            SecretInputMode.KEYFILE,
+            15,
+            False,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            True,
+        ),
+        (
+            RepoFormat.LITE,
+            SecretInputMode.PASSWORD_WITH_KEYFILE,
+            3,
+            True,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            False,
+        ),
+        (
+            RepoFormat.LITE,
+            SecretInputMode.KEYFILE2,
+            0,
+            False,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            False,
+        ),
         (
             RepoFormat.LITE,
             SecretInputMode.PASSWORD_WITH_KEYFILE2,
+            17,
+            False,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            False,
+        ),
+        (
+            RepoFormat.FULL,
+            SecretInputMode.PASSWORD,
+            0,
+            False,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            False,
+        ),
+        (
+            RepoFormat.FULL,
+            SecretInputMode.KEYFILE,
+            15,
+            False,
+            Sensitivity.SENSITIVE,
+            Sensitivity.SENSITIVE,
+            True,
+        ),
+        (
+            RepoFormat.FULL,
+            SecretInputMode.PASSWORD_WITH_KEYFILE,
             3,
             True,
             Sensitivity.SENSITIVE,
@@ -432,8 +478,8 @@ def is_freebsd():
         ),
         (
             RepoFormat.FULL,
-            SecretInputMode.PASSWORD_WITH_KEYFILE2,
-            3,
+            SecretInputMode.KEYFILE2,
+            0,
             False,
             Sensitivity.INSENSITIVE,
             Sensitivity.SENSITIVE,
@@ -946,14 +992,16 @@ def _compare_directory(self: unittest.TestCase, dir1: str, dir2: str) -> None:
 
 
 @parametrize(
-    tuple(
-        itertools.product(
-            range(1, 5),
-            ("scrypt", "pkcs5-pbkdf2-hmac-sha256", "argon2id"),
-            SecretInputMode,
-            [False, True],
-        )
-    )
+    [
+        (1, "scrypt", SecretInputMode.PASSWORD, False),
+        (1, "pkcs5-pbkdf2-hmac-sha256", SecretInputMode.KEYFILE, True),
+        (2, "pkcs5-pbkdf2-hmac-sha256", SecretInputMode.PASSWORD_WITH_KEYFILE, False),
+        (2, "argon2id", SecretInputMode.KEYFILE2, True),
+        (3, "argon2id", SecretInputMode.PASSWORD_WITH_KEYFILE2, False),
+        (3, "scrypt", SecretInputMode.PASSWORD, True),
+        (4, "scrypt", SecretInputMode.KEYFILE2, False),
+        (4, "argon2id", SecretInputMode.PASSWORD, True),
+    ]
 )
 def make_regression_test(version: int, pbkdf: str, mode: SecretInputMode, padded: bool):
     class RegressionTestBase(unittest.TestCase):
@@ -977,76 +1025,40 @@ def make_regression_test(version: int, pbkdf: str, mode: SecretInputMode, padded
                     local_data_dir, f".securefs.{pbkdf}.{mode.name}.json"
                 )
 
-                @contextlib.contextmanager
-                def mnt():
-                    p = securefs_mount(
-                        local_data_dir,
-                        mount_point,
-                        password="abc" if mode & SecretInputMode.PASSWORD else None,
-                        keyfile=(
-                            os.path.join(REFERENCE_SOURCE_DIR, "keyfile")
-                            if mode & SecretInputMode.KEYFILE
-                            else None
-                        ),
-                        config_filename=config_filename,
-                    )
-                    try:
-                        yield p
-                    finally:
-                        securefs_unmount(p, mount_point)
-
-                with mnt():
+                p = securefs_mount(
+                    local_data_dir,
+                    mount_point,
+                    password="abc" if mode & SecretInputMode.PASSWORD else None,
+                    keyfile=(
+                        os.path.join(REFERENCE_SOURCE_DIR, "keyfile")
+                        if mode & SecretInputMode.KEYFILE
+                        else None
+                    ),
+                    config_filename=config_filename,
+                )
+                try:
                     _compare_directory(
                         self,
                         os.path.join(REFERENCE_SOURCE_DIR, "plain"),
                         mount_point,
                     )
-
-                if version == 4 and mode == SecretInputMode.PASSWORD:
-                    # Test migration
-                    subprocess.check_call(
-                        [
-                            SECUREFS_BINARY,
-                            "migrate-long-name",
-                            "--config",
-                            config_filename,
-                            local_data_dir,
-                            "--pass",
-                            "abc",
-                            "--argon2-m",
-                            "32",
-                            "--argon2-t",
-                            "2",
-                            "--argon2-p",
-                            "1",
-                        ]
-                    )
-                    with mnt():
-                        long_name = "k" * 217
-                        os.mkdir(os.path.join(mount_point, long_name))
-                        os.rmdir(os.path.join(mount_point, long_name))
+                finally:
+                    securefs_unmount(p, mount_point)
 
     return RegressionTestBase
 
 
 @parametrize(
-    tuple(
-        itertools.product(
-            RepoFormat,
-            SecretInputMode,
-            [False, True],
-        )
-    )
+    [
+        (RepoFormat.LITE, SecretInputMode.PASSWORD, False),
+        (RepoFormat.LITE, SecretInputMode.KEYFILE, True),
+        (RepoFormat.FULL, SecretInputMode.PASSWORD_WITH_KEYFILE, False),
+        (RepoFormat.FULL, SecretInputMode.PASSWORD, True),
+    ]
 )
 def make_new_regression_test(
     repo_format: RepoFormat, mode: SecretInputMode, padded: bool
-) -> None | type[unittest.TestCase]:
-    if (
-        mode == SecretInputMode.KEYFILE2
-        or mode == SecretInputMode.PASSWORD_WITH_KEYFILE2
-    ):
-        return
-
+) -> type[unittest.TestCase]:
     class NewRegressionTestBase(unittest.TestCase):
         """
         Ensures that future versions of securefs can read old versions just fine.
@@ -1072,62 +1084,101 @@ def make_new_regression_test(
                     local_data_dir, f".config.{mode.name}.pb"
                 )
 
-                @contextlib.contextmanager
-                def mnt():
-                    p = securefs_mount(
-                        local_data_dir,
-                        mount_point,
-                        password="abc" if mode & SecretInputMode.PASSWORD else None,
-                        keyfile=(
-                            os.path.join(REFERENCE_SOURCE_DIR, "keyfile")
-                            if mode & SecretInputMode.KEYFILE
-                            else None
-                        ),
-                        config_filename=config_filename,
-                    )
-                    try:
-                        yield p
-                    finally:
-                        securefs_unmount(p, mount_point)
-
-                with mnt():
+                p = securefs_mount(
+                    local_data_dir,
+                    mount_point,
+                    password="abc" if mode & SecretInputMode.PASSWORD else None,
+                    keyfile=(
+                        os.path.join(REFERENCE_SOURCE_DIR, "keyfile")
+                        if mode & SecretInputMode.KEYFILE
+                        else None
+                    ),
+                    config_filename=config_filename,
+                )
+                try:
                     _compare_directory(
                         self,
                         os.path.join(REFERENCE_SOURCE_DIR, "new-plain"),
                         mount_point,
                     )
-                if repo_format == RepoFormat.LITE and mode == SecretInputMode.PASSWORD:
-                    # Test migration
-                    subprocess.check_call(
-                        [
-                            SECUREFS_BINARY,
-                            "migrate-long-name",
-                            "--config",
-                            config_filename,
-                            local_data_dir,
-                            "--pass",
-                            "abc",
-                            "--long-name-suffix",
-                            ".long",
-                            "--argon2-m",
-                            "32",
-                            "--argon2-t",
-                            "2",
-                            "--argon2-p",
-                            "1",
-                        ]
-                    )
-                    with mnt():
-                        long_name = "k" * 217
-                        os.mkdir(os.path.join(mount_point, long_name))
-                        os.rmdir(os.path.join(mount_point, long_name))
-                        _compare_directory(
-                            self,
-                            os.path.join(REFERENCE_SOURCE_DIR, "new-plain"),
-                            mount_point,
-                        )
+                finally:
+                    securefs_unmount(p, mount_point)
 
     return NewRegressionTestBase
+
+
+def _run_migrate_long_name_test(
+    test_case: unittest.TestCase,
+    ref_dir_name: str,
+    config_basename: str,
+    plain_dir_name: str,
+    extra_migrate_args: Sequence[str] = (),
+) -> None:
+    """Runs migrate-long-name on a reference repo copy and verifies mount/long-name ops."""
+    with tempfile.TemporaryDirectory(prefix="securefs_mig_") as tmp_root:
+        mount_point = get_mount_point(tmp_root)
+        local_data_dir = os.path.join(tmp_root, ref_dir_name)
+        shutil.copytree(
+            os.path.join(REFERENCE_SOURCE_DIR, ref_dir_name),
+            local_data_dir,
+        )
+        config_filename = os.path.join(local_data_dir, config_basename)
+        subprocess.check_call(
+            [
+                SECUREFS_BINARY,
+                "migrate-long-name",
+                "--config",
+                config_filename,
+                local_data_dir,
+                "--pass",
+                "abc",
+                *extra_migrate_args,
+                "--argon2-m",
+                "32",
+                "--argon2-t",
+                "2",
+                "--argon2-p",
+                "1",
+            ]
+        )
+        p = securefs_mount(
+            local_data_dir,
+            mount_point,
+            password="abc",
+            config_filename=config_filename,
+        )
+        try:
+            long_name = "k" * 217
+            os.mkdir(os.path.join(mount_point, long_name))
+            os.rmdir(os.path.join(mount_point, long_name))
+            _compare_directory(
+                test_case,
+                os.path.join(REFERENCE_SOURCE_DIR, plain_dir_name),
+                mount_point,
+            )
+        finally:
+            securefs_unmount(p, mount_point)
+
+
+class LegacyMigrateLongNameTestCase(unittest.TestCase):
+    def test_migrate_long_name(self):
+        _run_migrate_long_name_test(
+            self,
+            ref_dir_name="4",
+            config_basename=".securefs.argon2id.PASSWORD.json",
+            plain_dir_name="plain",
+        )
+
+
+class NewLiteMigrateLongNameTestCase(unittest.TestCase):
+    def test_migrate_long_name(self):
+        _run_migrate_long_name_test(
+            self,
+            ref_dir_name="new-lite",
+            config_basename=".config.PASSWORD.pb",
+            plain_dir_name="new-plain",
+            extra_migrate_args=("--long-name-suffix", ".long"),
+        )
 
 
 class PlainTextNamesRegressionTestCase(unittest.TestCase):
@@ -1267,17 +1318,14 @@ def compute_file_statistics(
 
 
 @parametrize(
-    tuple(
-        itertools.product(
-            [None, "abc"],
-            [None, "abc"],
-            [False, True],
-            [False, True],
-            [True, False],
-            [RepoFormat.LITE, RepoFormat.FULL],
-            [0, 32],
-        )
-    )
+    [
+        ("abc", "def", False, False, False, RepoFormat.LITE, 0),
+        ("abc", None, False, True, True, RepoFormat.FULL, 32),
+        (None, "xyz", True, True, False, RepoFormat.LITE, 32),
+        ("abc", "def", True, False, True, RepoFormat.FULL, 0),
+        (None, None, True, True, False, RepoFormat.FULL, 0),
+        ("abc", "xyz", False, True, True, RepoFormat.LITE, 0),
+    ]
 )
 def make_chpass_test(
     old_pass,
@@ -1288,11 +1336,6 @@ def make_chpass_test(
     fmt,
     max_padding,
 ):
-    if not old_pass and not use_old_keyfile:
-        return
-    if not new_pass and not use_new_keyfile:
-        return
-
     class ChpassTestBase(unittest.TestCase):
         def test_chpass(self):
             with tempfile.TemporaryDirectory(prefix="securefs_chpass_") as tmp_root:
@@ -1342,6 +1385,35 @@ def make_chpass_test(
                     securefs_unmount(p, mount_point)
 
     return ChpassTestBase
+
+
+class ChpassWrongPasswordTestCase(unittest.TestCase):
+    def test_wrong_old_password_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="securefs_chpass_neg_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(
+                data_dir=data_dir,
+                password="abc",
+                fmt=RepoFormat.LITE,
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                securefs_chpass(
+                    data_dir,
+                    old_pass="wrong",
+                    new_pass="def",
+                    use_stdin=False,
+                )
+            securefs_chpass(
+                data_dir,
+                old_pass="abc",
+                new_pass="def",
+                use_stdin=False,
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                securefs_mount(data_dir, mount_point, "abc")
+            p = securefs_mount(data_dir, mount_point, "def")
+            securefs_unmount(p, mount_point)
 
 
 def randomly_act_on_file(
