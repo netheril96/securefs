@@ -991,8 +991,38 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
                                LongNameComponentAction::kDelete,
                                [&](std::string&& enc_path)
                                {
-                                   root_->remove_file_nothrow(
-                                       absl::StrCat(enc_path, "/", kLongNameTableFileName));
+                                   fuse_stat st{};
+                                   if (!root_->stat(enc_path, &st))
+                                   {
+                                       throwVFSException(ENOENT);
+                                   }
+                                   if ((st.st_mode & S_IFMT) != S_IFDIR)
+                                   {
+                                       throwVFSException(ENOTDIR);
+                                   }
+                                   bool has_long_name_table = false;
+                                   {
+                                       auto traverser = root_->create_traverser(enc_path);
+                                       std::string entry_name;
+                                       while (traverser->next(&entry_name, nullptr))
+                                       {
+                                           if (entry_name == "." || entry_name == "..")
+                                           {
+                                               continue;
+                                           }
+                                           if (entry_name == kLongNameTableFileName)
+                                           {
+                                               has_long_name_table = true;
+                                               continue;
+                                           }
+                                           throwVFSException(ENOTEMPTY);
+                                       }
+                                   }
+                                   if (has_long_name_table)
+                                   {
+                                       root_->remove_file_nothrow(
+                                           absl::StrCat(enc_path, "/", kLongNameTableFileName));
+                                   }
                                    root_->remove_directory(enc_path);
                                });
     return 0;
