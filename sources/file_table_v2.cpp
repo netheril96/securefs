@@ -48,6 +48,18 @@ FilePtrHolder FileTable::create_holder(std::unique_ptr<FileBase>& fb)
     return create_holder(fb.get());
 }
 
+namespace
+{
+    void verify_expected_type(const FileBase& fb, int expected_type)
+    {
+        if (fb.type() != expected_type)
+        {
+            throw InvalidCastException(FileBase::type_name(fb.type()),
+                                       FileBase::type_name(expected_type));
+        }
+    }
+}    // namespace
+
 FilePtrHolder FileTable::open_as(const id_type& id, int type)
 {
     if (id == kRootId)
@@ -62,6 +74,7 @@ FilePtrHolder FileTable::open_as(const id_type& id, int type)
     LockGuard<Mutex> lg(s.mu);
     if (auto it = s.live_map.find(id); it != s.live_map.end())
     {
+        verify_expected_type(*it->second, type);
         return create_holder(it->second);
     }
     if (auto it
@@ -70,6 +83,7 @@ FilePtrHolder FileTable::open_as(const id_type& id, int type)
                        [&](const std::unique_ptr<FileBase>& p) { return p->get_id() == id; });
         it != s.cache.end())
     {
+        verify_expected_type(**it, type);
         auto holder = create_holder(*it);
         auto unique_base = std::move(*it);
         s.cache.erase(it);
@@ -275,7 +289,7 @@ namespace
             m_root->remove_file_nothrow(filename);
             m_root->remove_file_nothrow(metaname);
             m_root->remove_directory_nothrow(second_level_dir);
-            m_root->remove_directory_nothrow(second_level_dir);
+            m_root->remove_directory_nothrow(first_level_dir);
         }
     };
 
