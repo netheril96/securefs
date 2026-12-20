@@ -38,6 +38,7 @@
 #include <tclap/CmdLine.h>
 #include <tclap/SwitchArg.h>
 #include <tclap/ValueArg.h>
+#include <tclap/ValuesConstraint.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -582,6 +583,8 @@ private:
                              "Disables the usage of file locking. Needed on some network "
                              "filesystems. May cause data loss, so use it at your own risk!",
                              cmdline()};
+    TCLAP::ValuesConstraint<std::string> use_ino_constraint_{
+        std::vector<std::string>{"true", "false", "auto"}};
     TCLAP::ValueArg<std::string> use_ino{
         "",
         "use-ino",
@@ -591,8 +594,10 @@ private:
         "inode numbers (e.g. ext4, APFS, ZFS).",
         false,
         "auto",
-        "auto/true/false",
+        &use_ino_constraint_,
         cmdline()};
+    TCLAP::ValuesConstraint<std::string> normalization_constraint_{
+        std::vector<std::string>{"none", "nfc", "casefold", "casefold+nfc"}};
     TCLAP::ValueArg<std::string> normalization{"",
                                                "normalization",
                                                "Mode of filename normalization. Valid values: "
@@ -604,7 +609,7 @@ private:
 #else
                                                "none",
 #endif
-                                               "",
+                                               &normalization_constraint_,
                                                cmdline()};
     TCLAP::ValueArg<int> attr_timeout{"",
                                       "attr-timeout",
@@ -649,29 +654,16 @@ private:
         0,
         "int64",
         cmdline()};
-    DecryptedSecurefsParams fsparams{};
 
 private:
     std::string executable_name_;
 
 private:
-#ifdef _WIN32
-    static bool is_letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-    static bool is_drive_mount(std::string_view mount_point)
-    {
-        return mount_point.size() == 2 && is_letter(mount_point[0]) && mount_point[1] == ':';
-    }
-    static bool is_network_mount(std::string_view mount_point)
-    {
-        return absl::StartsWith(mount_point, "\\\\") && !absl::StartsWith(mount_point, "\\\\?\\");
-    }
-#endif
-
-    bool should_use_ino()
+    bool should_use_ino(bool is_full_format)
     {
         return resolve_should_use_ino(
             parse_use_ino_mode(use_ino.getValue()),
-            fsparams.has_full_format_params(),
+            is_full_format,
             [this]() -> bool
             {
 #ifdef __linux__
@@ -779,8 +771,7 @@ private:
             }
             option_inputs.enable_xattr = enable_xattr;
             option_inputs.plain_text_names = plain_text_names.getValue();
-            option_inputs.normalization = try_parse_normalization_mode(normalization.getValue())
-                                              .value_or(NormalizationMode::kNone);
+            option_inputs.normalization = parse_normalization_mode(normalization.getValue());
             option_inputs.allow_sensitive_logging = allow_sensitive_logging.getValue();
             option_inputs.max_idle_seconds = max_idle_seconds.getValue();
             *internal_mount_data.mutable_mount_options() = build_mount_options(option_inputs);
@@ -792,7 +783,8 @@ private:
         fuse_args_inputs.fssubtype = fssubtype.getValue();
         fuse_args_inputs.attr_timeout = attr_timeout.getValue();
         fuse_args_inputs.single_threaded = single_threaded.getValue();
-        fuse_args_inputs.use_ino = should_use_ino();
+        fuse_args_inputs.use_ino
+            = should_use_ino(internal_mount_data.decrypted_params().has_full_format_params());
 #ifdef __APPLE__
         const char* copyfile_disable = ::getenv("COPYFILE_DISABLE");
         if (copyfile_disable)
@@ -1257,7 +1249,13 @@ int commands_main(int argc, const char* const* argv)
     try
     {
         std::ios_base::sync_with_stdio(false);
-        std::unique_ptr<CommandBase> cmds[] = {make_unique<MountCommand>(argv[0]),
+        if (argc < 1 || !argv || !argv[0])
+        {
+            fputs("Usage: securefs ${SUBCOMMAND} ${SUBOPTIONS}\n", stderr);
+            return 1;
+        }
+        const char* const program_name = argv[0];
+        std::unique_ptr<CommandBase> cmds[] = {make_unique<MountCommand>(program_name),
                                                make_unique<CreateCommand>(),
                                                make_unique<ChangePasswordCommand>(),
                                                make_unique<VersionCommand>(),
@@ -1268,7 +1266,6 @@ int commands_main(int argc, const char* const* argv)
                                                make_unique<ProtoMountCommand>(),
                                                make_unique<DocCommand>()};
 
-        const char* const program_name = argv[0];
         auto&& doc_command = dynamic_cast<DocCommand&>(*cmds[array_length(cmds) - 1]);
         for (auto&& c : cmds)
         {
@@ -1309,13 +1306,19 @@ int commands_main(int argc, const char* const* argv)
         argc--;
         argv++;
 
-        if (auto* command
-            = match_subcommand(argv[0] ? std::string_view(argv[0]) : std::string_view{}, cmds))
+        if (!argv[0])
+            return print_usage();
+
+        if (auto* command = match_subcommand(argv[0], cmds))
         {
             command->parse_cmdline(argc, argv);
             return command->execute();
         }
         return print_usage();
+    }
+    catch (const TCLAP::ExitException& e)
+    {
+        return e.getExitStatus();
     }
     catch (const TCLAP::ArgException& e)
     {

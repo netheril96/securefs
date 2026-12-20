@@ -206,7 +206,7 @@ std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
         fuse_args.emplace_back("-o");
         fuse_args.emplace_back("noappledouble");
     }
-#elif _WIN32
+#elif defined(_WIN32)
     fuse_args.emplace_back("-ouid=-1,gid=-1,umask=0");
     if (network_mount)
     {
@@ -273,6 +273,10 @@ CommandBase* match_subcommand(std::string_view name,
 {
     for (const auto& command : commands)
     {
+        if (!command)
+        {
+            continue;
+        }
         if (name == command->long_name())
         {
             return command.get();
