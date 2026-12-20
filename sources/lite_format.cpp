@@ -25,6 +25,7 @@
 #include <uni_algo/case.h>
 #include <uni_algo/norm.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -514,6 +515,10 @@ namespace
 
         unsigned max_virtual_path_component_size(unsigned physical_path_component_size) override
         {
+            if (physical_path_component_size * 5 / 8 <= kSIVSize)
+            {
+                return 0;
+            }
             if (physical_path_component_size <= (threshold_ + kSIVSize) * 8 / 5)
             {
                 return physical_path_component_size * 5 / 8 - kSIVSize;
@@ -677,21 +682,39 @@ namespace
                     continue;
                 try
                 {
-                    std::visit(Overload{[&](std::string&& decoded) { decoded.swap(*name); },
-                                        [](const InvalidNameTag&) {},
-                                        [&](const LongNameTag&) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
-                                        {
-                                            auto&& table = lazy_get_table();
-                                            std::string encrypted_name;
-                                            {
-                                                LockGuard<LongNameLookupTable> lg(table);
-                                                encrypted_name = table.lookup(under_name);
-                                            }
-                                            auto decoded = name_trans_.decrypt_path_component(
-                                                encrypted_name);
-                                            std::get<std::string>(decoded).swap(*name);
-                                        }},
-                               name_trans_.decrypt_path_component(under_name));
+                    bool ok = std::visit(
+                        Overload{[&](std::string&& decoded)
+                                 {
+                                     decoded.swap(*name);
+                                     return true;
+                                 },
+                                 [](const InvalidNameTag&) { return false; },
+                                 [&](const LongNameTag&) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+                                 {
+                                     auto&& table = lazy_get_table();
+                                     std::string encrypted_name;
+                                     {
+                                         LockGuard<LongNameLookupTable> lg(table);
+                                         encrypted_name = table.lookup(under_name);
+                                     }
+                                     if (encrypted_name.empty())
+                                     {
+                                         return false;
+                                     }
+                                     auto decoded
+                                         = name_trans_.decrypt_path_component(encrypted_name);
+                                     if (auto* str = std::get_if<std::string>(&decoded))
+                                     {
+                                         str->swap(*name);
+                                         return true;
+                                     }
+                                     return false;
+                                 }},
+                        name_trans_.decrypt_path_component(under_name));
+                    if (!ok)
+                    {
+                        continue;
+                    }
                 }
                 catch (const std::exception& e)
                 {
@@ -1299,6 +1322,12 @@ void change_long_name_suffix(const std::string& data_dir,
                                     dirs_with_long_name_table.push_back(dir);
                                 }
                             });
+
+    // Process deepest directories first so child .long_names.db tables and files are migrated
+    // before any ancestor renames the directory itself.
+    std::sort(dirs_with_long_name_table.begin(),
+              dirs_with_long_name_table.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
 
     for (const auto& dir : dirs_with_long_name_table)
     {

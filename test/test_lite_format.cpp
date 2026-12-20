@@ -1,6 +1,8 @@
 #include "exceptions.h"
 #include "internal_mount.h"
 #include "lite_format.h"
+#include "lite_long_name_lookup_table.h"
+#include "lock_guard.h"
 #include "mystring.h"
 #include "myutils.h"
 #include "params.pb.h"
@@ -13,35 +15,39 @@
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_split.h>
 #include <absl/utility/utility.h>
-#include <cryptopp/sha.h>
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace securefs::lite_format
 {
 namespace
 {
-    std::string hash(std::string_view view)
-    {
-        CryptoPP::SHA256 sha;
-        sha.Update(reinterpret_cast<const byte*>(view.data()), view.size());
-        std::array<byte, 32> h;
-        sha.TruncatedFinal(h.data(), h.size());
-        return hexify(h);
-    }
-
     TEST_CASE("component manipulation")
     {
+        CHECK(NameTranslator::get_last_component("") == "");
+        CHECK(NameTranslator::get_last_component("/") == "");
+        CHECK(NameTranslator::get_last_component("/a") == "a");
+        CHECK(NameTranslator::get_last_component("/a/") == "");
+        CHECK(NameTranslator::get_last_component("/a/b") == "b");
         CHECK(NameTranslator::get_last_component("abcde") == "abcde");
         CHECK(NameTranslator::get_last_component("/abcde") == "abcde");
         CHECK(NameTranslator::get_last_component("/ccc/abcde") == "abcde");
+
+        CHECK(NameTranslator::remove_last_component("") == "");
+        CHECK(NameTranslator::remove_last_component("/") == "/");
+        CHECK(NameTranslator::remove_last_component("/a") == "/");
+        CHECK(NameTranslator::remove_last_component("/a/") == "/a/");
+        CHECK(NameTranslator::remove_last_component("/a/b") == "/a/");
         CHECK(NameTranslator::remove_last_component("abcde") == "");
         CHECK(NameTranslator::remove_last_component("/abcde") == "/");
         CHECK(NameTranslator::remove_last_component("/cc/abcde") == "/cc/");
@@ -328,6 +334,385 @@ namespace
         CHECK_THROWS_AS(
             ops->vgetxattr("/xattr_target.txt", "user.test", exact.data(), exact.size(), 0, &ctx),
             XattrVerificationException);
+    }
+
+    class DummyStream final : public StreamBase
+    {
+    private:
+        std::vector<byte> data_;
+
+    public:
+        length_type read(void* output, offset_type offset, length_type length) override
+        {
+            if (offset >= data_.size())
+                return 0;
+            auto avail
+                = static_cast<length_type>(std::min<offset_type>(length, data_.size() - offset));
+            if (avail > 0)
+                memcpy(output, data_.data() + offset, avail);
+            return avail;
+        }
+        void write(const void* input, offset_type offset, length_type length) override
+        {
+            if (offset + length > data_.size())
+                data_.resize(offset + length, 0);
+            if (length > 0)
+                memcpy(data_.data() + offset, input, length);
+        }
+        length_type size() const override { return data_.size(); }
+        void flush() override {}
+        void resize(length_type new_size) override { data_.resize(new_size, 0); }
+    };
+
+    TEST_CASE("Lite StreamOpener validation and stream parameter bounds")
+    {
+        const key_type content_key = make_lite_test_key(1);
+        const key_type pad_key = make_lite_test_key(2);
+        const key_type zero_key{};
+
+        // Valid config without padding succeeds even with empty padding key
+        {
+            StreamOpener opener(StrongType<key_type, tContentMasterKey>(content_key),
+                                StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                StrongType<unsigned, tBlockSize>(4096),
+                                StrongType<unsigned, tIvSize>(16),
+                                StrongType<unsigned, tMaxPaddingSize>(0),
+                                StrongType<bool, tVerify>(true));
+            auto s = opener.open(std::make_shared<DummyStream>());
+            REQUIRE(s != nullptr);
+            CHECK(opener.can_compute_virtual_size());
+        }
+
+        // Padding enabled with zero padding key throws in validate()
+        CHECK_THROWS_AS(StreamOpener(StrongType<key_type, tContentMasterKey>(content_key),
+                                     StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                     StrongType<unsigned, tBlockSize>(4096),
+                                     StrongType<unsigned, tIvSize>(16),
+                                     StrongType<unsigned, tMaxPaddingSize>(32),
+                                     StrongType<bool, tVerify>(true)),
+                        std::runtime_error);
+
+        // Padding enabled with non-zero padding key disables virtual size computation
+        {
+            StreamOpener opener(StrongType<key_type, tContentMasterKey>(content_key),
+                                StrongType<key_type, tPaddingMasterKey>(pad_key),
+                                StrongType<unsigned, tBlockSize>(4096),
+                                StrongType<unsigned, tIvSize>(16),
+                                StrongType<unsigned, tMaxPaddingSize>(32),
+                                StrongType<bool, tVerify>(true));
+            CHECK_FALSE(opener.can_compute_virtual_size());
+            CHECK(opener.open(std::make_shared<DummyStream>()) != nullptr);
+        }
+
+        // Invalid iv_size and block_size throw on open()
+        {
+            StreamOpener bad_iv(StrongType<key_type, tContentMasterKey>(content_key),
+                                StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                StrongType<unsigned, tBlockSize>(4096),
+                                StrongType<unsigned, tIvSize>(8),
+                                StrongType<unsigned, tMaxPaddingSize>(0),
+                                StrongType<bool, tVerify>(true));
+            CHECK_THROWS_AS(bad_iv.open(std::make_shared<DummyStream>()), InvalidArgumentException);
+
+            StreamOpener bad_block(StrongType<key_type, tContentMasterKey>(content_key),
+                                   StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                   StrongType<unsigned, tBlockSize>(16),
+                                   StrongType<unsigned, tIvSize>(16),
+                                   StrongType<unsigned, tMaxPaddingSize>(0),
+                                   StrongType<bool, tVerify>(true));
+            CHECK_THROWS_AS(bad_block.open(std::make_shared<DummyStream>()),
+                            InvalidArgumentException);
+        }
+    }
+
+    TEST_CASE("Lite NameTranslator variants, thresholds, symlink chunking, and max_virtual_path")
+    {
+        const auto name_key = StrongType<key_type, tNameMasterKey>(make_lite_test_key(3));
+
+        SUBCASE("NoOpNameTranslator passes through paths and symlinks unchanged")
+        {
+            NameNormalizationFlags flags{};
+            flags.no_op = true;
+            auto t = make_name_translator(flags, name_key);
+            CHECK(t->is_no_op());
+            CHECK(t->encrypt_full_path("/foo/bar", nullptr) == "./foo/bar");
+            CHECK(t->encrypt_full_path("foo/bar", nullptr) == "./foo/bar");
+            auto dec = t->decrypt_path_component("plain.txt");
+            REQUIRE(std::holds_alternative<std::string>(dec));
+            CHECK(std::get<std::string>(dec) == "plain.txt");
+            CHECK(t->encrypt_path_for_symlink("/a/b") == "/a/b");
+            CHECK(t->decrypt_path_from_symlink("/a/b") == "/a/b");
+            CHECK(t->max_virtual_path_component_size(0) == 0);
+            CHECK(t->max_virtual_path_component_size(255) == 255);
+        }
+
+        SUBCASE("LegacyNameTranslator round-trip, invalid names, symlinks, and max_virtual_path")
+        {
+            NameNormalizationFlags flags{};
+            flags.long_name_threshold = 0;
+            auto t = make_name_translator(flags, name_key);
+            CHECK_FALSE(t->is_no_op());
+
+            CHECK(t->encrypt_full_path("", nullptr) == "");
+            CHECK(t->encrypt_full_path("/", nullptr) == ".");
+            std::string enc = t->encrypt_full_path("/dir/file.txt", nullptr);
+            auto parts = absl::StrSplit(enc, '/');
+            std::vector<std::string> dec_parts;
+            for (auto p : parts)
+            {
+                auto v = t->decrypt_path_component(p);
+                REQUIRE(std::holds_alternative<std::string>(v));
+                dec_parts.push_back(std::get<std::string>(v));
+            }
+            CHECK(dec_parts == std::vector<std::string>{"dir", "file.txt"});
+
+            // Too-short base32 and tampered base32 return InvalidNameTag
+            CHECK(std::holds_alternative<InvalidNameTag>(t->decrypt_path_component("AAAAAAAA")));
+            std::string bad(32, 'A');
+            CHECK(std::holds_alternative<InvalidNameTag>(t->decrypt_path_component(bad)));
+
+            // Symlink round-trip and tamper rejection
+            CHECK(t->encrypt_path_for_symlink("") == "");
+            CHECK(t->decrypt_path_from_symlink("") == "");
+            CHECK(t->encrypt_path_for_symlink("/") == ".");
+            CHECK(t->decrypt_path_from_symlink(".") == "/");
+            std::string sym_enc = t->encrypt_path_for_symlink("../target/sub");
+            CHECK(t->decrypt_path_from_symlink(sym_enc) == "../target/sub");
+            sym_enc[0] = (sym_enc[0] == 'A' ? 'B' : 'A');
+            CHECK_THROWS_AS(t->decrypt_path_from_symlink(sym_enc), VerificationException);
+
+            CHECK(t->max_virtual_path_component_size(0) == 0);
+            CHECK(t->max_virtual_path_component_size(25) == 0);
+            CHECK(t->max_virtual_path_component_size(255) == 143);
+        }
+
+        SUBCASE(
+            "NewStyleNameTranslator threshold boundaries, symlink chunking, and underflow guard")
+        {
+            for (const std::string& suffix : {std::string(""), std::string(".long")})
+            {
+                const std::string expected_suffix = suffix.empty() ? "..." : suffix;
+                NameNormalizationFlags flags{};
+                flags.long_name_threshold = 10;
+                flags.long_name_suffix = suffix;
+                auto t = make_name_translator(flags, name_key);
+
+                // threshold - 1 (9) and threshold (10) do not trigger LongNameTag
+                for (size_t len : {size_t{9}, size_t{10}})
+                {
+                    std::string comp(len, 'a');
+                    std::string out_last;
+                    std::string enc = t->encrypt_full_path("/" + comp, &out_last);
+                    CHECK(out_last.empty());
+                    CHECK_FALSE(absl::EndsWith(enc, expected_suffix));
+                    std::string_view last = NameTranslator::get_last_component(enc);
+                    auto dec = t->decrypt_path_component(last);
+                    REQUIRE(std::holds_alternative<std::string>(dec));
+                    CHECK(std::get<std::string>(dec) == comp);
+                }
+
+                // threshold + 1 (11) triggers LongNameTag and sets out_encrypted_last_component
+                {
+                    std::string comp(11, 'b');
+                    std::string out_last;
+                    std::string enc = t->encrypt_full_path("/" + comp, &out_last);
+                    CHECK_FALSE(out_last.empty());
+                    CHECK(absl::EndsWith(enc, expected_suffix));
+                    std::string_view last = NameTranslator::get_last_component(enc);
+                    CHECK(std::holds_alternative<LongNameTag>(t->decrypt_path_component(last)));
+                    auto dec = t->decrypt_path_component(out_last);
+                    REQUIRE(std::holds_alternative<std::string>(dec));
+                    CHECK(std::get<std::string>(dec) == comp);
+                }
+
+                // Multi-chunk symlink encryption/decryption (> 60 raw bytes) + tamper rejection
+                std::string long_sym(150, 's');
+                std::string sym_enc = t->encrypt_path_for_symlink(long_sym);
+                std::vector<std::string_view> chunks
+                    = absl::StrSplit(sym_enc, '/', absl::SkipEmpty());
+                CHECK(chunks.size() == 3);    // (150 + 16) / 60 -> 3 chunks
+                CHECK(t->decrypt_path_from_symlink(sym_enc) == long_sym);
+                sym_enc[1] = (sym_enc[1] == 'A' ? 'B' : 'A');
+                CHECK_THROWS_AS(t->decrypt_path_from_symlink(sym_enc), VerificationException);
+
+                // Regression: small physical sizes must return 0 without unsigned underflow
+                CHECK(t->max_virtual_path_component_size(0) == 0);
+                CHECK(t->max_virtual_path_component_size(24) == 0);
+                CHECK(t->max_virtual_path_component_size(25) == 0);
+                CHECK(t->max_virtual_path_component_size(26) == 0);
+                CHECK(t->max_virtual_path_component_size(255) == 65535);
+            }
+        }
+
+        SUBCASE("PathNormalizingNameTranslator delegates with case-fold and NFC")
+        {
+            NameNormalizationFlags flags{};
+            flags.should_case_fold = true;
+            flags.should_normalize_nfc = true;
+            flags.long_name_threshold = 20;
+            flags.long_name_suffix = ".ll";
+            auto t = make_name_translator(flags, name_key);
+            CHECK(t->encrypt_full_path("/\xc3\x84/ß", nullptr)
+                  == t->encrypt_full_path("/A\xcc\x88/SS", nullptr));
+            CHECK(t->max_virtual_path_component_size(25) == 0);
+            std::string sym = t->encrypt_path_for_symlink("Target");
+            CHECK(t->decrypt_path_from_symlink(sym) == "Target");
+        }
+    }
+
+    TEST_CASE("Lite DirectoryImpl::next skips foreign, invalid, and missing long-name entries")
+    {
+        testing::TempDir temp_dir("securefs_lite_readdir_");
+        auto root = temp_dir.os_service();
+
+        DecryptedSecurefsParams params;
+        params.mutable_size_params()->set_block_size(4096);
+        params.mutable_size_params()->set_iv_size(16);
+        params.mutable_size_params()->set_max_padding_size(0);
+        auto k = make_lite_test_key(9);
+        std::string key_str(reinterpret_cast<const char*>(k.data()), k.size());
+        params.mutable_lite_format_params()->set_content_key(key_str);
+        params.mutable_lite_format_params()->set_padding_key(key_str);
+        params.mutable_lite_format_params()->set_name_key(key_str);
+        params.mutable_lite_format_params()->set_xattr_key(key_str);
+        params.mutable_lite_format_params()->set_long_name_threshold(10);
+        params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+
+        auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+        fuse_context ctx{};
+        fuse_file_info info{};
+
+        REQUIRE(ops->vcreate("/ok.txt", 0644, &info, &ctx) == 0);
+        REQUIRE(ops->vrelease("/ok.txt", &info, &ctx) == 0);
+        REQUIRE(ops->vcreate("/very_long_valid_filename.txt", 0644, &info, &ctx) == 0);
+        REQUIRE(ops->vrelease("/very_long_valid_filename.txt", &info, &ctx) == 0);
+
+        // Place foreign/invalid entries directly on the underlying directory:
+        // 1) non-base32 foreign name (throws in base32_decode)
+        // 2) short valid base32 <= kSIVSize (returns InvalidNameTag)
+        // 3) 32-char valid base32 with wrong SIV (returns InvalidNameTag)
+        // 4) unknown .ll entry not present in .long_names.db (LongNameTag lookup miss)
+        // 5) dotfile (skipped by under_name[0] == '.')
+        for (const char* junk : {"foreign_file.txt",
+                                 "AAAAAAAA",
+                                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                 "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB.ll",
+                                 ".ignored_dotfile"})
+        {
+            auto s = root->open_file_stream(junk, O_RDWR | O_CREAT | O_EXCL, 0644);
+            s->close();
+        }
+
+        fuse_file_info dir_info{};
+        REQUIRE(ops->vopendir("/", &dir_info, &ctx) == 0);
+        std::vector<std::string> entries;
+        auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+        {
+            auto* vec = static_cast<std::vector<std::string>*>(buf);
+            vec->emplace_back(name);
+            return 0;
+        };
+        REQUIRE(ops->vreaddir("/", &entries, filler, 0, &dir_info, &ctx) == 0);
+        REQUIRE(ops->vreleasedir("/", &dir_info, &ctx) == 0);
+
+        std::sort(entries.begin(), entries.end());
+        CHECK(entries
+              == std::vector<std::string>{".", "..", "ok.txt", "very_long_valid_filename.txt"});
+    }
+
+    TEST_CASE("Lite change_long_name_suffix migrates files, nested long dirs, and lookup tables")
+    {
+        testing::TempDir temp_dir("securefs_lite_suffix_");
+        auto root = temp_dir.os_service();
+
+        DecryptedSecurefsParams params;
+        params.mutable_size_params()->set_block_size(4096);
+        params.mutable_size_params()->set_iv_size(16);
+        params.mutable_size_params()->set_max_padding_size(0);
+        auto k = make_lite_test_key(11);
+        std::string key_str(reinterpret_cast<const char*>(k.data()), k.size());
+        params.mutable_lite_format_params()->set_content_key(key_str);
+        params.mutable_lite_format_params()->set_padding_key(key_str);
+        params.mutable_lite_format_params()->set_name_key(key_str);
+        params.mutable_lite_format_params()->set_xattr_key(key_str);
+        params.mutable_lite_format_params()->set_long_name_threshold(10);
+        params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+
+        fuse_context ctx{};
+        auto write_file = [&](FuseHighLevelOps& ops, const char* path, std::string_view content)
+        {
+            fuse_file_info info{};
+            REQUIRE(ops.vcreate(path, 0644, &info, &ctx) == 0);
+            REQUIRE(ops.vwrite(path, content.data(), content.size(), 0, &info, &ctx)
+                    == static_cast<int>(content.size()));
+            REQUIRE(ops.vrelease(path, &info, &ctx) == 0);
+        };
+        auto read_file = [&](FuseHighLevelOps& ops, const char* path, size_t len)
+        {
+            fuse_file_info info{};
+            info.flags = O_RDONLY;
+            REQUIRE(ops.vopen(path, &info, &ctx) == 0);
+            std::string out(len, '\0');
+            REQUIRE(ops.vread(path, out.data(), out.size(), 0, &info, &ctx)
+                    == static_cast<int>(len));
+            REQUIRE(ops.vrelease(path, &info, &ctx) == 0);
+            return out;
+        };
+
+        const char* p_short = "/short.txt";
+        const char* p_long_root = "/this_is_a_long_root_file_name.txt";
+        const char* p_long_dir = "/this_is_a_long_nested_directory_name";
+        const char* p_long_nested
+            = "/this_is_a_long_nested_directory_name/this_is_a_long_child_file_name.txt";
+        const char* p_long_dir2
+            = "/this_is_a_long_nested_directory_name/second_level_long_directory_name";
+        const char* p_long_nested2 = "/this_is_a_long_nested_directory_name/"
+                                     "second_level_long_directory_name/deep_long_child_file.txt";
+
+        {
+            auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+            write_file(*ops, p_short, "short-data");
+            write_file(*ops, p_long_root, "long-root-data");
+            REQUIRE(ops->vmkdir(p_long_dir, 0755, &ctx) == 0);
+            write_file(*ops, p_long_nested, "long-nested-data");
+            REQUIRE(ops->vmkdir(p_long_dir2, 0755, &ctx) == 0);
+            write_file(*ops, p_long_nested2, "deep-nested-data");
+        }
+
+        change_long_name_suffix(temp_dir.path(), params, ".long");
+        CHECK(params.lite_format_params().long_name_suffix() == ".long");
+
+        // Verify no .ll entries remain on disk or in .long_names.db, and .long entries exist
+        int old_suffix_count = 0;
+        int new_suffix_count = 0;
+        root->recursive_traverse(".",
+                                 [&](const std::string& dir, const std::string& name, int)
+                                 {
+                                     if (absl::EndsWith(name, ".ll"))
+                                         ++old_suffix_count;
+                                     if (absl::EndsWith(name, ".long"))
+                                         ++new_suffix_count;
+                                     if (name == kLongNameTableFileName)
+                                     {
+                                         LongNameLookupTable tbl(
+                                             root->norm_path_narrowed(absl::StrCat(dir, "/", name)),
+                                             true);
+                                         LockGuard<LongNameLookupTable> lg(tbl);
+                                         for (const auto& h : tbl.list_hashes())
+                                         {
+                                             CHECK_FALSE(absl::EndsWith(h, ".ll"));
+                                             CHECK(absl::EndsWith(h, ".long"));
+                                         }
+                                     }
+                                 });
+        CHECK(old_suffix_count == 0);
+        CHECK(new_suffix_count == 5);
+
+        auto reopened = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+        CHECK(read_file(*reopened, p_short, 10) == "short-data");
+        CHECK(read_file(*reopened, p_long_root, 14) == "long-root-data");
+        CHECK(read_file(*reopened, p_long_nested, 16) == "long-nested-data");
+        CHECK(read_file(*reopened, p_long_nested2, 16) == "deep-nested-data");
     }
 }    // namespace
 }    // namespace securefs::lite_format
