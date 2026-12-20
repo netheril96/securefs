@@ -27,6 +27,7 @@ public:
         if (!cmdline_)
         {
             cmdline_ = std::make_unique<TCLAP::CmdLine>(help_message());
+            cmdline_->setExceptionHandling(false);
         }
         return *cmdline_;
     }
