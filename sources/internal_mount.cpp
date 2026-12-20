@@ -28,24 +28,6 @@ namespace
     {
         return key_type{reinterpret_cast<const uint8_t*>(key.data()), key.size()};
     }
-    Directory::DirNameComparison
-    params_to_dir_name_comparison(const DecryptedSecurefsParams& params)
-    {
-        const auto& p = params.full_format_params();
-        if (p.case_insensitive() && p.unicode_normalization_agnostic())
-        {
-            return Directory::DirNameComparison{&case_uni_norm_insensitve_compare};
-        }
-        if (p.case_insensitive())
-        {
-            return Directory::DirNameComparison{&case_insensitive_compare};
-        }
-        if (p.unicode_normalization_agnostic())
-        {
-            return Directory::DirNameComparison{&uni_norm_insensitive_compare};
-        }
-        return Directory::DirNameComparison{&binary_compare};
-    }
     std::shared_ptr<full_format::FileTable> make_file_table(std::shared_ptr<OSService> os_service,
                                                             const DecryptedSecurefsParams& params,
                                                             const MountOptions& mount_options)
@@ -177,6 +159,24 @@ namespace
     }
 
 }    // namespace
+
+Directory::DirNameComparison params_to_dir_name_comparison(const DecryptedSecurefsParams& params)
+{
+    const auto& p = params.full_format_params();
+    if (p.case_insensitive() && p.unicode_normalization_agnostic())
+    {
+        return Directory::DirNameComparison{&case_uni_norm_insensitve_compare};
+    }
+    if (p.case_insensitive())
+    {
+        return Directory::DirNameComparison{&case_insensitive_compare};
+    }
+    if (p.unicode_normalization_agnostic())
+    {
+        return Directory::DirNameComparison{&uni_norm_insensitive_compare};
+    }
+    return Directory::DirNameComparison{&binary_compare};
+}
 
 std::shared_ptr<full_format::FuseHighLevelOps>
 make_full_format_fuse_high_level_ops(std::shared_ptr<OSService> os_service,

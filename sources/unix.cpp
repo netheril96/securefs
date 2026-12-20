@@ -624,10 +624,6 @@ void OSService::trigger_unmount_by_ioctl() const
 void OSService::read_password_no_confirmation(const char* prompt,
                                               CryptoPP::AlignedSecByteBlock* output)
 {
-    byte buffer[4000];
-    DEFER(CryptoPP::SecureWipeBuffer(buffer, array_length(buffer)));
-    size_t bufsize = 0;
-
     struct termios old_tios, new_tios;
     if (::isatty(STDIN_FILENO))
     {
@@ -642,28 +638,12 @@ void OSService::read_password_no_confirmation(const char* prompt,
         new_tios.c_lflag &= ~(unsigned)ECHO;
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &new_tios);
     }
-    while (1)
-    {
-        int c = getchar();
-        if (c == '\r' || c == '\n' || c == EOF)
-            break;
-        if (bufsize < array_length(buffer))
-        {
-            buffer[bufsize] = static_cast<byte>(c);
-            ++bufsize;
-        }
-        else
-        {
-            throw_runtime_error("Password exceeds 4000 characters");
-        }
-    }
+    read_password_line_from_reader([]() { return getchar(); }, output);
     if (::isatty(STDIN_FILENO))
     {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_tios);
         putc('\n', stderr);
     }
-    output->resize(bufsize);
-    memcpy(output->data(), buffer, bufsize);
 }
 
 void OSService::get_current_time_in_tm(struct tm* tm, int* nanoseconds)

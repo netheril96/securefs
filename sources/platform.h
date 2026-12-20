@@ -147,6 +147,9 @@ inline std::wstring widen_string(std::string_view view) { return una::utf8to16(v
 inline std::string narrow_string(std::wstring_view view) { return una::utf16to8(view); }
 [[noreturn]] void throw_windows_exception(const wchar_t* func_name);
 void windows_init(void);
+void filetime_to_unix_time(const FILETIME* ft, fuse_timespec* out);
+FILETIME unix_time_to_filetime(const fuse_timespec* t);
+int windows_error_to_errno(unsigned long err) noexcept;
 #endif
 
 class OSService
