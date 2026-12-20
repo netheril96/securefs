@@ -665,7 +665,7 @@ void FuseHighLevelOps::postprocess_stat(fuse_stat* st)
 void RepoLocker::check_lock_file()
 {
     lock_stream_ = open_lock_stream_checked();
-    auto pid = absl::StrCat(OSService::get_current_process_id());
+    auto pid = absl::StrCat(probe_.current_pid());
     lock_stream_->resize(0);
     lock_stream_->write(pid.data(), 0, pid.size());
 }
@@ -685,7 +685,7 @@ std::shared_ptr<FileStream> RepoLocker::open_lock_stream_checked()
 
         auto result = root_->open_file_stream(kLockFileName, O_RDWR, 0644);
         pid_t pid{};
-        if (absl::SimpleAtoi(result->as_string(), &pid) && OSService::is_process_running(pid))
+        if (absl::SimpleAtoi(result->as_string(), &pid) && probe_.is_running(pid))
         {
             ERROR_LOG("Failed to acquire lock file %s. Process %d is holding "
                       "the lock.",
