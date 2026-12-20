@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,8 @@ namespace securefs
 class RegularFile;
 class Directory;
 class Symlink;
+
+using TimeNowFn = std::function<void(fuse_timespec&)>;
 
 class ABSL_LOCKABLE FileBase : public Object
 {
@@ -59,6 +62,7 @@ private:
 
     bool m_dirty ABSL_GUARDED_BY(*this){};
     const bool m_check{}, m_store_time{};
+    const TimeNowFn m_time_now;
 
     // The parent_id is only used during mounting time. It doesn't get stored.
     id_type parent_id ABSL_GUARDED_BY(parent_id_mutex){};
@@ -100,6 +104,18 @@ protected:
      * Subclasss should override this if additional flush operations are needed
      */
     virtual void subflush() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) {}
+
+    void get_current_time(fuse_timespec& out) const
+    {
+        if (m_time_now)
+        {
+            m_time_now(out);
+        }
+        else
+        {
+            OSService::get_current_time(out);
+        }
+    }
 
 public:
     static const byte REGULAR_FILE = S_IFREG >> 12, SYMLINK = S_IFLNK >> 12,
@@ -151,7 +167,8 @@ private:
                       unsigned block_size,
                       unsigned iv_size,
                       unsigned max_padding_size,
-                      bool store_time);
+                      bool store_time,
+                      TimeNowFn time_now = {});
 
 public:
     explicit FileBase(std::shared_ptr<FileStream> data_stream,
@@ -162,7 +179,8 @@ public:
                       StrongType<unsigned, tBlockSize> block_size,
                       StrongType<unsigned, tIvSize> iv_size,
                       StrongType<unsigned, tMaxPaddingSize> max_padding_size,
-                      StrongType<bool, tStoreTimeWithinFs> store_time)
+                      StrongType<bool, tStoreTimeWithinFs> store_time,
+                      TimeNowFn time_now = {})
         : FileBase(std::move(data_stream),
                    std::move(meta_stream),
                    key_.get(),
@@ -171,7 +189,8 @@ public:
                    block_size.get(),
                    iv_size.get(),
                    max_padding_size.get(),
-                   store_time.get())
+                   store_time.get(),
+                   std::move(time_now))
     {
     }
 
@@ -200,45 +219,45 @@ public:
     // --Begin of getters and setters for stats---
     uint32_t get_mode() const noexcept { return m_flags[0]; }
 
-    void set_mode(uint32_t value) noexcept ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    void set_mode(uint32_t value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
     {
         if (get_mode() == value)
             return;
-        m_flags[0] = value;
         update_ctime_helper();
+        m_flags[0] = value;
         m_dirty = true;
     }
 
     uint32_t get_uid() const noexcept { return m_flags[1]; }
 
-    void set_uid(uint32_t value) noexcept ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    void set_uid(uint32_t value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
     {
         if (get_uid() == value)
             return;
-        m_flags[1] = value;
         update_ctime_helper();
+        m_flags[1] = value;
         m_dirty = true;
     }
 
     uint32_t get_gid() const noexcept { return m_flags[2]; }
 
-    void set_gid(uint32_t value) noexcept ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    void set_gid(uint32_t value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
     {
         if (get_gid() == value)
             return;
-        m_flags[2] = value;
         update_ctime_helper();
+        m_flags[2] = value;
         m_dirty = true;
     }
 
     uint32_t get_nlink() const noexcept { return m_flags[3]; }
 
-    void set_nlink(uint32_t value) noexcept ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    void set_nlink(uint32_t value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
     {
         if (get_nlink() == value)
             return;
-        m_flags[3] = value;
         update_ctime_helper();
+        m_flags[3] = value;
         m_dirty = true;
     }
 
@@ -284,7 +303,7 @@ public:
     {
         if (m_store_time && (m_atime.tv_sec < m_mtime.tv_sec || m_atime.tv_sec < m_ctime.tv_sec))
         {
-            OSService::get_current_time(m_atime);
+            get_current_time(m_atime);
             m_dirty = true;
         }
     }
@@ -293,7 +312,7 @@ public:
     {
         if (m_store_time)
         {
-            OSService::get_current_time(m_mtime);
+            get_current_time(m_mtime);
             m_ctime = m_mtime;
             m_dirty = true;
         }
@@ -303,7 +322,7 @@ public:
     {
         if (m_store_time)
         {
-            OSService::get_current_time(m_ctime);
+            get_current_time(m_ctime);
             m_dirty = true;
         }
     }

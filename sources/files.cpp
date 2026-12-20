@@ -100,7 +100,7 @@ void FileBase::initialize_empty(uint32_t mode, uint32_t uid, uint32_t gid)
 
     if (m_store_time)
     {
-        OSService::get_current_time(m_atime);
+        get_current_time(m_atime);
         m_mtime = m_atime;
         m_ctime = m_atime;
         m_birthtime = m_atime;
@@ -122,7 +122,8 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
                    unsigned block_size,
                    unsigned iv_size,
                    unsigned max_padding_size,
-                   bool store_time)
+                   bool store_time,
+                   TimeNowFn time_now)
     : m_header()
     , m_id(id_)
     , m_data_stream(data_stream)
@@ -130,6 +131,7 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
     , m_dirty(false)
     , m_check(check)
     , m_store_time(store_time)
+    , m_time_now(std::move(time_now))
     , m_stream()
 {
     warn_if_key_not_random(key_, __FILE__, __LINE__);
