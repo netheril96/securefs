@@ -273,11 +273,14 @@ int FuseHighLevelOpsBase::static_listxattr(const char* path, char* list, size_t 
              : trace::WrappedFuseArg{"list", trace::RedactedRawBuffer{list, size}},
          {"size", {size}}});
 }
-int FuseHighLevelOpsBase::static_getxattr(
-    const char* path, const char* name, char* value, size_t size, uint32_t position)
+int FuseHighLevelOpsBase::dispatch_getxattr(FuseHighLevelOpsBase* op,
+                                            const fuse_context* ctx,
+                                            const char* path,
+                                            const char* name,
+                                            char* value,
+                                            size_t size,
+                                            uint32_t position)
 {
-    auto ctx = fuse_get_context();
-    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
     return trace::FuseTracer::traced_call(
         [=]()
         {
@@ -314,6 +317,14 @@ int FuseHighLevelOpsBase::static_getxattr(
              : trace::WrappedFuseArg{"value", trace::RedactedRawBuffer{value, size}},
          {"size", {size}},
          {"position", {position}}});
+}
+
+int FuseHighLevelOpsBase::static_getxattr(
+    const char* path, const char* name, char* value, size_t size, uint32_t position)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return dispatch_getxattr(op, ctx, path, name, value, size, position);
 }
 int FuseHighLevelOpsBase::static_setxattr(const char* path,
                                           const char* name,
@@ -744,7 +755,11 @@ bool AllowSensitiveLoggingFuseHighLevelOps::allow_sensitive_logging() const { re
 class SpecialIoctlFuseHighLevelOps : public DelegateFuseHighLevelOps
 {
 public:
-    using DelegateFuseHighLevelOps::DelegateFuseHighLevelOps;
+    SpecialIoctlFuseHighLevelOps(std::shared_ptr<FuseHighLevelOpsBase> delegate,
+                                 std::function<void()> on_shutdown)
+        : DelegateFuseHighLevelOps(std::move(delegate)), on_shutdown_(std::move(on_shutdown))
+    {
+    }
 
     int vioctl(const char* path,
                int cmd,
@@ -769,7 +784,7 @@ public:
         else if (static_cast<unsigned>(cmd) == OSService::get_cmd_for_trigger_unmount_ioctl())
         {
             TRACE_LOG("Received request for clean exit");
-            securefs::clean_exit_fuse();
+            on_shutdown_();
             return 0;
         }
         int delegate_result
@@ -778,6 +793,9 @@ public:
     }
 
     bool has_ioctl() const override { return true; }
+
+private:
+    std::function<void()> on_shutdown_;
 };
 
 class SpecialFiledFuseHighLevelOps : public DelegateFuseHighLevelOps
@@ -800,7 +818,11 @@ public:
           "\xf4\x80\x80\x80\xf4\x80\x80\x80\xf4\x80\x80\x80\xf4\x80\x80\x80\xf4\x80\x80\x80";
 
 public:
-    using DelegateFuseHighLevelOps::DelegateFuseHighLevelOps;
+    SpecialFiledFuseHighLevelOps(std::shared_ptr<FuseHighLevelOpsBase> delegate,
+                                 std::function<void()> on_shutdown)
+        : DelegateFuseHighLevelOps(std::move(delegate)), on_shutdown_(std::move(on_shutdown))
+    {
+    }
 
     int vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx) override;
 
@@ -808,6 +830,9 @@ public:
 
     bool has_getattr() const override { return true; }
     bool has_rmdir() const override { return true; }
+
+private:
+    std::function<void()> on_shutdown_;
 };
 
 int SpecialFiledFuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx)
@@ -828,20 +853,32 @@ int SpecialFiledFuseHighLevelOps::vrmdir(const char* path, const fuse_context* c
 {
     if (path && path[0] == '/' && path + 1 == kSpecialFileName)
     {
-        clean_exit_fuse();
+        on_shutdown_();
         return 0;
     }
     return DelegateFuseHighLevelOps::vrmdir(path, ctx);
 }
 
 std::shared_ptr<FuseHighLevelOpsBase>
-wrap_as_unmountable_fuse(std::shared_ptr<FuseHighLevelOpsBase> ops)
+wrap_as_unmountable_fuse(std::shared_ptr<FuseHighLevelOpsBase> ops,
+                         std::optional<bool> use_fuse_t,
+                         std::function<void()> on_shutdown)
 {
-    if (is_fuse_t())
+    auto resolved_shutdown
+        = on_shutdown ? std::move(on_shutdown) : std::function<void()>(clean_exit_fuse);
+    const bool resolved_fuse_t = use_fuse_t.has_value() ? *use_fuse_t : is_fuse_t();
+    if (resolved_fuse_t)
     {
-        return std::make_shared<SpecialFiledFuseHighLevelOps>(std::move(ops));
+        return std::make_shared<SpecialFiledFuseHighLevelOps>(std::move(ops),
+                                                              std::move(resolved_shutdown));
     }
-    return std::make_shared<SpecialIoctlFuseHighLevelOps>(std::move(ops));
+    return std::make_shared<SpecialIoctlFuseHighLevelOps>(std::move(ops),
+                                                          std::move(resolved_shutdown));
+}
+
+std::string_view special_unmount_file_name() noexcept
+{
+    return SpecialFiledFuseHighLevelOps::kSpecialFileName;
 }
 
 bool is_mounted_by_fuse(std::string_view path)
