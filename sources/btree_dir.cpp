@@ -135,7 +135,8 @@ public:
 void BtreeDirectory::read_free_page(uint32_t num, FreePage& fp)
 {
     byte buffer[BLOCK_SIZE];
-    dir_check(m_stream->read(buffer, num * BLOCK_SIZE, BLOCK_SIZE) == BLOCK_SIZE);
+    dir_check(m_stream->read(buffer, static_cast<offset_type>(num) * BLOCK_SIZE, BLOCK_SIZE)
+              == BLOCK_SIZE);
     if (from_little_endian<uint32_t>(buffer) != 0)
     {
         throw CorruptedDirectoryException();
@@ -149,7 +150,7 @@ void BtreeDirectory::write_free_page(uint32_t num, const FreePage& fp)
     byte buffer[BLOCK_SIZE] = {};
     to_little_endian(fp.next, buffer + sizeof(uint32_t));
     to_little_endian(fp.prev, buffer + sizeof(uint32_t) * 2);
-    m_stream->write(buffer, BLOCK_SIZE * num, BLOCK_SIZE);
+    m_stream->write(buffer, static_cast<offset_type>(num) * BLOCK_SIZE, BLOCK_SIZE);
 }
 
 uint32_t BtreeDirectory::allocate_page()
@@ -176,9 +177,10 @@ uint32_t BtreeDirectory::allocate_page()
 
 void BtreeDirectory::deallocate_page(uint32_t num)
 {
-    if (num * BLOCK_SIZE == this->m_stream->size())
+    const auto page_end = (static_cast<length_type>(num) + 1) * BLOCK_SIZE;
+    if (page_end == this->m_stream->size())
     {
-        this->m_stream->resize((num - 1) * BLOCK_SIZE);
+        this->m_stream->resize(static_cast<length_type>(num) * BLOCK_SIZE);
         return;    // Special case where the stream can be shrinked
     }
 
@@ -292,13 +294,22 @@ bool BtreeDirectory::validate_node(const BtreeNode* n, int depth)
         return false;
     if (!n->is_leaf())
     {
+        std::vector<const Node*> children;
+        children.reserve(n->children().size());
+        for (uint32_t child_page : n->children())
+        {
+            const Node* child = retrieve_node(n->page_number(), child_page);
+            if (!validate_node(child, depth + 1))
+                return false;
+            if (child->entries().empty())
+                return false;
+            children.push_back(child);
+        }
         for (size_t i = 0, size = n->entries().size(); i < size; ++i)
         {
             const Entry& e = n->entries()[i];
-            const Node* lchild = retrieve_node(n->page_number(), n->children()[i]);
-            const Node* rchild = retrieve_node(n->page_number(), n->children()[i + 1]);
-            validate_node(lchild, depth + 1);
-            validate_node(rchild, depth + 1);
+            const Node* lchild = children[i];
+            const Node* rchild = children[i + 1];
             if (cmpfn_(e.filename, lchild->entries().back().filename) < 0
                 || cmpfn_(rchild->entries().front().filename, e.filename) < 0)
                 return false;
@@ -398,7 +409,8 @@ bool BtreeDirectory::read_node(uint32_t num, BtreeDirectory::Node& n)
     if (num == INVALID_PAGE)
         throw CorruptedDirectoryException();
     byte buffer[BLOCK_SIZE];
-    dir_check(m_stream->read(buffer, num * BLOCK_SIZE, BLOCK_SIZE) == BLOCK_SIZE);
+    dir_check(m_stream->read(buffer, static_cast<offset_type>(num) * BLOCK_SIZE, BLOCK_SIZE)
+              == BLOCK_SIZE);
     return n.from_buffer(buffer, array_length(buffer));
 }
 
@@ -408,7 +420,7 @@ void BtreeDirectory::write_node(uint32_t num, const BtreeDirectory::Node& n)
         throw CorruptedDirectoryException();
     byte buffer[BLOCK_SIZE];
     n.to_buffer(buffer, array_length(buffer));
-    m_stream->write(buffer, num * BLOCK_SIZE, BLOCK_SIZE);
+    m_stream->write(buffer, static_cast<offset_type>(num) * BLOCK_SIZE, BLOCK_SIZE);
 }
 
 bool BtreeDirectory::add_entry_impl(std::string_view name, const id_type& id, int type)
