@@ -624,7 +624,8 @@ void OSService::trigger_unmount_by_ioctl() const
 void OSService::read_password_no_confirmation(const char* prompt,
                                               CryptoPP::AlignedSecByteBlock* output)
 {
-    struct termios old_tios, new_tios;
+    struct termios old_tios{}, new_tios{};
+    bool restore_tios = false;
     if (::isatty(STDIN_FILENO))
     {
         if (::isatty(STDERR_FILENO))
@@ -633,17 +634,21 @@ void OSService::read_password_no_confirmation(const char* prompt,
             fflush(stderr);
         }
 
-        tcgetattr(STDIN_FILENO, &old_tios);
-        new_tios = old_tios;
-        new_tios.c_lflag &= ~(unsigned)ECHO;
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &new_tios);
+        if (tcgetattr(STDIN_FILENO, &old_tios) == 0)
+        {
+            new_tios = old_tios;
+            new_tios.c_lflag &= ~(unsigned)ECHO;
+            restore_tios = (tcsetattr(STDIN_FILENO, TCSAFLUSH, &new_tios) == 0);
+        }
     }
+    DEFER({
+        if (restore_tios)
+        {
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_tios);
+            putc('\n', stderr);
+        }
+    });
     read_password_line_from_reader([]() { return getchar(); }, output);
-    if (::isatty(STDIN_FILENO))
-    {
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_tios);
-        putc('\n', stderr);
-    }
 }
 
 void OSService::get_current_time_in_tm(struct tm* tm, int* nanoseconds)
