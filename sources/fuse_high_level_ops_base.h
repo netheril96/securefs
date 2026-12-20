@@ -5,6 +5,7 @@
 
 #include <absl/strings/string_view.h>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -20,6 +21,13 @@ class FuseHighLevelOpsBase : public Object
 {
 public:
     static fuse_operations build_ops(const FuseHighLevelOpsBase* op);
+    static int dispatch_getxattr(FuseHighLevelOpsBase* op,
+                                 const fuse_context* ctx,
+                                 const char* path,
+                                 const char* name,
+                                 char* value,
+                                 size_t size,
+                                 uint32_t position);
 
     virtual bool allow_sensitive_logging() const { return false; }
 
@@ -356,7 +364,11 @@ public:
 };
 
 std::shared_ptr<FuseHighLevelOpsBase>
-wrap_as_unmountable_fuse(std::shared_ptr<FuseHighLevelOpsBase> ops);
+wrap_as_unmountable_fuse(std::shared_ptr<FuseHighLevelOpsBase> ops,
+                         std::optional<bool> use_fuse_t = std::nullopt,
+                         std::function<void()> on_shutdown = nullptr);
+
+std::string_view special_unmount_file_name() noexcept;
 
 bool is_mounted_by_fuse(std::string_view path);
 void trigger_unmount_by_fuse(std::string_view path);
