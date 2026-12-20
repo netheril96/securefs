@@ -1,5 +1,6 @@
 #include "commands.h"
 #include "btree_dir.h"
+#include "command_options.h"
 #include "crypto.h"
 #include "exceptions.h"
 #include "files.h"
@@ -32,7 +33,6 @@
 #include <cryptopp/osrng.h>
 #include <cryptopp/scrypt.h>
 #include <cryptopp/secblock.h>
-#include <google/protobuf/util/json_util.h>
 #include <optional>
 #include <sys/stat.h>
 #include <tclap/CmdLine.h>
@@ -669,33 +669,25 @@ private:
 
     bool should_use_ino()
     {
-        if (use_ino.getValue() == "true")
-        {
-            return true;
-        }
-        else if (use_ino.getValue() == "false")
-        {
-            return false;
-        }
-        else if (use_ino.getValue() == "auto")
-        {
-            if (fsparams.has_full_format_params())
-                return true;
-#ifdef __linux__
-            struct statfs st;
-            if (statfs(single_pass_holder_.data_dir.getValue().c_str(), &st) < 0)
+        return resolve_should_use_ino(
+            parse_use_ino_mode(use_ino.getValue()),
+            fsparams.has_full_format_params(),
+            [this]() -> bool
             {
-                THROW_POSIX_EXCEPTION(errno, "statfs call failed");
-            }
-            return std::find(std::begin(kKnownFileSystemTypesWithStableInodes),
-                             std::end(kKnownFileSystemTypesWithStableInodes),
-                             st.f_type)
-                != std::end(kKnownFileSystemTypesWithStableInodes);
+#ifdef __linux__
+                struct statfs st;
+                if (statfs(single_pass_holder_.data_dir.getValue().c_str(), &st) < 0)
+                {
+                    THROW_POSIX_EXCEPTION(errno, "statfs call failed");
+                }
+                return std::find(std::begin(kKnownFileSystemTypesWithStableInodes),
+                                 std::end(kKnownFileSystemTypesWithStableInodes),
+                                 st.f_type)
+                    != std::end(kKnownFileSystemTypesWithStableInodes);
 #else
-            return false;
+                return false;
 #endif
-        }
-        throw_runtime_error("Invalid --use_ino. Must be true/false/auto.");
+            });
     }
 
 private:
@@ -727,9 +719,7 @@ private:
             WARN_LOG("Mounting a directory on itself may cause securefs to hang");
         }
 
-#ifdef _WIN32
-        bool network_mount = is_network_mount(mount_point.getValue());
-#else
+#ifndef _WIN32
         try
         {
             OSService::get_default().mkdir(mount_point.getValue(), 0755);
@@ -770,14 +760,10 @@ private:
 
         // Populate mount_options from TCL Args
         {
-            auto* mount_options = internal_mount_data.mutable_mount_options();
-            // read_only is always false for now (see tReadOnly provider)
-            mount_options->set_read_only(false);
-            mount_options->set_disable_verification(insecure.getValue());
-            if (uid_override.getValue() != -1)
-                mount_options->set_uid_override(uid_override.getValue());
-            if (gid_override.getValue() != -1)
-                mount_options->set_gid_override(gid_override.getValue());
+            MountOptionInputs option_inputs;
+            option_inputs.disable_verification = insecure.getValue();
+            option_inputs.uid_override = uid_override.getValue();
+            option_inputs.gid_override = gid_override.getValue();
             // enable_xattr logic matches tEnableXattr provider
             bool enable_xattr = true;
             if (is_windows() || noxattr.getValue())
@@ -791,65 +777,22 @@ private:
                 if (rc < 0)
                     enable_xattr = false;
             }
-            mount_options->set_enable_xattr(enable_xattr);
-            // case_fold and unicode_normalize_nfc from normalization arg
-            if (plain_text_names.getValue())
-            {
-                mount_options->set_plain_text_names(true);
-            }
-            else
-            {
-                mount_options->set_plain_text_names(false);
-                if (normalization.getValue() == "casefold"
-                    || normalization.getValue() == "casefold+nfc")
-                    mount_options->set_case_fold(true);
-                if (normalization.getValue() == "nfc" || normalization.getValue() == "casefold+nfc")
-                    mount_options->set_unicode_normalize_nfc(true);
-            }
-            mount_options->set_allow_sensitive_logging(allow_sensitive_logging.getValue());
-            mount_options->set_max_idle_seconds(max_idle_seconds.getValue());
+            option_inputs.enable_xattr = enable_xattr;
+            option_inputs.plain_text_names = plain_text_names.getValue();
+            option_inputs.normalization = try_parse_normalization_mode(normalization.getValue())
+                                              .value_or(NormalizationMode::kNone);
+            option_inputs.allow_sensitive_logging = allow_sensitive_logging.getValue();
+            option_inputs.max_idle_seconds = max_idle_seconds.getValue();
+            *internal_mount_data.mutable_mount_options() = build_mount_options(option_inputs);
         }
 
-        std::vector<std::string> fuse_args{
-            executable_name_,
-            "-o",
-            "hard_remove",
-            "-o",
-            "fsname=" + fsname.getValue(),
-            "-o",
-            "subtype=" + fssubtype.getValue(),
-            "-o",
-            absl::StrFormat("entry_timeout=%d", attr_timeout.getValue()),
-            "-o",
-            absl::StrFormat("attr_timeout=%d", attr_timeout.getValue()),
-            "-o",
-            absl::StrFormat("negative_timeout=%d", attr_timeout.getValue()),
-#ifndef _WIN32
-            "-o",
-            "atomic_o_trunc",
-#endif
-        };
-        if (single_threaded.getValue())
-        {
-            fuse_args.emplace_back("-s");
-        }
-        else
-        {
-#ifdef _WIN32
-            fuse_args.emplace_back("-o");
-            fuse_args.emplace_back(
-                absl::StrFormat("ThreadCount=%d", std::thread::hardware_concurrency()));
-#endif
-        }
-        // Handling `daemon` ourselves, as FUSE's version interferes with our initialization.
-        fuse_args.emplace_back("-f");
-
-        if (should_use_ino())
-        {
-            fuse_args.emplace_back("-o");
-            fuse_args.emplace_back("use_ino");
-        }
-
+        FuseArgsInputs fuse_args_inputs;
+        fuse_args_inputs.executable_name = executable_name_;
+        fuse_args_inputs.fsname = fsname.getValue();
+        fuse_args_inputs.fssubtype = fssubtype.getValue();
+        fuse_args_inputs.attr_timeout = attr_timeout.getValue();
+        fuse_args_inputs.single_threaded = single_threaded.getValue();
+        fuse_args_inputs.use_ino = should_use_ino();
 #ifdef __APPLE__
         const char* copyfile_disable = ::getenv("COPYFILE_DISABLE");
         if (copyfile_disable)
@@ -858,43 +801,19 @@ private:
                         "environmental "
                         "variable COPYFILE_DISABLE is set to \"%s\"",
                         copyfile_disable);
-            fuse_args.emplace_back("-o");
-            fuse_args.emplace_back("noappledouble");
+            fuse_args_inputs.disable_apple_double = true;
         }
-#elif _WIN32
-        fuse_args.emplace_back("-ouid=-1,gid=-1,umask=0");
-        if (network_mount)
-        {
-            fuse_args.emplace_back("--VolumePrefix=" + mount_point.getValue().substr(1));
-        }
-        fuse_args.emplace_back("-o");
-        fuse_args.emplace_back(
-            absl::StrFormat("FileInfoTimeout=%d", attr_timeout.getValue() * 1000));
-        fuse_args.emplace_back("-o");
-        fuse_args.emplace_back(
-            absl::StrFormat("DirInfoTimeout=%d", attr_timeout.getValue() * 1000));
-        fuse_args.emplace_back("-o");
-        fuse_args.emplace_back(absl::StrFormat("EaTimeout=%d", attr_timeout.getValue() * 1000));
-        fuse_args.emplace_back("-o");
-        fuse_args.emplace_back(
-            absl::StrFormat("VolumeInfoTimeout=%d", attr_timeout.getValue() * 1000));
-#else
-        fuse_args.emplace_back("-o");
-        fuse_args.emplace_back("big_writes");
+#endif
+#ifdef _WIN32
+        fuse_args_inputs.thread_count = std::thread::hardware_concurrency();
 #endif
         if (fuse_options.isSet())
         {
-            for (const std::string& opt : fuse_options.getValue())
-            {
-                fuse_args.emplace_back("-o");
-                fuse_args.emplace_back(opt);
-            }
+            fuse_args_inputs.extra_fuse_options = fuse_options.getValue();
         }
+        fuse_args_inputs.mount_point = mount_point.getValue();
 
-#ifdef _WIN32
-        if (!network_mount)
-#endif
-            fuse_args.emplace_back(mount_point.getValue());
+        std::vector<std::string> fuse_args = build_fuse_args(fuse_args_inputs);
         internal_mount_data.mutable_fuse_args()->Assign(fuse_args.begin(), fuse_args.end());
         internal_mount_data.set_data_dir(single_pass_holder_.data_dir.getValue());
         return internal_mount_data;
@@ -1048,58 +967,8 @@ public:
             OSService::get_default().open_file_stream(real_config_path, O_RDONLY, 0)->as_string(),
             {single_pass_holder_.password.data(), single_pass_holder_.password.size()},
             maybe_open_key_stream(single_pass_holder_.keyfile.getValue()).get());
-        if (!unmask.getValue())
-        {
-            if (params.has_lite_format_params())
-            {
-                params.mutable_lite_format_params()->mutable_content_key()->clear();
-                params.mutable_lite_format_params()->mutable_name_key()->clear();
-                params.mutable_lite_format_params()->mutable_padding_key()->clear();
-                params.mutable_lite_format_params()->mutable_xattr_key()->clear();
-            }
-            if (params.has_full_format_params())
-            {
-                params.mutable_full_format_params()->mutable_master_key()->clear();
-            }
-        }
-        std::string json;
-        google::protobuf::util::JsonPrintOptions options{};
-        options.preserve_proto_field_names = true;
-        options.add_whitespace = true;
-        set_has_always_print_fields_with_no_presence(options);
-        auto status = google::protobuf::util::MessageToJsonString(params, &json, options);
-        if (!status.ok())
-        {
-            throw_runtime_error("Failed to convert params to JSON: " + status.ToString());
-        }
-        absl::PrintF("%s\n", json);
+        absl::PrintF("%s\n", format_params_info(params, unmask.getValue()));
         return 0;
-    }
-
-private:
-    template <class PrintOption>
-    static constexpr auto has_always_print_fields_with_no_presence(int)
-        -> decltype(std::declval<PrintOption>().always_print_fields_with_no_presence, true)
-    {
-        return true;
-    }
-    template <class PrintOption>
-    static constexpr auto has_always_print_fields_with_no_presence(...)
-    {
-        return false;
-    }
-    template <class PrintOption>
-    static void set_has_always_print_fields_with_no_presence(PrintOption& opt)
-    {
-        // Compatibility helper between old and new protobuf library.
-        if constexpr (has_always_print_fields_with_no_presence<PrintOption>(0))
-        {
-            opt.always_print_fields_with_no_presence = true;
-        }
-        else
-        {
-            opt.always_print_primitive_fields = true;
-        }
     }
 };
 
@@ -1440,14 +1309,11 @@ int commands_main(int argc, const char* const* argv)
         argc--;
         argv++;
 
-        for (auto&& command : cmds)
+        if (auto* command
+            = match_subcommand(argv[0] ? std::string_view(argv[0]) : std::string_view{}, cmds))
         {
-            if (strcmp(argv[0], command->long_name()) == 0
-                || (argv[0] != nullptr && argv[0][0] == command->short_name() && argv[0][1] == 0))
-            {
-                command->parse_cmdline(argc, argv);
-                return command->execute();
-            }
+            command->parse_cmdline(argc, argv);
+            return command->execute();
         }
         return print_usage();
     }
