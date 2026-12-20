@@ -12,6 +12,9 @@
 #include <vector>
 
 #include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <iomanip>
 #include <string_view>
 
 #include <shellapi.h>    // For CommandLineToArgvW
@@ -39,7 +42,91 @@ TEST_CASE("Test windows path normalization")
             == LR"(\\?\C:\Users\cygwin)");
     REQUIRE(OSService::concat_and_norm(R"(\\?\UNC\server\share)", R"(a\b\c)")
             == LR"(\\?\UNC\server\share\a\b\c)");
+    REQUIRE(OSService::concat_and_norm(R"(C:\Users)", R"(..)") == LR"(\\?\C:)");
+    REQUIRE(OSService::concat_and_norm(R"(C:\Users)", R"(..\..)") == LR"(\\?\C:)");
+    REQUIRE(OSService::concat_and_norm(R"(C:\Users)", R"(..\..\..\sub)") == LR"(\\?\C:\sub)");
+    REQUIRE(OSService::concat_and_norm(R"(\\?\C:\Users)", R"(..\..\sub)") == LR"(\\?\C:\sub)");
+    REQUIRE(OSService::concat_and_norm(R"(\\server\share\dir)", R"(..\..\sub)")
+            == LR"(\\server\share\sub)");
+    REQUIRE(OSService::concat_and_norm(R"(\\?\UNC\server\share\dir)", R"(..\..\sub)")
+            == LR"(\\?\UNC\server\share\sub)");
+    for (const char* reserved : {"CON", "NUL", "AUX", "PRN", "COM1", "LPT1"})
+    {
+        REQUIRE(OSService::concat_and_norm(R"(C:\Users)", reserved)
+                == securefs::widen_string(std::string(R"(\\?\C:\Users\)") + reserved));
+    }
     REQUIRE_THROWS(OSService::concat_and_norm("abc", "def"));
+}
+
+TEST_CASE("Test windows_error_to_errno")
+{
+    CHECK(securefs::windows_error_to_errno(0) == 0);
+    CHECK(securefs::windows_error_to_errno(ERROR_FILE_NOT_FOUND) == ENOENT);
+    CHECK(securefs::windows_error_to_errno(ERROR_PATH_NOT_FOUND) == ENOENT);
+    CHECK(securefs::windows_error_to_errno(ERROR_ACCESS_DENIED) == EACCES);
+    CHECK(securefs::windows_error_to_errno(ERROR_INVALID_HANDLE) == EBADF);
+    CHECK(securefs::windows_error_to_errno(ERROR_SHARING_VIOLATION) == EACCES);
+    CHECK(securefs::windows_error_to_errno(ERROR_FILE_EXISTS) == EEXIST);
+    CHECK(securefs::windows_error_to_errno(ERROR_DIR_NOT_EMPTY) == ENOTEMPTY);
+    CHECK(securefs::windows_error_to_errno(ERROR_ALREADY_EXISTS) == EEXIST);
+    CHECK(securefs::windows_error_to_errno(ERROR_FILENAME_EXCED_RANGE) == ENAMETOOLONG);
+    CHECK(securefs::windows_error_to_errno(ERROR_DIRECTORY) == ENOTDIR);
+    CHECK(securefs::windows_error_to_errno(999999UL) == EPERM);
+}
+
+TEST_CASE("Test Windows filetime_to_unix_time and unix_time_to_filetime")
+{
+    auto check_roundtrip = [](int64_t sec, int64_t nsec)
+    {
+        fuse_timespec in{};
+        in.tv_sec = static_cast<decltype(in.tv_sec)>(sec);
+        in.tv_nsec = static_cast<decltype(in.tv_nsec)>(nsec);
+        FILETIME ft = securefs::unix_time_to_filetime(&in);
+        fuse_timespec out{};
+        securefs::filetime_to_unix_time(&ft, &out);
+        CHECK(out.tv_nsec >= 0);
+        CHECK(out.tv_nsec < 1000000000);
+        CHECK(out.tv_sec == sec);
+        CHECK(out.tv_nsec == nsec);
+    };
+
+    check_roundtrip(0, 0);
+    check_roundtrip(1700000000, 123456700);
+    check_roundtrip(-10, 0);
+    check_roundtrip(-1, 999999900);
+    check_roundtrip(-86400, 123456700);
+    check_roundtrip(-123456789, 500);
+
+    // Explicitly verify 100ns before Unix epoch (1969-12-31 23:59:59.999999900).
+    const uint64_t pre_epoch_tick = 116444736000000000ULL - 1ULL;
+    FILETIME ft_pre{};
+    ft_pre.dwLowDateTime = static_cast<DWORD>(pre_epoch_tick);
+    ft_pre.dwHighDateTime = static_cast<DWORD>(pre_epoch_tick >> 32);
+    fuse_timespec ts_pre{};
+    securefs::filetime_to_unix_time(&ft_pre, &ts_pre);
+    CHECK(ts_pre.tv_sec == -1);
+    CHECK(ts_pre.tv_nsec == 999999900);
+
+    // Minimum FILETIME boundary (1601-01-01 00:00:00.000000000).
+    FILETIME ft_zero{0, 0};
+    fuse_timespec ts_zero{};
+    securefs::filetime_to_unix_time(&ft_zero, &ts_zero);
+    CHECK(ts_zero.tv_sec == -11644473600LL);
+    CHECK(ts_zero.tv_nsec == 0);
+    FILETIME ft_zero_rt = securefs::unix_time_to_filetime(&ts_zero);
+    CHECK(ft_zero_rt.dwLowDateTime == 0);
+    CHECK(ft_zero_rt.dwHighDateTime == 0);
+}
+
+TEST_CASE("Test Windows symlink prefix helpers")
+{
+    const std::string prefixed = securefs::prepend_symlink_prefix("dir/sub/file.txt");
+    CHECK(prefixed == R"(\??\UNC\securefs\Pdir\sub\file.txt)");
+    CHECK(securefs::remove_symlink_prefix(prefixed) == "dir/sub/file.txt");
+
+    CHECK(securefs::prepend_symlink_prefix("") == R"(\??\UNC\securefs\P)");
+    CHECK(securefs::remove_symlink_prefix(R"(\??\UNC\securefs\P)") == "");
+    CHECK(securefs::remove_symlink_prefix(R"(C:\plain\path)") == R"(C:\plain\path)");
 }
 
 struct BacktickEscapedString

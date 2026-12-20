@@ -5,6 +5,7 @@
 #include "platform.h"
 
 #include <absl/container/inlined_vector.h>
+#include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_split.h>
 #include <absl/time/clock.h>
@@ -31,14 +32,23 @@
 
 static constexpr std::string_view kSecurefsSymlinkPrefix = R"(\??\UNC\securefs\P)";
 
-static std::string prepend_symlink_prefix(std::string_view path)
+static inline uint64_t convert_dword_pair(uint64_t low_part, uint64_t high_part)
+{
+    return low_part | (high_part << 32);
+}
+
+static const DWORD MAX_SINGLE_BLOCK = std::numeric_limits<DWORD>::max();
+
+namespace securefs
+{
+std::string prepend_symlink_prefix(std::string_view path)
 {
     std::string modified_path(path);
     std::replace(modified_path.begin(), modified_path.end(), '/', '\\');
     return absl::StrCat(kSecurefsSymlinkPrefix, modified_path);
 }
 
-static std::string remove_symlink_prefix(std::string_view path)
+std::string remove_symlink_prefix(std::string_view path)
 {
     if (absl::StartsWith(path, kSecurefsSymlinkPrefix))
     {
@@ -49,31 +59,31 @@ static std::string remove_symlink_prefix(std::string_view path)
     return std::string(path);
 }
 
-static inline uint64_t convert_dword_pair(uint64_t low_part, uint64_t high_part)
-{
-    return low_part | (high_part << 32);
-}
-
-static const DWORD MAX_SINGLE_BLOCK = std::numeric_limits<DWORD>::max();
-
-namespace securefs
-{
 template <class TimeSpec>
 static FILETIME unix_time_to_filetime_impl(const TimeSpec* t)
 {
-    long long ll = t->tv_sec * 10000000LL + t->tv_nsec / 100LL + 116444736000000000LL;
+    uint64_t ll = static_cast<uint64_t>(t->tv_sec) * 10000000ULL
+        + static_cast<uint64_t>(static_cast<int64_t>(t->tv_nsec) / 100) + 116444736000000000ULL;
     FILETIME res;
-    res.dwLowDateTime = (DWORD)ll;
-    res.dwHighDateTime = (DWORD)(ll >> 32);
+    res.dwLowDateTime = static_cast<DWORD>(ll);
+    res.dwHighDateTime = static_cast<DWORD>(ll >> 32);
     return res;
 }
 
 void filetime_to_unix_time(const FILETIME* ft, fuse_timespec* out)
 {
-    long long ll = convert_dword_pair(ft->dwLowDateTime, ft->dwHighDateTime) - 116444736000000000LL;
-    static const long long FACTOR = 10000000LL;
-    out->tv_sec = ll / FACTOR;
-    out->tv_nsec = (ll % FACTOR) * 100;
+    uint64_t ticks = convert_dword_pair(ft->dwLowDateTime, ft->dwHighDateTime);
+    int64_t ll = static_cast<int64_t>(ticks - 116444736000000000ULL);
+    static constexpr int64_t FACTOR = 10000000LL;
+    int64_t sec = ll / FACTOR;
+    int64_t rem = ll % FACTOR;
+    if (rem < 0)
+    {
+        sec -= 1;
+        rem += FACTOR;
+    }
+    out->tv_sec = static_cast<decltype(out->tv_sec)>(sec);
+    out->tv_nsec = static_cast<decltype(out->tv_nsec)>(rem * 100);
 }
 
 FILETIME unix_time_to_filetime(const fuse_timespec* t) { return unix_time_to_filetime_impl(t); }
@@ -799,6 +809,9 @@ native_string_type OSService::concat_and_norm(std::string_view base_dir, std::st
     buffer.push_back('\\');
     buffer.insert(buffer.end(), path.begin(), path.end());
 
+    static constexpr std::string_view LONG_PATH_PREFIX = R"(\\)";
+    const bool has_long_path_prefix = absl::StartsWith(base_dir, LONG_PATH_PREFIX);
+
     absl::InlinedVector<std::string_view, 32> pieces;
     for (std::string_view p :
          absl::StrSplit(std::string_view(buffer.data(), buffer.size()),
@@ -807,7 +820,20 @@ native_string_type OSService::concat_and_norm(std::string_view base_dir, std::st
     {
         if (p == "..")
         {
-            if (!pieces.empty())
+            size_t root_depth = 1;
+            if (has_long_path_prefix)
+            {
+                if (!pieces.empty() && pieces[0] == "?")
+                {
+                    root_depth
+                        = (pieces.size() >= 2 && absl::EqualsIgnoreCase(pieces[1], "UNC")) ? 4 : 2;
+                }
+                else
+                {
+                    root_depth = 2;
+                }
+            }
+            if (pieces.size() > root_depth)
             {
                 pieces.pop_back();
             }
@@ -819,9 +845,7 @@ native_string_type OSService::concat_and_norm(std::string_view base_dir, std::st
     }
     size_t offset = buffer.size();
 
-    static constexpr std::string_view LONG_PATH_PREFIX = R"(\\)";
-
-    if (!absl::StartsWith(base_dir, LONG_PATH_PREFIX))
+    if (!has_long_path_prefix)
     {
         buffer.push_back('\\');
         buffer.push_back('\\');
@@ -1203,28 +1227,39 @@ void OSService::read_password_no_confirmation(const char* prompt,
                                               CryptoPP::AlignedSecByteBlock* output)
 {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD old_mode, new_mode;
-    if (GetConsoleMode(in, &old_mode))
+    DWORD old_mode = 0;
+    const bool is_console = GetConsoleMode(in, &old_mode) != 0;
+    if (is_console)
     {
         // Success, guess we are reading from user input instead of a pipe
         fputs(prompt, stderr);
         fflush(stderr);
 
-        new_mode = old_mode & ~(DWORD)ENABLE_ECHO_INPUT;
+        const DWORD new_mode = old_mode & ~static_cast<DWORD>(ENABLE_ECHO_INPUT);
         SetConsoleMode(in, new_mode);
     }
+    DEFER({
+        if (is_console && SetConsoleMode(in, old_mode))
+        {
+            putc('\n', stderr);
+        }
+    });
 
     read_password_line_from_reader([]() { return getchar(); }, output);
-
-    if (SetConsoleMode(in, old_mode))
-        putc('\n', stderr);
 }
 
 void OSService::read_password_with_confirmation(const char* prompt,
                                                 CryptoPP::AlignedSecByteBlock* output)
 {
-    CryptoPP::AlignedSecByteBlock another;
     read_password_no_confirmation(prompt, output);
+    DWORD in_mode = 0;
+    DWORD err_mode = 0;
+    if (!GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &in_mode)
+        || !GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &err_mode))
+    {
+        return;
+    }
+    CryptoPP::AlignedSecByteBlock another;
     read_password_no_confirmation("Again: ", &another);
     if (output->size() != another.size()
         || memcmp(output->data(), another.data(), another.size()) != 0)

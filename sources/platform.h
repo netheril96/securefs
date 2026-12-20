@@ -150,6 +150,8 @@ void windows_init(void);
 void filetime_to_unix_time(const FILETIME* ft, fuse_timespec* out);
 FILETIME unix_time_to_filetime(const fuse_timespec* t);
 int windows_error_to_errno(unsigned long err) noexcept;
+std::string prepend_symlink_prefix(std::string_view path);
+std::string remove_symlink_prefix(std::string_view path);
 #endif
 
 class OSService

@@ -1,5 +1,22 @@
+#include "exceptions.h"
 #include "myutils.h"
+#include "platform.h"
+#include "stat_workaround.h"
 #include "test_common.h"
+
+#include <absl/strings/str_cat.h>
+#include <doctest/doctest.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
 
 namespace securefs
 {
@@ -56,6 +73,132 @@ namespace
 
         // Clean up
         os_service->remove_file(symlink_file2);
+    }
+
+#ifndef _WIN32
+    TEST_CASE("Unix OSService::is_absolute and OSService::concat_and_norm")
+    {
+        CHECK_FALSE(OSService::is_absolute(""));
+        CHECK_FALSE(OSService::is_absolute("a/b"));
+        CHECK(OSService::is_absolute("/"));
+        CHECK(OSService::is_absolute("/a/b"));
+
+        CHECK(OSService::concat_and_norm("", "rel/path") == "rel/path");
+        CHECK(OSService::concat_and_norm("/base", "/abs/path") == "/abs/path");
+        CHECK(OSService::concat_and_norm("/base", "a/./b") == "/base/a/./b");
+        CHECK(OSService::concat_and_norm("/base/", "a/../b") == "/base/a/../b");
+        CHECK_THROWS_AS(OSService::concat_and_norm("rel_base", "a"), InvalidArgumentException);
+    }
+
+    TEST_CASE("UnixFileStream read, write, sequential I/O, resize, fstat, fsync, utimens, and lock")
+    {
+        testing::TempDir temp_dir("securefs_unix_stream_");
+        auto os_service = temp_dir.os_service();
+
+        auto stream = os_service->open_file_stream("data.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        REQUIRE(stream != nullptr);
+
+        const std::string payload = "hello securefs";
+        stream->write(payload.data(), 0, payload.size());
+        CHECK(stream->size() == payload.size());
+
+        char read_buf[32]{};
+        CHECK(stream->read(read_buf, 6, 8) == 8);
+        CHECK(std::string_view(read_buf, 8) == "securefs");
+
+        stream->resize(5);
+        CHECK(stream->size() == 5);
+        stream->resize(10);
+        CHECK(stream->size() == 10);
+
+        char padded[10]{};
+        CHECK(stream->read(padded, 0, sizeof(padded)) == 10);
+        CHECK(std::memcmp(padded, "hello\0\0\0\0\0", 10) == 0);
+
+        fuse_timespec times[2]{};
+        times[0].tv_sec = 1700000001;
+        times[0].tv_nsec = 123000000;
+        times[1].tv_sec = 1700000002;
+        times[1].tv_nsec = 456000000;
+        stream->utimens(times);
+        stream->fsync();
+
+        fuse_stat st{};
+        stream->fstat(&st);
+        CHECK(st.st_size == 10);
+        CHECK(get_mtim(st).tv_sec == 1700000002);
+
+        stream->lock(true);
+        stream->unlock();
+        stream->lock(false);
+        stream->unlock();
+        stream->close();
+
+        auto seq = os_service->open_file_stream("seq.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        seq->sequential_write("abc", 3);
+        seq->sequential_write("def", 3);
+        seq->close();
+
+        auto seq_read = os_service->open_file_stream("seq.bin", O_RDONLY, 0);
+        char seq_buf[16]{};
+        CHECK(seq_read->sequential_read(seq_buf, sizeof(seq_buf)) == 6);
+        CHECK(std::string_view(seq_buf, 6) == "abcdef");
+    }
+
+    TEST_CASE("Unix OSService::execute_child_process_with_data and is_process_running")
+    {
+        testing::TempDir temp_dir("securefs_child_");
+        const std::string out_path = temp_dir.path() + "/captured.txt";
+        const std::string stdin_payload = "line1\nline2 with spaces\n";
+
+        auto wait_exit = [](OSService::ChildProcess& child) -> int
+        {
+            for (int i = 0; i < 1000; ++i)
+            {
+                if (auto code = child.exit_code(); code.has_value())
+                {
+                    return *code;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            FAIL("Timed out waiting for child process");
+            return -1;
+        };
+
+        std::string_view cat_args[] = {"/bin/sh", "-c", "cat > \"$1\"", "sh", out_path};
+        auto ok_child = OSService::execute_child_process_with_data(cat_args, stdin_payload);
+        REQUIRE(ok_child != nullptr);
+        CHECK(wait_exit(*ok_child) == 0);
+
+        std::ifstream ifs(std::filesystem::u8path(out_path), std::ios::binary);
+        REQUIRE(ifs.good());
+        const std::string captured((std::istreambuf_iterator<char>(ifs)),
+                                   std::istreambuf_iterator<char>());
+        CHECK(captured == stdin_payload);
+
+        std::string_view fail_args[] = {"/bin/sh", "-c", "exit 7"};
+        auto fail_child = OSService::execute_child_process_with_data(fail_args, "");
+        REQUIRE(fail_child != nullptr);
+        CHECK(wait_exit(*fail_child) == 7);
+
+        CHECK(OSService::is_process_running(OSService::get_current_process_id()));
+        CHECK(OSService::is_process_running(0));
+        CHECK_FALSE(OSService::is_process_running(-1));
+    }
+#endif
+
+    TEST_CASE("OSService::stringify_system_error produces non-empty distinct messages")
+    {
+        const std::string e_noent = OSService::stringify_system_error(ENOENT);
+        const std::string e_acces = OSService::stringify_system_error(EACCES);
+        const std::string e_inval = OSService::stringify_system_error(EINVAL);
+
+        CHECK_FALSE(e_noent.empty());
+        CHECK_FALSE(e_acces.empty());
+        CHECK_FALSE(e_inval.empty());
+        CHECK(e_noent != e_acces);
+        CHECK(e_noent != e_inval);
+        CHECK(e_acces != e_inval);
     }
 
 }    // namespace
