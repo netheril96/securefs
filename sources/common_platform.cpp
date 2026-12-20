@@ -29,7 +29,7 @@ std::string OSService::temp_name(std::string_view prefix, std::string_view suffi
 void OSService::recursive_traverse(const std::string& dir,
                                    const recursive_traverse_callback& callback) const
 {
-    auto traverser = create_traverser(dir);
+    auto traverser = create_traverser(dir.empty() ? "." : dir);
     std::string name;
     fuse_stat st;
 
@@ -40,7 +40,8 @@ void OSService::recursive_traverse(const std::string& dir,
         callback(dir, name, S_IFMT & st.st_mode);
         if ((S_IFMT & st.st_mode) == S_IFDIR)
         {
-            recursive_traverse(StrCat(dir, "/", name), callback);
+            const std::string subdir = dir.empty() ? name : StrCat(dir, "/", name);
+            recursive_traverse(subdir, callback);
         }
     }
 }
@@ -68,7 +69,7 @@ void POSIXColourSetter::use(Colour::Code _colourCode) noexcept
     case Colour::Green:
         return setColour("[0;32m");
     case Colour::Blue:
-        return setColour("[0:34m");
+        return setColour("[0;34m");
     case Colour::Cyan:
         return setColour("[0;36m");
     case Colour::Yellow:
