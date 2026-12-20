@@ -303,8 +303,10 @@ ssize_t FileBase::getxattr(const char* name, char* value, size_t size)
         = generic_xattr::encrypt_xattr_name(m_xattr_name_cryptor.value(), name);
 
     auto true_size = m_data_stream->getxattr(wrapped_name.c_str(), value, size);
-    if (!value)
+    if (true_size < 0 || !value || size == 0)
         return true_size;
+    if (static_cast<size_t>(true_size) > size)
+        throwVFSException(ERANGE);
 
     byte meta[XATTR_IV_LENGTH + XATTR_MAC_LENGTH];
     if (m_meta_stream->getxattr(wrapped_name.c_str(), meta, array_length(meta))
@@ -334,29 +336,62 @@ ssize_t FileBase::getxattr(const char* name, char* value, size_t size)
     return true_size;
 }
 
+namespace
+{
+    bool is_utime_omit(const fuse_timespec& spec)
+    {
+#ifdef UTIME_OMIT
+        return spec.tv_nsec == UTIME_OMIT;
+#else
+        (void)spec;
+        return false;
+#endif
+    }
+
+    std::optional<fuse_timespec> resolve_utimens_value(const fuse_timespec& spec,
+                                                       const fuse_timespec& current_time)
+    {
+        (void)current_time;
+        if (is_utime_omit(spec))
+            return std::nullopt;
+#ifdef UTIME_NOW
+        if (spec.tv_nsec == UTIME_NOW)
+            return current_time;
+#endif
+        return spec;
+    }
+}    // namespace
+
 void FileBase::utimens(const fuse_timespec* ts)
 {
-    if (m_store_time)
+    if (!m_store_time)
     {
-        fuse_timespec current_time;
+        m_data_stream->utimens(ts);
+        return;
+    }
 
-        if (ts)
-        {
-            set_atime(ts[0]);
-            set_mtime(ts[1]);
-        }
-        else
-        {
-            set_atime(current_time);
-            set_mtime(current_time);
-        }
+    if (ts && is_utime_omit(ts[0]) && is_utime_omit(ts[1]))
+    {
+        return;
+    }
 
-        set_ctime(current_time);
+    fuse_timespec current_time;
+    get_current_time(current_time);
+
+    if (!ts)
+    {
+        set_atime(current_time);
+        set_mtime(current_time);
     }
     else
     {
-        m_data_stream->utimens(ts);
+        if (auto atime = resolve_utimens_value(ts[0], current_time))
+            set_atime(*atime);
+        if (auto mtime = resolve_utimens_value(ts[1], current_time))
+            set_mtime(*mtime);
     }
+
+    set_ctime(current_time);
 }
 
 void FileBase::setxattr(const char* name, const char* value, size_t size, int flags)
