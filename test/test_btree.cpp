@@ -146,11 +146,12 @@ namespace
         id_type null_id{};
 
         testing::TempDir temp_dir("securefs_btree_");
-        auto service = temp_dir.os_service();
-        auto tmp1 = service->temp_name("btree", "1");
-        auto tmp2 = service->temp_name("btree", "2");
-        auto tmp3 = service->temp_name("btree", "3");
-        auto tmp4 = service->temp_name("btree", "4");
+        auto service_ptr = temp_dir.os_service();
+        OSService& service = *service_ptr;
+        auto tmp1 = service.temp_name("btree", "1");
+        auto tmp2 = service.temp_name("btree", "2");
+        auto tmp3 = service.temp_name("btree", "3");
+        auto tmp4 = service.temp_name("btree", "4");
 
         int flags = O_RDWR | O_EXCL | O_CREAT;
 
@@ -172,8 +173,8 @@ namespace
 
         {
             BtreeDirectory dir(cmp,
-                               service->open_file_stream(tmp1, flags, 0644),
-                               service->open_file_stream(tmp2, flags, 0644),
+                               service.open_file_stream(tmp1, flags, 0644),
+                               service.open_file_stream(tmp2, flags, 0644),
                                StrongType<key_type, tMasterKey>(key),
                                null_id,
                                StrongType<bool, tVerify>(true),
@@ -182,8 +183,8 @@ namespace
                                StrongType<unsigned, tMaxPaddingSize>(max_padding_size),
                                StrongType<bool, tStoreTimeWithinFs>(false));
             SimpleDirectory ref_dir(cmp,
-                                    service->open_file_stream(tmp3, flags, 0644),
-                                    service->open_file_stream(tmp4, flags, 0644),
+                                    service.open_file_stream(tmp3, flags, 0644),
+                                    service.open_file_stream(tmp4, flags, 0644),
                                     StrongType<key_type, tMasterKey>(key),
                                     null_id,
                                     StrongType<bool, tVerify>(true),
@@ -201,8 +202,8 @@ namespace
         {
             // Test if the data persists on the disk
             BtreeDirectory dir(cmp,
-                               service->open_file_stream(tmp1, O_RDWR, 0),
-                               service->open_file_stream(tmp2, O_RDWR, 0),
+                               service.open_file_stream(tmp1, O_RDWR, 0),
+                               service.open_file_stream(tmp2, O_RDWR, 0),
                                StrongType<key_type, tMasterKey>(key),
                                null_id,
                                StrongType<bool, tVerify>(true),
@@ -211,8 +212,8 @@ namespace
                                StrongType<unsigned, tMaxPaddingSize>(max_padding_size),
                                StrongType<bool, tStoreTimeWithinFs>(false));
             SimpleDirectory ref_dir(cmp,
-                                    service->open_file_stream(tmp3, O_RDWR, 0),
-                                    service->open_file_stream(tmp4, O_RDWR, 0),
+                                    service.open_file_stream(tmp3, O_RDWR, 0),
+                                    service.open_file_stream(tmp4, O_RDWR, 0),
                                     StrongType<key_type, tMasterKey>(key),
                                     null_id,
                                     StrongType<bool, tVerify>(true),

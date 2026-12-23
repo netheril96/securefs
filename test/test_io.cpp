@@ -10,9 +10,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,7 +33,8 @@ namespace
             return;
         }
         testing::TempDir temp_dir("securefs_io_");
-        auto os_service = temp_dir.os_service();
+        auto os_service_ptr = temp_dir.os_service();
+        OSService& os_service = *os_service_ptr;
 
         // Create a temporary file and symlink
         auto target_file = OSService::temp_name("", construct_long_filename());
@@ -44,35 +42,35 @@ namespace
         auto symlink_file2 = OSService::temp_name("", ".symlink2");
 
         // Create a symlink
-        os_service->symlink(target_file, symlink_file);
+        os_service.symlink(target_file, symlink_file);
 
         // Test stat on the symlink
         fuse_stat symlink_stat;
-        REQUIRE(os_service->stat(symlink_file, &symlink_stat));
+        REQUIRE(os_service.stat(symlink_file, &symlink_stat));
         CHECK((symlink_stat.st_mode & S_IFMT) == S_IFLNK);
 
         {    // Test readlink
             char buffer[65535];
-            auto link_size = os_service->readlink(symlink_file, buffer, sizeof(buffer));
+            auto link_size = os_service.readlink(symlink_file, buffer, sizeof(buffer));
             REQUIRE(link_size == symlink_stat.st_size);
             CHECK(std::string_view(buffer, link_size) == target_file);
         }
 
-        os_service->rename(symlink_file, symlink_file2);
+        os_service.rename(symlink_file, symlink_file2);
         fuse_stat symlink_stat2;
-        REQUIRE(os_service->stat(symlink_file2, &symlink_stat2));
+        REQUIRE(os_service.stat(symlink_file2, &symlink_stat2));
         CHECK((symlink_stat2.st_mode & S_IFMT) == S_IFLNK);
         CHECK(symlink_stat2.st_size == symlink_stat.st_size);
 
         {    // Test readlink
             char buffer[65535];
-            auto link_size = os_service->readlink(symlink_file2, buffer, sizeof(buffer));
+            auto link_size = os_service.readlink(symlink_file2, buffer, sizeof(buffer));
             REQUIRE(link_size == symlink_stat.st_size);
             CHECK(std::string_view(buffer, link_size) == target_file);
         }
 
         // Clean up
-        os_service->remove_file(symlink_file2);
+        os_service.remove_file(symlink_file2);
     }
 
 #ifndef _WIN32
@@ -93,9 +91,10 @@ namespace
     TEST_CASE("UnixFileStream read, write, sequential I/O, resize, fstat, fsync, utimens, and lock")
     {
         testing::TempDir temp_dir("securefs_unix_stream_");
-        auto os_service = temp_dir.os_service();
+        auto os_service_ptr = temp_dir.os_service();
+        OSService& os_service = *os_service_ptr;
 
-        auto stream = os_service->open_file_stream("data.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto stream = os_service.open_file_stream("data.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
         REQUIRE(stream != nullptr);
 
         const std::string payload = "hello securefs";
@@ -134,12 +133,12 @@ namespace
         stream->unlock();
         stream->close();
 
-        auto seq = os_service->open_file_stream("seq.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto seq = os_service.open_file_stream("seq.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
         seq->sequential_write("abc", 3);
         seq->sequential_write("def", 3);
         seq->close();
 
-        auto seq_read = os_service->open_file_stream("seq.bin", O_RDONLY, 0);
+        auto seq_read = os_service.open_file_stream("seq.bin", O_RDONLY, 0);
         char seq_buf[16]{};
         CHECK(seq_read->sequential_read(seq_buf, sizeof(seq_buf)) == 6);
         CHECK(std::string_view(seq_buf, 6) == "abcdef");
@@ -170,10 +169,7 @@ namespace
         REQUIRE(ok_child != nullptr);
         CHECK(wait_exit(*ok_child) == 0);
 
-        std::ifstream ifs(std::filesystem::u8path(out_path), std::ios::binary);
-        REQUIRE(ifs.good());
-        const std::string captured((std::istreambuf_iterator<char>(ifs)),
-                                   std::istreambuf_iterator<char>());
+        const std::string captured = testing::read_all_file(*temp_dir.os_service(), "captured.txt");
         CHECK(captured == stdin_payload);
 
         std::string_view fail_args[] = {"/bin/sh", "-c", "exit 7"};

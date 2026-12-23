@@ -10,13 +10,13 @@
 #include <fuse.h>
 
 #include <algorithm>
-#include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
-#include <filesystem>
+#include <exception>
 #include <initializer_list>
+#include <mutex>
 #include <string>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -54,6 +54,59 @@ std::mt19937& get_random_number_engine()
 
 namespace securefs::testing
 {
+namespace
+{
+    constexpr const char* kTempRootDir = "tmp";
+
+    // Removes all files and subdirectories under rel_dir (relative to dir_service) without
+    // following symlinks. Handles Unix d_type == DT_UNKNOWN (type == 0) via stat() fallback and
+    // closes each DirectoryTraverser before recursing or removing child directories.
+    void remove_tree_contents(const OSService& dir_service, const std::string& rel_dir)
+    {
+        std::vector<std::string> files;
+        std::vector<std::string> subdirs;
+        {
+            auto traverser = dir_service.create_traverser(rel_dir.empty() ? "." : rel_dir);
+            std::string name;
+            fuse_stat st{};
+            while (traverser->next(&name, &st))
+            {
+                if (name == "." || name == "..")
+                {
+                    continue;
+                }
+                std::string child = rel_dir.empty() ? name : absl::StrCat(rel_dir, "/", name);
+                int type = S_IFMT & st.st_mode;
+                if (type == 0)
+                {
+                    fuse_stat full_st{};
+                    if (dir_service.stat(child, &full_st))
+                    {
+                        type = S_IFMT & full_st.st_mode;
+                    }
+                }
+                if (type == S_IFDIR)
+                {
+                    subdirs.push_back(std::move(child));
+                }
+                else
+                {
+                    files.push_back(std::move(child));
+                }
+            }
+        }
+        for (const auto& file : files)
+        {
+            dir_service.remove_file_nothrow(file);
+        }
+        for (const auto& subdir : subdirs)
+        {
+            remove_tree_contents(dir_service, subdir);
+            dir_service.remove_directory_nothrow(subdir);
+        }
+    }
+}    // namespace
+
 TempDir::TempDir(std::string_view prefix)
 {
     if (prefix.find_first_of(std::string_view("/\\\0", 3)) != std::string_view::npos)
@@ -61,20 +114,38 @@ TempDir::TempDir(std::string_view prefix)
         throwInvalidArgumentException("TempDir prefix must not contain path separators or NUL");
     }
 
-    const auto base = std::filesystem::temp_directory_path();
+    // Initialize OSService::get_default() before registering std::atexit so the static OSService
+    // outlives the exit callback (C++ destroys statics and runs atexit handlers in LIFO order).
+    const OSService& default_os = OSService::get_default();
+    static std::once_flag cleanup_registered;
+    std::call_once(
+        cleanup_registered,
+        []()
+        {
+            std::atexit([]() { OSService::get_default().remove_directory_nothrow(kTempRootDir); });
+        });
+
+    // Keep path_ relative ("tmp/<name>"): never use OSService::norm_path_narrowed here because on
+    // Windows its "\\?\" prefix disables '/' -> '\' normalization and breaks tmp.path() + "/..."
+    // callers (e.g. _wfopen, Logger, SQLiteDB).
     constexpr int kMaxAttempts = 128;
-    std::array<byte, 16> random{};
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
     {
-        generate_random(random.data(), random.size());
-        auto dir_name = absl::StrCat(prefix, hexify(random));
-        auto candidate = base / std::filesystem::u8path(dir_name);
-        auto candidate_path = candidate.u8string();
-        if (std::filesystem::create_directory(candidate))
+        default_os.ensure_directory(kTempRootDir, 0755);
+        std::string candidate = absl::StrCat(kTempRootDir, "/", OSService::temp_name(prefix, ""));
+        try
         {
-            fs_path_ = std::move(candidate);
-            path_ = std::move(candidate_path);
+            default_os.mkdir(candidate, 0755);
+            path_ = std::move(candidate);
             return;
+        }
+        catch (const ExceptionBase& e)
+        {
+            if (e.error_number() == EEXIST || e.error_number() == ENOENT)
+            {
+                continue;
+            }
+            throw;
         }
     }
     throw_runtime_error("Failed to create unique temporary directory");
@@ -82,28 +153,46 @@ TempDir::TempDir(std::string_view prefix)
 
 TempDir::~TempDir() noexcept
 {
-    if (!fs_path_.empty())
+    if (path_.empty())
     {
-        std::error_code ec;
-        std::filesystem::remove_all(fs_path_, ec);
-        if (ec)
+        return;
+    }
+    try
+    {
         {
-            try
-            {
-                WARN_LOG("Failed to remove temporary directory %s: %s",
-                         path_.c_str(),
-                         ec.message().c_str());
-            }
-            catch (...)
-            {
-            }
+            OSService dir_service(path_);
+            remove_tree_contents(dir_service, "");
         }
+        // dir_service must be closed before removing path_ so its root handle does not block
+        // RemoveDirectoryW on Windows.
+        if (!OSService::get_default().remove_directory_nothrow(path_))
+        {
+            WARN_LOG("Failed to remove temporary directory %s", path_.c_str());
+        }
+    }
+    catch (const std::exception& e)
+    {
+        try
+        {
+            WARN_LOG("Failed to remove temporary directory %s: %s", path_.c_str(), e.what());
+        }
+        catch (...)
+        {
+        }
+    }
+    catch (...)
+    {
     }
 }
 
 std::shared_ptr<OSService> TempDir::os_service() const
 {
     return std::make_shared<OSService>(path_);
+}
+
+std::string read_all_file(const OSService& os, const std::string& rel_path)
+{
+    return os.open_file_stream(rel_path, O_RDONLY, 0)->as_string();
 }
 
 namespace

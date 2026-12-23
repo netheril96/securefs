@@ -8,7 +8,6 @@
 #include <absl/strings/str_join.h>
 #include <doctest/doctest.h>
 
-#include <filesystem>
 #include <memory>
 #include <random>
 #include <string>
@@ -44,10 +43,13 @@ struct doctest::StringMaker<std::vector<std::string>>
 namespace securefs::testing
 {
 
+// Creates an isolated temporary directory under relative "tmp/" using OSService.
+// Do NOT use C++ filesystem APIs here (broken UTF-8 / long-path handling on Windows; always use
+// OSService) and do NOT use system temp_directory_path() / TMPDIR (typically tmpfs, which masks
+// real filesystem behavior; always isolate under <cwd>/tmp).
 class TempDir final
 {
 private:
-    std::filesystem::path fs_path_;
     std::string path_;
 
 public:
@@ -59,6 +61,8 @@ public:
     const std::string& path() const noexcept { return path_; }
     std::shared_ptr<OSService> os_service() const;
 };
+
+std::string read_all_file(const OSService& os, const std::string& rel_path);
 
 enum class CaseSensitivity
 {

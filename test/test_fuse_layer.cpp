@@ -15,10 +15,7 @@
 
 #include <cerrno>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <functional>
-#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -29,13 +26,6 @@ namespace securefs
 {
 namespace
 {
-    std::string read_log_file(const std::string& path)
-    {
-        std::ifstream ifs(std::filesystem::u8path(path), std::ios::binary);
-        REQUIRE(ifs.good());
-        return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
-    }
-
     class RecordingFuseHook final : public FuseHook
     {
     public:
@@ -726,6 +716,7 @@ namespace
                 "values")
         {
             testing::TempDir tmp("securefs_dispatch_getxattr_");
+            auto tmp_os = tmp.os_service();
             const std::string log_path = tmp.path() + "/dispatch.log";
 
             auto saved_logger = std::move(global_logger);
@@ -761,7 +752,7 @@ namespace
                         fake.get(), nullptr, "/f", "user.missing2", buf, payload_len, 0)
                     == -ENOATTR);
 #endif
-            REQUIRE(read_log_file(log_path).empty());
+            REQUIRE(testing::read_all_file(*tmp_os, "dispatch.log").empty());
 
             fake->getxattr_handler
                 = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
@@ -769,7 +760,7 @@ namespace
             REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
                         fake.get(), nullptr, "/f", "user.denied", buf, payload_len, 0)
                     == -EACCES);
-            REQUIRE(read_log_file(log_path).empty());
+            REQUIRE(testing::read_all_file(*tmp_os, "dispatch.log").empty());
 
             fake->getxattr_handler
                 = [](const char*, const char*, char*, size_t, uint32_t, const fuse_context*) -> int
@@ -777,7 +768,8 @@ namespace
             REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
                         fake.get(), nullptr, "/f", "user.err", buf, payload_len, 0)
                     == -EIO);
-            REQUIRE(read_log_file(log_path).find("[Error]") != std::string::npos);
+            REQUIRE(testing::read_all_file(*tmp_os, "dispatch.log").find("[Error]")
+                    != std::string::npos);
 
             const std::string trace_log_path = tmp.path() + "/dispatch_trace.log";
             global_logger = Logger::create_file_logger(trace_log_path);
@@ -789,7 +781,7 @@ namespace
             REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
                         fake.get(), nullptr, "/redacted", "user.s", buf, payload_len, 0)
                     == 20);
-            const std::string redacted_log = read_log_file(trace_log_path);
+            const std::string redacted_log = testing::read_all_file(*tmp_os, "dispatch_trace.log");
             REQUIRE(redacted_log.find("<buffer at ") != std::string::npos);
             REQUIRE(redacted_log.find("SECRET_XATTR_PAYLOAD") == std::string::npos);
 
@@ -801,7 +793,7 @@ namespace
             REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
                         &sensitive, nullptr, "/plain", "user.s", buf, payload_len, 0)
                     == 20);
-            const std::string plain_log = read_log_file(plain_log_path);
+            const std::string plain_log = testing::read_all_file(*tmp_os, "dispatch_plain.log");
             REQUIRE(plain_log.find("SECRET_XATTR_PAYLOAD") != std::string::npos);
         }
     }
@@ -809,6 +801,7 @@ namespace
     TEST_CASE("FuseTracer::traced_call errno mapping, redaction, EEXIST suppression, and null args")
     {
         testing::TempDir tmp("securefs_tracer_");
+        auto tmp_os = tmp.os_service();
 
         SUBCASE("exception-to-errno mapping")
         {
@@ -840,7 +833,7 @@ namespace
                                                    logger.get())
                     == -EPERM);
 
-            const std::string log = read_log_file(log_path);
+            const std::string log = testing::read_all_file(*tmp_os, "errno.log");
             REQUIRE(log.find("vfs_op") == std::string::npos);
             REQUIRE(log.find("posix_op") != std::string::npos);
             REQUIRE(log.find("std_op") != std::string::npos);
@@ -875,7 +868,7 @@ namespace
                         {{"buf", trace::RedactedRawBuffer{secret, secret_len}}},
                         redacted_logger.get())
                     == 0);
-            const std::string redacted_log = read_log_file(redacted_path);
+            const std::string redacted_log = testing::read_all_file(*tmp_os, "redacted.log");
             REQUIRE(redacted_log.find("<buffer at ") != std::string::npos);
             REQUIRE(redacted_log.find(secret) == std::string::npos);
 
@@ -889,7 +882,7 @@ namespace
                                                {{"buf", trace::PlainRawBuffer{secret, secret_len}}},
                                                plain_logger.get())
                 == 0);
-            const std::string plain_log = read_log_file(plain_path);
+            const std::string plain_log = testing::read_all_file(*tmp_os, "plain.log");
             REQUIRE(plain_log.find(secret) != std::string::npos);
         }
 
@@ -905,7 +898,7 @@ namespace
                                                    {},
                                                    suppressed_logger.get())
                     == -EEXIST);
-            REQUIRE(read_log_file(suppressed_path).empty());
+            REQUIRE(testing::read_all_file(*tmp_os, "eexist_suppressed.log").empty());
 
             const std::string verbose_path = tmp.path() + "/eexist_verbose.log";
             auto verbose_logger = Logger::create_file_logger(verbose_path);
@@ -917,7 +910,7 @@ namespace
                                                    {},
                                                    verbose_logger.get())
                     == -EEXIST);
-            const std::string verbose_log = read_log_file(verbose_path);
+            const std::string verbose_log = testing::read_all_file(*tmp_os, "eexist_verbose.log");
             REQUIRE(verbose_log.find("[Error]") != std::string::npos);
             REQUIRE(verbose_log.find("exists") != std::string::npos);
         }
@@ -961,7 +954,7 @@ namespace
                         logger.get())
                     == 0);
 
-            const std::string log = read_log_file(null_path);
+            const std::string log = testing::read_all_file(*tmp_os, "null_args.log");
             REQUIRE(log.find("Function starts with arguments") != std::string::npos);
             REQUIRE(log.find("Function ends with arguments") != std::string::npos);
             REQUIRE(log.find("st_size=128") != std::string::npos);
