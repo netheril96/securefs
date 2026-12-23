@@ -23,9 +23,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -373,17 +370,10 @@ TEST_CASE("lock_enabled toggles global lock flag and restores state")
 
 namespace
 {
-std::string read_text_file(const std::string& path)
-{
-    std::ifstream ifs(std::filesystem::u8path(path), std::ios::binary);
-    REQUIRE(ifs.good());
-    return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
-}
-
 FILE* open_binary_write_file(const std::string& path)
 {
 #ifdef _WIN32
-    return _wfopen(std::filesystem::u8path(path).c_str(), L"wb");
+    return _wfopen(securefs::widen_string(path).c_str(), L"wb");
 #else
     return std::fopen(path.c_str(), "wb");
 #endif
@@ -485,7 +475,7 @@ TEST_CASE("common_platform POSIXColourSetter, recursive_traverse, temp_name, and
                                      "\033[1;31m"
                                      "\033[1;32m"
                                      "\033[1;37m";
-        CHECK(read_text_file(out_path) == expected);
+        CHECK(securefs::testing::read_all_file(*tmp.os_service(), "colours.txt") == expected);
     }
 
     SUBCASE("OSService::recursive_traverse handles empty dir and dot dir on nested directories")
@@ -615,7 +605,7 @@ TEST_CASE("Logger filtering, native handle round-trip, and throwing formatter sa
             cloned->log_v2(securefs::LoggingLevel::kLogInfo, "fn2", 6, "cloned_info");
         }
 
-        const std::string content = read_text_file(log_path);
+        const std::string content = securefs::testing::read_all_file(*tmp.os_service(), "app.log");
         CHECK(content.find("trace_msg") == std::string::npos);
         CHECK(content.find("verbose_msg") == std::string::npos);
         CHECK(content.find("info_msg") == std::string::npos);
@@ -649,7 +639,8 @@ TEST_CASE("Logger filtering, native handle round-trip, and throwing formatter sa
             ThrowingStringifyArg bad_arg;
             logger->log_v2(securefs::LoggingLevel::kLogError, "fn", 10, "val=%v", bad_arg);
         }
-        const std::string content = read_text_file(log_path);
+        const std::string content
+            = securefs::testing::read_all_file(*tmp.os_service(), "throw.log");
         CHECK(content.find("Logging itself throws exception: stringify boom") != std::string::npos);
     }
 }
@@ -929,4 +920,63 @@ TEST_CASE("StrongType construction, access, arithmetic, and comparisons")
     CHECK(a == BlockSize(2048));
     CHECK(a <= BlockSize(2048));
     CHECK(a >= BlockSize(2048));
+}
+
+TEST_CASE("TempDir isolates under cwd/tmp, cleans nested trees without following symlinks, and "
+          "read_all_file works")
+{
+    SUBCASE("rejects invalid prefixes")
+    {
+        CHECK_THROWS_AS(securefs::testing::TempDir("bad/prefix"),
+                        securefs::InvalidArgumentException);
+        CHECK_THROWS_AS(securefs::testing::TempDir("bad\\prefix"),
+                        securefs::InvalidArgumentException);
+        CHECK_THROWS_AS(securefs::testing::TempDir(std::string_view("bad\0prefix", 10)),
+                        securefs::InvalidArgumentException);
+    }
+
+    SUBCASE("creates under tmp/, reads empty and non-empty files, and removes nested trees")
+    {
+        securefs::testing::TempDir external_dir("securefs_ext_");
+        {
+            auto ext_os = external_dir.os_service();
+            auto s = ext_os->open_file_stream("keep.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+            s->write("preserved", 0, 9);
+            s->close();
+        }
+
+        std::string created_path;
+        {
+            securefs::testing::TempDir tmp("securefs_td_");
+            created_path = tmp.path();
+            CHECK(created_path.rfind("tmp/securefs_td_", 0) == 0);
+
+            auto os = tmp.os_service();
+            os->open_file_stream("empty.txt", O_RDWR | O_CREAT | O_TRUNC, 0644)->close();
+            CHECK(securefs::testing::read_all_file(*os, "empty.txt").empty());
+
+            {
+                auto f = os->open_file_stream("data.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+                f->write("hello\0world", 0, 11);
+                f->close();
+            }
+            CHECK(securefs::testing::read_all_file(*os, "data.txt")
+                  == std::string("hello\0world", 11));
+
+            os->ensure_directory("a", 0755);
+            os->ensure_directory("a/b", 0755);
+            os->open_file_stream("a/b/leaf.txt", O_RDWR | O_CREAT | O_TRUNC, 0644)->close();
+            if (!securefs::is_windows())
+            {
+                os->symlink("../../../" + external_dir.path(), "a/link_to_ext");
+                CHECK(securefs::testing::read_all_file(*os, "a/link_to_ext/keep.txt")
+                      == "preserved");
+            }
+        }
+
+        fuse_stat st{};
+        CHECK_FALSE(securefs::OSService::get_default().stat(created_path, &st));
+        CHECK(securefs::testing::read_all_file(*external_dir.os_service(), "keep.txt")
+              == "preserved");
+    }
 }
