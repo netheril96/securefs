@@ -24,15 +24,12 @@ public:
 class IdleShutdownHook final : public FuseHook
 {
 public:
-    explicit IdleShutdownHook(absl::Duration timeout,
-                              std::function<void()> on_shutdown = nullptr,
-                              std::shared_ptr<TimerClock> clock = nullptr);
+    explicit IdleShutdownHook(absl::Duration timeout, std::function<void()> on_shutdown = nullptr);
     void notify_activity() override;
 
 private:
     absl::Duration timeout_;
     const std::function<void()> on_shutdown_;
-    const std::shared_ptr<TimerClock> clock_;
     ResettableTimer timer_;
 };
 

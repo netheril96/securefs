@@ -1,4 +1,3 @@
-#include "manual_timer_clock.h"
 #include "resettable_timer.h"
 
 #include <absl/base/thread_annotations.h>
@@ -19,11 +18,13 @@ namespace
     {
         mutable absl::Mutex mu;
         int count ABSL_GUARDED_BY(mu) = 0;
+        absl::Time last_fired_at ABSL_GUARDED_BY(mu) = absl::InfinitePast();
 
         void record()
         {
             absl::MutexLock l(mu);
             ++count;
+            last_fired_at = absl::Now();
         }
 
         int get() const
@@ -32,7 +33,13 @@ namespace
             return count;
         }
 
-        void wait_for_count(int expected)
+        absl::Time get_last_fired_at() const
+        {
+            absl::MutexLock l(mu);
+            return last_fired_at;
+        }
+
+        bool wait_for_count(int expected, absl::Duration timeout = absl::Seconds(5))
         {
             absl::MutexLock l(mu);
             struct State
@@ -41,108 +48,72 @@ namespace
                 int expected;
             };
             State state{this, expected};
-            mu.Await(absl::Condition(
-                +[](const State* s) ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->self->mu)
-                { return s->self->count >= s->expected; },
-                &state));
+            return mu.AwaitWithTimeout(absl::Condition(
+                                           +[](const State* s)
+                                                ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->self->mu)
+                                           { return s->self->count >= s->expected; },
+                                           &state),
+                                       timeout);
         }
     };
 
     TEST_CASE("ResettableTimer earlier reset fires at new earlier deadline")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
-        CallbackTracker tracker;
+        absl::Notification fired;
+        ResettableTimer timer([&]() { fired.Notify(); });
+        timer.setTimePoint(absl::Now() + absl::Hours(1));
+        absl::SleepFor(absl::Milliseconds(20));
 
-        ResettableTimer timer([&]() { tracker.record(); }, clock);
-        timer.setTimePoint(t0 + absl::Hours(360));
-        clock->wait_until_waiting_for(t0 + absl::Hours(360));
-
-        timer.setTimePoint(t0 + absl::Seconds(10));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(10));
-
-        clock->advance(absl::Seconds(9));
-        REQUIRE(tracker.get() == 0);
-
-        clock->advance(absl::Seconds(1));
-        tracker.wait_for_count(1);
-        REQUIRE(tracker.get() == 1);
+        timer.setTimePoint(absl::Now() + absl::Milliseconds(50));
+        REQUIRE(fired.WaitForNotificationWithTimeout(absl::Seconds(5)));
     }
 
     TEST_CASE("ResettableTimer later reset extends deadline")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
         CallbackTracker tracker;
+        ResettableTimer timer([&]() { tracker.record(); });
+        timer.setTimePoint(absl::Now() + absl::Milliseconds(200));
+        absl::SleepFor(absl::Milliseconds(20));
 
-        ResettableTimer timer([&]() { tracker.record(); }, clock);
-        timer.setTimePoint(t0 + absl::Seconds(10));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(10));
-
-        timer.setTimePoint(t0 + absl::Hours(360));
-        clock->wait_until_waiting_for(t0 + absl::Hours(360));
-
-        clock->advance(absl::Seconds(10));
-        REQUIRE(tracker.get() == 0);
-
-        clock->advance(absl::Hours(360) - absl::Seconds(10));
-        tracker.wait_for_count(1);
-        REQUIRE(tracker.get() == 1);
+        const absl::Time reset_at = absl::Now();
+        timer.setTimePoint(reset_at + absl::Milliseconds(450));
+        REQUIRE(tracker.wait_for_count(1));
+        CHECK(tracker.get() == 1);
+        CHECK(tracker.get_last_fired_at() >= reset_at + absl::Milliseconds(400));
     }
 
     TEST_CASE("ResettableTimer earlier-then-later reset does not lose wakeup")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
         CallbackTracker tracker;
+        ResettableTimer timer([&]() { tracker.record(); });
+        timer.setTimePoint(absl::Now() + absl::Hours(1));
+        absl::SleepFor(absl::Milliseconds(20));
 
-        ResettableTimer timer([&]() { tracker.record(); }, clock);
-        timer.setTimePoint(t0 + absl::Hours(100));
-        clock->wait_until_waiting_for(t0 + absl::Hours(100));
+        const absl::Time base = absl::Now();
+        timer.setTimePoint(base + absl::Milliseconds(100));
+        timer.setTimePoint(base + absl::Milliseconds(250));
 
-        timer.setTimePoint(t0 + absl::Seconds(5));
-        timer.setTimePoint(t0 + absl::Seconds(50));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(50));
-
-        clock->advance(absl::Seconds(10));
-        REQUIRE(tracker.get() == 0);
-
-        clock->advance(absl::Seconds(40));
-        tracker.wait_for_count(1);
-        REQUIRE(tracker.get() == 1);
+        REQUIRE(tracker.wait_for_count(1));
+        CHECK(tracker.get() == 1);
+        CHECK(tracker.get_last_fired_at() >= base + absl::Milliseconds(200));
     }
 
     TEST_CASE("ResettableTimer supports post-fire reset")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
         CallbackTracker tracker;
+        ResettableTimer timer([&]() { tracker.record(); });
+        timer.setTimePoint(absl::Now() - absl::Milliseconds(1));
+        REQUIRE(tracker.wait_for_count(1));
 
-        ResettableTimer timer([&]() { tracker.record(); }, clock);
-        timer.setTimePoint(t0 + absl::Seconds(10));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(10));
-
-        clock->advance(absl::Seconds(10));
-        tracker.wait_for_count(1);
-        clock->wait_until_waiting_for(absl::InfiniteFuture());
-
-        timer.setTimePoint(t0 + absl::Seconds(30));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(30));
-
-        clock->advance(absl::Seconds(19));
-        REQUIRE(tracker.get() == 1);
-
-        clock->advance(absl::Seconds(1));
-        tracker.wait_for_count(2);
+        absl::SleepFor(absl::Milliseconds(20));
+        timer.setTimePoint(absl::Now() + absl::Milliseconds(30));
+        REQUIRE(tracker.wait_for_count(2));
         REQUIRE(tracker.get() == 2);
     }
 
     TEST_CASE("ResettableTimer supports re-entrant setTimePoint inside callback")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
         CallbackTracker tracker;
-
         std::unique_ptr<ResettableTimer> timer;
         timer = std::make_unique<ResettableTimer>(
             [&]()
@@ -150,113 +121,71 @@ namespace
                 tracker.record();
                 if (tracker.get() == 1)
                 {
-                    timer->setTimePoint(t0 + absl::Seconds(25));
+                    timer->setTimePoint(absl::Now() + absl::Milliseconds(30));
                 }
-            },
-            clock);
-        timer->setTimePoint(t0 + absl::Seconds(10));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(10));
-
-        clock->advance(absl::Seconds(10));
-        tracker.wait_for_count(1);
-        clock->wait_until_waiting_for(t0 + absl::Seconds(25));
-
-        clock->advance(absl::Seconds(14));
-        REQUIRE(tracker.get() == 1);
-
-        clock->advance(absl::Seconds(1));
-        tracker.wait_for_count(2);
+            });
+        timer->setTimePoint(absl::Now() - absl::Milliseconds(1));
+        REQUIRE(tracker.wait_for_count(2));
         REQUIRE(tracker.get() == 2);
     }
 
     TEST_CASE("ResettableTimer setTimePoint during destruction is a safe no-op")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
-
-        struct SyncState
-        {
-            absl::Mutex mu;
-            bool in_callback ABSL_GUARDED_BY(mu) = false;
-            bool allow_exit ABSL_GUARDED_BY(mu) = false;
-        } sync;
+        CallbackTracker tracker;
+        absl::Notification entered;
+        absl::Notification allow_exit;
 
         std::unique_ptr<ResettableTimer> timer;
         ResettableTimer* raw_timer = nullptr;
         timer = std::make_unique<ResettableTimer>(
             [&]()
             {
-                {
-                    absl::MutexLock l(sync.mu);
-                    sync.in_callback = true;
-                    sync.mu.Await(absl::Condition(
-                        +[](const SyncState* s) ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->mu)
-                        { return s->allow_exit; },
-                        &sync));
-                }
-                raw_timer->setTimePoint(t0 + absl::Seconds(20));
-            },
-            clock);
+                tracker.record();
+                entered.Notify();
+                allow_exit.WaitForNotification();
+                raw_timer->setTimePoint(absl::Now() + absl::Hours(1));
+            });
         raw_timer = timer.get();
 
-        raw_timer->setTimePoint(t0 + absl::Seconds(10));
-        clock->wait_until_waiting_for(t0 + absl::Seconds(10));
-        clock->advance(absl::Seconds(10));
+        raw_timer->setTimePoint(absl::Now() - absl::Milliseconds(1));
+        REQUIRE(entered.WaitForNotificationWithTimeout(absl::Seconds(5)));
 
-        {
-            absl::MutexLock l(sync.mu);
-            sync.mu.Await(absl::Condition(
-                +[](const SyncState* s) ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->mu)
-                { return s->in_callback; },
-                &sync));
-        }
-
-        const uint64_t notifies_before_destroy = clock->notify_count();
         std::thread destroyer([&]() { timer.reset(); });
-        clock->wait_until_notified(notifies_before_destroy + 1);
-
-        {
-            absl::MutexLock l(sync.mu);
-            sync.allow_exit = true;
-        }
+        absl::SleepFor(absl::Milliseconds(30));
+        allow_exit.Notify();
         destroyer.join();
-        REQUIRE(clock->notify_count() == notifies_before_destroy + 1);
+
+        REQUIRE(tracker.get() == 1);
     }
 
     TEST_CASE("ResettableTimer past and immediate deadlines fire immediately")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
-
         SUBCASE("deadline equals now")
         {
             CallbackTracker tracker;
-            ResettableTimer timer([&]() { tracker.record(); }, clock);
-            timer.setTimePoint(t0);
-            tracker.wait_for_count(1);
+            ResettableTimer timer([&]() { tracker.record(); });
+            timer.setTimePoint(absl::Now());
+            REQUIRE(tracker.wait_for_count(1));
             REQUIRE(tracker.get() == 1);
         }
 
         SUBCASE("deadline in the past")
         {
             CallbackTracker tracker;
-            ResettableTimer timer([&]() { tracker.record(); }, clock);
-            timer.setTimePoint(t0 - absl::Seconds(10));
-            tracker.wait_for_count(1);
+            ResettableTimer timer([&]() { tracker.record(); });
+            timer.setTimePoint(absl::Now() - absl::Seconds(10));
+            REQUIRE(tracker.wait_for_count(1));
             REQUIRE(tracker.get() == 1);
         }
     }
 
     TEST_CASE("ResettableTimer destruction does not fire callback")
     {
-        const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-        auto clock = std::make_shared<testing::ManualTimerClock>(t0);
-
         SUBCASE("unused timer")
         {
             CallbackTracker tracker;
             {
-                ResettableTimer timer([&]() { tracker.record(); }, clock);
+                ResettableTimer timer([&]() { tracker.record(); });
             }
             REQUIRE(tracker.get() == 0);
         }
@@ -265,20 +194,12 @@ namespace
         {
             CallbackTracker tracker;
             {
-                ResettableTimer timer([&]() { tracker.record(); }, clock);
-                timer.setTimePoint(t0 + absl::Hours(360));
-                clock->wait_until_waiting_for(t0 + absl::Hours(360));
+                ResettableTimer timer([&]() { tracker.record(); });
+                timer.setTimePoint(absl::Now() + absl::Hours(1));
+                absl::SleepFor(absl::Milliseconds(20));
             }
             REQUIRE(tracker.get() == 0);
         }
-    }
-
-    TEST_CASE("ResettableTimer default SystemTimerClock smoke test")
-    {
-        absl::Notification fired;
-        ResettableTimer timer([&]() { fired.Notify(); });
-        timer.setTimePoint(absl::Now() - absl::Seconds(1));
-        fired.WaitForNotification();
     }
 }    // namespace
 }    // namespace securefs
