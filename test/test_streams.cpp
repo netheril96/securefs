@@ -5,6 +5,7 @@
 #include "exceptions.h"
 #include "lite_stream.h"
 #include "logger.h"
+#include "memory_streams.h"
 #include "myutils.h"
 #include "platform.h"
 #include "streams.h"
@@ -19,59 +20,11 @@
 
 using securefs::OSService;
 
-namespace securefs
-{
-namespace
-{
-    class MemoryStream : public StreamBase
-    {
-    private:
-        std::vector<unsigned char> m_buffer;
-
-    public:
-        explicit MemoryStream() { m_buffer.reserve(1u << 20); }
-
-        length_type read(void* output, offset_type offset, length_type length) override
-        {
-            if (offset >= m_buffer.size() || length <= 0)
-            {
-                return 0;
-            }
-            auto read_sz = std::min<length_type>(length, m_buffer.size() - offset);
-            memcpy(output, m_buffer.data() + offset, read_sz);
-            return read_sz;
-        }
-
-        void write(const void* input, offset_type offset, length_type length) override
-        {
-            if (length <= 0)
-            {
-                return;
-            }
-            if (offset + length > m_buffer.size())
-            {
-                m_buffer.resize(offset + length);
-            }
-            memcpy(m_buffer.data() + offset, input, length);
-        }
-
-        length_type size() const override { return m_buffer.size(); }
-
-        void flush() override {}
-
-        void resize(length_type size) override { m_buffer.resize(size); }
-        bool is_sparse() const noexcept override { return true; }
-
-        void flip_byte(offset_type offset, byte mask = 0x01) { m_buffer.at(offset) ^= mask; }
-    };
-}    // namespace
-}    // namespace securefs
-
 static void test(securefs::StreamBase& stream, unsigned times)
 {
     std::string_view stream_type_name = typeid(stream).name();
     CAPTURE(stream_type_name);
-    securefs::MemoryStream memory_stream;
+    securefs::testing::MemoryStream memory_stream;
     stream.resize(0);
 
     std::vector<byte> data(4096 * 5);
@@ -269,20 +222,20 @@ TEST_CASE("Test streams")
         test(*posix_stream, 4000);
     }
     {
-        auto hmac_stream
-            = securefs::make_stream_hmac(key, id, std::make_shared<securefs::MemoryStream>(), true);
+        auto hmac_stream = securefs::make_stream_hmac(
+            key, id, std::make_shared<securefs::testing::MemoryStream>(), true);
         test(*hmac_stream, 5000);
     }
     {
-        auto aes_gcm_stream
-            = securefs::make_cryptstream_aes_gcm(std::make_shared<securefs::MemoryStream>(),
-                                                 std::make_shared<securefs::MemoryStream>(),
-                                                 key,
-                                                 key,
-                                                 id,
-                                                 true,
-                                                 4096,
-                                                 12);
+        auto aes_gcm_stream = securefs::make_cryptstream_aes_gcm(
+            std::make_shared<securefs::testing::MemoryStream>(),
+            std::make_shared<securefs::testing::MemoryStream>(),
+            key,
+            key,
+            id,
+            true,
+            4096,
+            12);
         std::vector<byte> header(aes_gcm_stream.second->max_header_length() - 1, 5);
         aes_gcm_stream.second->write_header(header.data(), header.size());
         test(*aes_gcm_stream.first, 1000);
@@ -296,7 +249,7 @@ TEST_CASE("Test streams")
         test(dbs, 3001);
     }
     {
-        securefs::PaddedStream ps(std::make_shared<securefs::MemoryStream>(), 16);
+        securefs::PaddedStream ps(std::make_shared<securefs::testing::MemoryStream>(), 16);
         test(ps, 1000);
     }
     CryptoPP::ECB_Mode<CryptoPP::AES>::Encryption padding_aes(key.data(), key.size());
@@ -306,7 +259,7 @@ TEST_CASE("Test streams")
         CAPTURE(iv_size);
         CAPTURE(padding_size);
 
-        auto memory_stream = std::make_shared<securefs::MemoryStream>();
+        auto memory_stream = std::make_shared<securefs::testing::MemoryStream>();
         {
             securefs::lite::AESGCMCryptStream lite_stream(
                 memory_stream, key, block_size, iv_size, true, padding_size, &padding_aes);
@@ -358,12 +311,12 @@ TEST_CASE("AESGCMCryptStream header AEAD verification and check=false")
     constexpr unsigned kHeaderSize = 32;
     constexpr securefs::offset_type kHmacPrefixSize = 32;
 
-    auto make_populated = [&](std::shared_ptr<securefs::MemoryStream>& data_mem,
-                              std::shared_ptr<securefs::MemoryStream>& meta_mem,
+    auto make_populated = [&](std::shared_ptr<securefs::testing::MemoryStream>& data_mem,
+                              std::shared_ptr<securefs::testing::MemoryStream>& meta_mem,
                               bool check)
     {
-        data_mem = std::make_shared<securefs::MemoryStream>();
-        meta_mem = std::make_shared<securefs::MemoryStream>();
+        data_mem = std::make_shared<securefs::testing::MemoryStream>();
+        meta_mem = std::make_shared<securefs::testing::MemoryStream>();
         auto pair = securefs::make_cryptstream_aes_gcm(
             data_mem, meta_mem, data_key, meta_key, id, check, kBlockSize, kIvSize, kHeaderSize);
         std::array<byte, kHeaderSize> header{};
@@ -384,8 +337,8 @@ TEST_CASE("AESGCMCryptStream header AEAD verification and check=false")
     for (auto tamper_off : tamper_offsets)
     {
         CAPTURE(tamper_off);
-        std::shared_ptr<securefs::MemoryStream> data_mem;
-        std::shared_ptr<securefs::MemoryStream> meta_mem;
+        std::shared_ptr<securefs::testing::MemoryStream> data_mem;
+        std::shared_ptr<securefs::testing::MemoryStream> meta_mem;
 
         auto checked_pair = make_populated(data_mem, meta_mem, true);
         meta_mem->flip_byte(tamper_off);
@@ -404,8 +357,8 @@ TEST_CASE("AESGCMCryptStream header AEAD verification and check=false")
 
     // Truncated header field still throws CorruptedMetaDataException
     {
-        std::shared_ptr<securefs::MemoryStream> data_mem;
-        std::shared_ptr<securefs::MemoryStream> meta_mem;
+        std::shared_ptr<securefs::testing::MemoryStream> data_mem;
+        std::shared_ptr<securefs::testing::MemoryStream> meta_mem;
         auto pair = make_populated(data_mem, meta_mem, true);
         meta_mem->resize(kHmacPrefixSize + kIvSize + 16 + kHeaderSize - 1);
         std::array<byte, kHeaderSize> out{};
@@ -432,7 +385,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
     {
         auto make_raw = [&]()
         {
-            auto mem = std::make_shared<securefs::MemoryStream>();
+            auto mem = std::make_shared<securefs::testing::MemoryStream>();
             auto hs = securefs::make_stream_hmac(data_key, id, mem, true);
             hs->write(payload.data(), 0, payload.size());
             hs->flush();
@@ -491,11 +444,11 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
         constexpr securefs::offset_type kHmacPrefix = 32;
         constexpr securefs::offset_type kEncHeaderSize = kHeaderSize + kIvSize + 16;
 
-        auto make_populated = [&](std::shared_ptr<securefs::MemoryStream>& data_mem,
-                                  std::shared_ptr<securefs::MemoryStream>& meta_mem)
+        auto make_populated = [&](std::shared_ptr<securefs::testing::MemoryStream>& data_mem,
+                                  std::shared_ptr<securefs::testing::MemoryStream>& meta_mem)
         {
-            data_mem = std::make_shared<securefs::MemoryStream>();
-            meta_mem = std::make_shared<securefs::MemoryStream>();
+            data_mem = std::make_shared<securefs::testing::MemoryStream>();
+            meta_mem = std::make_shared<securefs::testing::MemoryStream>();
             auto pair = securefs::make_cryptstream_aes_gcm(
                 data_mem, meta_mem, data_key, meta_key, id, true, kBlockSize, kIvSize, kHeaderSize);
             pair.first->write(payload.data(), 0, payload.size());
@@ -505,7 +458,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Tamper data ciphertext byte
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             make_populated(data_mem, meta_mem);
             data_mem->flip_byte(0);
 
@@ -529,7 +482,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Tamper meta block IV byte (while stream open, bypassing HMACStream ctor)
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             auto open_pair = make_populated(data_mem, meta_mem);
             meta_mem->flip_byte(kHmacPrefix + kEncHeaderSize);
             std::array<byte, 40> out{};
@@ -550,7 +503,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Tamper meta block MAC byte
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             auto open_pair = make_populated(data_mem, meta_mem);
             meta_mem->flip_byte(kHmacPrefix + kEncHeaderSize + kIvSize);
             std::array<byte, 40> out{};
@@ -571,7 +524,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Wrong data key
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             make_populated(data_mem, meta_mem);
             auto wrong_data_key = data_key;
             wrong_data_key.data()[0] ^= 0x01;
@@ -603,7 +556,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Wrong id (rejected by HMACStream metadata check in ctor when check == true)
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             make_populated(data_mem, meta_mem);
             auto wrong_id = id;
             wrong_id.data()[0] ^= 0x01;
@@ -634,7 +587,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Truncate meta_mem mid-block-meta (meta_read_len % get_meta_size() != 0)
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             auto open_pair = make_populated(data_mem, meta_mem);
             meta_mem->resize(kHmacPrefix + kEncHeaderSize + kIvSize);
             std::array<byte, 40> out{};
@@ -644,7 +597,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         // Truncate data_mem mid-block while meta_mem retains full block MAC
         {
-            std::shared_ptr<securefs::MemoryStream> data_mem, meta_mem;
+            std::shared_ptr<securefs::testing::MemoryStream> data_mem, meta_mem;
             make_populated(data_mem, meta_mem);
             data_mem->resize(20);
 
@@ -675,7 +628,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
 
         auto make_populated = [&]()
         {
-            auto mem = std::make_shared<securefs::MemoryStream>();
+            auto mem = std::make_shared<securefs::testing::MemoryStream>();
             securefs::lite::AESGCMCryptStream stream(mem, data_key, kBlockSize, kIvSize, true);
             stream.write(payload.data(), 0, payload.size());
             stream.flush();
@@ -790,7 +743,7 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
     for (unsigned max_padding : {0u, 32u})
     {
         CAPTURE(max_padding);
-        auto mem = std::make_shared<securefs::MemoryStream>();
+        auto mem = std::make_shared<securefs::testing::MemoryStream>();
         auto* pad_ptr = max_padding > 0 ? &padding_aes : nullptr;
         securefs::lite::AESGCMCryptStream stream(
             mem, key, kBlockSize, kIvSize, true, max_padding, pad_ptr);
@@ -814,7 +767,7 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
 
     // Constructor validation
     {
-        auto mem = std::make_shared<securefs::MemoryStream>();
+        auto mem = std::make_shared<securefs::testing::MemoryStream>();
         CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(nullptr, key, kBlockSize, kIvSize, true),
                         securefs::InvalidArgumentException);
         CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, 11, true),
@@ -826,7 +779,7 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
 
         // max_padding_size > 0 with padding_aes == nullptr disables padding (0 padding bytes)
         {
-            auto no_pad_mem = std::make_shared<securefs::MemoryStream>();
+            auto no_pad_mem = std::make_shared<securefs::testing::MemoryStream>();
             securefs::lite::AESGCMCryptStream no_pad_stream(
                 no_pad_mem, key, kBlockSize, kIvSize, true, 32, nullptr);
             CHECK(no_pad_stream.get_padding_size() == 0);
@@ -890,7 +843,7 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
         // AESGCMCryptStream: max_block_number = 1 << 30
         {
             auto data_mem = std::make_shared<HugeFakeStream>();
-            auto meta_mem = std::make_shared<securefs::MemoryStream>();
+            auto meta_mem = std::make_shared<securefs::testing::MemoryStream>();
             auto pair = securefs::make_cryptstream_aes_gcm(
                 data_mem, meta_mem, key, key, securefs::id_type{}, true, 32, 12);
             data_mem->fake_size = ((1ULL << 30) + 2) * 32;
