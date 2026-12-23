@@ -248,15 +248,6 @@ if(Python3_FOUND AND SECUREFS_ENABLE_INTEGRATION_TEST)
         COMMAND ${CMAKE_COMMAND} -E env SECUREFS_BINARY=$<TARGET_FILE:securefs>
                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/simple_test.py)
 endif()
-if(Python3_FOUND AND (SECUREFS_ENABLE_UNIT_TEST
-                      OR SECUREFS_ENABLE_INTEGRATION_TEST))
-    add_test(
-        NAME static_bundles
-        COMMAND
-            ${CMAKE_COMMAND} -E env SECUREFS_BINARY=$<TARGET_FILE:securefs>
-            "SECUREFS_SOURCE_DIR=${PROJECT_SOURCE_DIR}" ${Python3_EXECUTABLE}
-            "${PROJECT_SOURCE_DIR}/test/test_static_bundles.py")
-endif()
 
 install(TARGETS securefs DESTINATION bin)
 

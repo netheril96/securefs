@@ -100,7 +100,7 @@ jobs:
           sign-commits: true
           branch: create-pull-request/auto-update-usage
 
-  # Compile and run unit tests (including Windows-specific test_win.cpp) + static_bundles.
+  # Compile and run unit tests (including Windows-specific test_win.cpp).
   build-windows-clang-cl:
     runs-on: windows-latest
     timeout-minutes: 75
