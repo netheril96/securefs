@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 # coding: utf-8
+import atexit
 import ctypes
 import faulthandler
 import json
@@ -122,6 +123,105 @@ class PidFileWaitable:
             time.sleep(polling_interval)
 
 
+# Never use the system temp directory (TMPDIR / /tmp), which is typically
+# tmpfs and hides real disk filesystem behavior. Isolate every test in its
+# own unique subdirectory under <cwd>/tmp instead.
+TEST_TEMP_BASE_DIR = os.path.abspath("tmp")
+
+
+def _ensure_temp_base_dir() -> str:
+    os.makedirs(TEST_TEMP_BASE_DIR, exist_ok=True)
+    return TEST_TEMP_BASE_DIR
+
+
+def _cleanup_empty_temp_base_dir() -> None:
+    try:
+        os.rmdir(TEST_TEMP_BASE_DIR)
+    except OSError:
+        pass
+
+
+atexit.register(_cleanup_empty_temp_base_dir)
+
+
+def make_temp_dir(prefix: str) -> tempfile.TemporaryDirectory:
+    for _ in range(8):
+        try:
+            return tempfile.TemporaryDirectory(
+                prefix=prefix, dir=_ensure_temp_base_dir()
+            )
+        except FileNotFoundError:
+            # A concurrent process's atexit handler may have removed an empty
+            # TEST_TEMP_BASE_DIR between makedirs() and TemporaryDirectory().
+            continue
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=_ensure_temp_base_dir())
+
+
+def _create_pid_file() -> str:
+    for _ in range(8):
+        try:
+            pid_fd, pid_file = tempfile.mkstemp(
+                prefix="pidfile", suffix=".pid", dir=_ensure_temp_base_dir()
+            )
+            os.close(pid_fd)
+            return pid_file
+        except FileNotFoundError:
+            continue
+    pid_fd, pid_file = tempfile.mkstemp(
+        prefix="pidfile", suffix=".pid", dir=_ensure_temp_base_dir()
+    )
+    os.close(pid_fd)
+    return pid_file
+
+
+def _remove_file_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _terminate_process(p: subprocess.Popen, timeout: float = 5.0) -> None:
+    if p.poll() is not None:
+        return
+    try:
+        p.terminate()
+    except ProcessLookupError:
+        p.wait()
+        return
+    try:
+        p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+
+def _cleanup_failed_mount(
+    p: Optional[subprocess.Popen],
+    mount_point: str,
+    background: bool,
+    pid_file: Optional[str],
+) -> None:
+    if background:
+        if p is not None:
+            _terminate_process(p)
+        if pid_file is not None:
+            _remove_file_if_exists(pid_file)
+        return
+    if p is None:
+        return
+    if p.poll() is None:
+        try:
+            securefs_unmount(p=p, mount_point=mount_point)
+        except Exception:
+            logging.exception("Cleanup unmount failed during mount error")
+    else:
+        p.wait()
+
+
 def securefs_mount(
     data_dir: str,
     mount_point: str,
@@ -132,7 +232,7 @@ def securefs_mount(
     background: bool = False,
 ) -> Waitable:
     env = os.environ.copy()
-    pid_file = None
+    pid_file: Optional[str] = None
     command = [
         SECUREFS_BINARY,
         "mount",
@@ -143,8 +243,7 @@ def securefs_mount(
     ]
     if background:
         command.append("-b")
-        pid_fd, pid_file = tempfile.mkstemp(prefix="pidfile", suffix=".pid")
-        os.close(pid_fd)
+        pid_file = _create_pid_file()
         env["SECUREFS_PID_FILE"] = pid_file
     if password:
         command.append("--pass")
@@ -160,14 +259,11 @@ def securefs_mount(
     logging.info("Start mounting, command:\n%s", " ".join(command))
     p: Optional[subprocess.Popen] = None
     try:
-        p = subprocess.Popen(
-            command,
-            env=env,
-        )
+        p = subprocess.Popen(command, env=env)
         if background:
             if p.wait(timeout=10):
                 raise subprocess.CalledProcessError(p.returncode, p.args)
-            assert pid_file
+            assert pid_file is not None
             return PidFileWaitable(pid_file_name=pid_file)
 
         for _ in range(600):
@@ -182,27 +278,7 @@ def securefs_mount(
 
         raise TimeoutError(f"Failed to mount {repr(mount_point)} after many attempts")
     except BaseException:
-        if background:
-            if p is not None and p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
-            if pid_file is not None:
-                try:
-                    os.remove(pid_file)
-                except FileNotFoundError:
-                    pass
-        elif p is not None:
-            if p.poll() is None:
-                try:
-                    securefs_unmount(p=p, mount_point=mount_point)
-                except Exception:
-                    logging.exception("Cleanup unmount failed during mount error")
-            else:
-                p.wait()
+        _cleanup_failed_mount(p, mount_point, background, pid_file)
         raise
 
 
@@ -217,21 +293,13 @@ def securefs_unmount(p: Waitable, mount_point: str):
         p.wait(timeout=5)
     except BaseException as exc:
         if isinstance(p, subprocess.Popen):
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
+            _terminate_process(p)
         if unmount_err is None:
             raise
         raise unmount_err from exc
     finally:
         if isinstance(p, PidFileWaitable):
-            try:
-                os.remove(p.pid_file_name)
-            except FileNotFoundError:
-                pass
+            _remove_file_if_exists(p.pid_file_name)
     if unmount_err is not None:
         raise unmount_err
     if isinstance(p, subprocess.Popen) and p.returncode:
@@ -259,10 +327,7 @@ def securefs_create(
     uninorm: Sensitivity = Sensitivity.SENSITIVE,
 ):
     if config_destination:
-        try:
-            os.remove(config_destination)
-        except FileNotFoundError:
-            pass
+        _remove_file_if_exists(config_destination)
     command = [
         SECUREFS_BINARY,
         "create",
@@ -357,11 +422,15 @@ def securefs_chpass(
 
 
 def get_data_dir(fmt: RepoFormat, parent_dir: Optional[str] = None):
-    return tempfile.mkdtemp(prefix=f"securefs.{fmt}.data🔐", dir=parent_dir)
+    return tempfile.mkdtemp(
+        prefix=f"securefs.{fmt}.data🔐", dir=parent_dir or _ensure_temp_base_dir()
+    )
 
 
 def get_mount_point(parent_dir: Optional[str] = None):
-    result = tempfile.mkdtemp(prefix="securefs.mount🔓", dir=parent_dir)
+    result = tempfile.mkdtemp(
+        prefix="securefs.mount🔓", dir=parent_dir or _ensure_temp_base_dir()
+    )
     os.rmdir(result)
     return result
 
@@ -517,7 +586,7 @@ def make_test_case(
 
         @classmethod
         def setUpClass(cls):
-            cls.temp_dir = tempfile.TemporaryDirectory(prefix=f"securefs.{fmt.name}.")
+            cls.temp_dir = make_temp_dir(prefix=f"securefs.{fmt.name}.")
             cls.addClassCleanup(cls.temp_dir.cleanup)
             cls.data_dir = get_data_dir(fmt, cls.temp_dir.name)
             cls.mount_point = get_mount_point(cls.temp_dir.name)
@@ -962,6 +1031,12 @@ def make_test_case(
     return SimpleSecureFSTestBase
 
 
+# Checked-in reference repositories used by regression and migration tests.
+# Ideally securefs would work against a read-only underlying directory when no
+# writes occur, but it currently requires a mutable directory (e.g., creating
+# `.securefs.lock` in full format and mutating files in place during
+# `migrate-long-name`), so each test copies its fixture into a per-test temp
+# directory under TEST_TEMP_BASE_DIR.
 REFERENCE_SOURCE_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "reference"
 )
@@ -1010,7 +1085,7 @@ def make_regression_test(version: int, pbkdf: str, mode: SecretInputMode, padded
         """
 
         def test_regression(self):
-            with tempfile.TemporaryDirectory(prefix="securefs_reg_") as tmp_root:
+            with make_temp_dir(prefix="securefs_reg_") as tmp_root:
                 mount_point = get_mount_point(tmp_root)
                 if padded:
                     data_dir_name = f"{version}-padded"
@@ -1065,7 +1140,7 @@ def make_new_regression_test(
         """
 
         def test_regression(self):
-            with tempfile.TemporaryDirectory(prefix="securefs_new_reg_") as tmp_root:
+            with make_temp_dir(prefix="securefs_new_reg_") as tmp_root:
                 mount_point = get_mount_point(tmp_root)
                 if repo_format == RepoFormat.LITE:
                     data_dir_name = "new-lite"
@@ -1115,7 +1190,7 @@ def _run_migrate_long_name_test(
     extra_migrate_args: Sequence[str] = (),
 ) -> None:
     """Runs migrate-long-name on a reference repo copy and verifies mount/long-name ops."""
-    with tempfile.TemporaryDirectory(prefix="securefs_mig_") as tmp_root:
+    with make_temp_dir(prefix="securefs_mig_") as tmp_root:
         mount_point = get_mount_point(tmp_root)
         local_data_dir = os.path.join(tmp_root, ref_dir_name)
         shutil.copytree(
@@ -1183,7 +1258,7 @@ class NewLiteMigrateLongNameTestCase(unittest.TestCase):
 
 class PlainTextNamesRegressionTestCase(unittest.TestCase):
     def test_regression(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_ptn_") as tmp_root:
+        with make_temp_dir(prefix="securefs_ptn_") as tmp_root:
             mount_point = get_mount_point(tmp_root)
             local_data_dir = os.path.join(tmp_root, "4-plain-text-names")
             shutil.copytree(
@@ -1213,7 +1288,7 @@ class PlainTextNamesRegressionTestCase(unittest.TestCase):
 
 class RepoLockerTestCase(unittest.TestCase):
     def test_locked(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_locker_") as tmp_root:
+        with make_temp_dir(prefix="securefs_locker_") as tmp_root:
             data_dir = get_data_dir(fmt=RepoFormat.FULL, parent_dir=tmp_root)
             securefs_create(data_dir=data_dir, fmt=RepoFormat.FULL, password="123")
             mount_point = get_mount_point(tmp_root)
@@ -1225,7 +1300,7 @@ class RepoLockerTestCase(unittest.TestCase):
                 )
 
     def test_locker_died(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_locker_") as tmp_root:
+        with make_temp_dir(prefix="securefs_locker_") as tmp_root:
             data_dir: str = get_data_dir(fmt=RepoFormat.FULL, parent_dir=tmp_root)
             securefs_create(data_dir=data_dir, fmt=RepoFormat.FULL, password="123")
             mount_point = get_mount_point(tmp_root)
@@ -1262,7 +1337,7 @@ def list_dir_recursive(dirname: str, relpath=False) -> Set[str]:
 
 def generate_keyfile(parent_dir: Optional[str] = None):
     with tempfile.NamedTemporaryFile(
-        dir=parent_dir, mode="wb", delete=False, prefix="key"
+        dir=parent_dir or _ensure_temp_base_dir(), mode="wb", delete=False, prefix="key"
     ) as f:
         f.write(os.urandom(9))
         return f.name
@@ -1338,7 +1413,7 @@ def make_chpass_test(
 ):
     class ChpassTestBase(unittest.TestCase):
         def test_chpass(self):
-            with tempfile.TemporaryDirectory(prefix="securefs_chpass_") as tmp_root:
+            with make_temp_dir(prefix="securefs_chpass_") as tmp_root:
                 old_keyfile = generate_keyfile(tmp_root) if use_old_keyfile else None
                 new_keyfile = generate_keyfile(tmp_root) if use_new_keyfile else None
                 data_dir = get_data_dir(fmt, tmp_root)
@@ -1389,7 +1464,7 @@ def make_chpass_test(
 
 class ChpassWrongPasswordTestCase(unittest.TestCase):
     def test_wrong_old_password_rejected(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_chpass_neg_") as tmp_root:
+        with make_temp_dir(prefix="securefs_chpass_neg_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
             mount_point = get_mount_point(tmp_root)
             securefs_create(
@@ -1465,7 +1540,7 @@ class CLIContractTestCase(unittest.TestCase):
         self.assertIn("## create", res.stdout)
 
     def test_info_masked_and_unmask(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_cli_info_") as tmp_root:
+        with make_temp_dir(prefix="securefs_cli_info_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.FULL, tmp_root)
             securefs_create(
                 data_dir=data_dir,
@@ -1496,7 +1571,7 @@ class CLIContractTestCase(unittest.TestCase):
             self.assertNotEqual(masked.stdout, unmasked.stdout)
 
     def test_ismount_and_unmount_error(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_cli_ismount_") as tmp_root:
+        with make_temp_dir(prefix="securefs_cli_ismount_") as tmp_root:
             nonexistent_dir = os.path.join(tmp_root, "nonexistent")
             unmount_missing = subprocess.run(
                 [SECUREFS_BINARY, "unmount", nonexistent_dir],
@@ -1547,7 +1622,7 @@ class CLIContractTestCase(unittest.TestCase):
         )
         self.assertEqual(bogus_cmd.returncode, 1)
 
-        with tempfile.TemporaryDirectory(prefix="securefs_cli_flags_") as tmp_root:
+        with make_temp_dir(prefix="securefs_cli_flags_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
             mount_point = get_mount_point(tmp_root)
             bad_norm = subprocess.run(
@@ -1581,7 +1656,7 @@ class CLIContractTestCase(unittest.TestCase):
             self.assertEqual(bad_ino.returncode, 5)
 
     def test_piped_stdin_create_and_mount(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_cli_stdin_") as tmp_root:
+        with make_temp_dir(prefix="securefs_cli_stdin_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
             mount_point = get_mount_point(tmp_root)
             create_res = subprocess.run(
@@ -1664,7 +1739,7 @@ class CLIContractTestCase(unittest.TestCase):
                     securefs_unmount(bad_p, mount_point)
 
     def test_max_idle_seconds_auto_unmount(self):
-        with tempfile.TemporaryDirectory(prefix="securefs_cli_idle_") as tmp_root:
+        with make_temp_dir(prefix="securefs_cli_idle_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
             mount_point = get_mount_point(tmp_root)
             securefs_create(data_dir=data_dir, fmt=RepoFormat.LITE, password="abc")
@@ -1715,7 +1790,7 @@ class SpacesInPathTestCase(unittest.TestCase):
     def test_spaces_in_paths(self):
         for fmt in (RepoFormat.LITE, RepoFormat.FULL):
             with self.subTest(fmt=fmt):
-                with tempfile.TemporaryDirectory(
+                with make_temp_dir(
                     prefix="securefs spaces root "
                 ) as tmp_root:
                     data_dir = os.path.join(tmp_root, f"my data dir {fmt.name}")
@@ -1799,7 +1874,7 @@ def randomly_act_on_file(
 def make_concurrency_test(fmt: RepoFormat):
     class ConcurrencyTestBase(unittest.TestCase):
         def test_concurrent_access(self):
-            with tempfile.TemporaryDirectory(prefix="securefs_conc_") as tmp_root:
+            with make_temp_dir(prefix="securefs_conc_") as tmp_root:
                 data_dir = get_data_dir(fmt, tmp_root)
                 mount_point = get_mount_point(tmp_root)
                 base_seed = os.environ.get("SECUREFS_TEST_SEED") or os.urandom(16).hex()
