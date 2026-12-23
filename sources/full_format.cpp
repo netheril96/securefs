@@ -246,17 +246,19 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
         }
     }
 
+    // remove_entry() itself is atomic, but libfuse's high-level fuse_lib_rmdir does not pre-check
+    // emptiness (preceding getattr calls are only kernel FUSE_LOOKUP). Removing the entry before
+    // verifying type == Directory and fp->empty() would permanently orphan non-empty subtrees or
+    // regular files on error. DoubleFileLockGuard locks both objects in canonical address order to
+    // avoid deadlock while keeping the re-check, empty check, remove_entry, and unlink atomic.
     auto fp = ft_->open_as(id, type);
     DoubleFileLockGuard lg(*dirholder, *fp);
     id_type id2;
     int type2;
-    if (!dirholder->cast_as<Directory>()->get_entry(last_component, id2, type2))
+    if (!dirholder->cast_as<Directory>()->get_entry(last_component, id2, type2) || id2 != id
+        || type2 != type)
     {
         return -ENOENT;
-    }
-    if (id2 != id || type2 != type)
-    {
-        return -EBUSY;
     }
     if (!fp->cast_as<Directory>()->empty())
     {
@@ -526,6 +528,9 @@ int FuseHighLevelOps::vgetpath(
     return copy_and_return(result);
 };
 
+// Shared by generic_open() and open_all() to handle two absl::StrSplit(..., SkipEmpty) edge cases:
+// empty symlink targets (which would otherwise resolve to `parent` instead of ENOENT) and
+// leading-'/' absolute targets (which SkipEmpty strips and must restart from kRootId).
 std::optional<FilePtrHolder> FuseHighLevelOps::resolve_symlink(id_type parent_id,
                                                                FilePtrHolder parent,
                                                                std::string_view target,

@@ -682,6 +682,9 @@ namespace
                     continue;
                 try
                 {
+                    // Returning false skips foreign/undecryptable physical entries (InvalidNameTag)
+                    // and missing/corrupt .long_names.db lookups instead of returning true with a
+                    // stale *name or throwing std::bad_variant_access.
                     bool ok = std::visit(
                         Overload{[&](std::string&& decoded)
                                  {
@@ -773,6 +776,29 @@ namespace
             throwVFSException(ENOTDIR);
         }
         return fp;
+    }
+
+    // Returns true iff `enc_path` contains `.long_names.db` and no other non-dot entries.
+    // The traverser is closed on return so open handles do not block deletion on Windows.
+    bool has_only_long_name_table(const OSService& root, const std::string& enc_path)
+    {
+        bool found_table = false;
+        auto traverser = root.create_traverser(enc_path);
+        std::string entry_name;
+        while (traverser->next(&entry_name, nullptr))
+        {
+            if (entry_name == "." || entry_name == "..")
+            {
+                continue;
+            }
+            if (entry_name == kLongNameTableFileName)
+            {
+                found_table = true;
+                continue;
+            }
+            return false;
+        }
+        return found_table;
     }
 }    // namespace
 
@@ -987,44 +1013,35 @@ int FuseHighLevelOps::vmkdir(const char* path, fuse_mode_t mode, const fuse_cont
 }
 int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
 {
-    process_possible_long_name(path,
-                               LongNameComponentAction::kDelete,
-                               [&](std::string&& enc_path)
-                               {
-                                   fuse_stat st{};
-                                   if (!root_->stat(enc_path, &st))
-                                   {
-                                       throwVFSException(ENOENT);
-                                   }
-                                   if ((st.st_mode & S_IFMT) != S_IFDIR)
-                                   {
-                                       throwVFSException(ENOTDIR);
-                                   }
-                                   bool has_long_name_table = false;
-                                   {
-                                       auto traverser = root_->create_traverser(enc_path);
-                                       std::string entry_name;
-                                       while (traverser->next(&entry_name, nullptr))
-                                       {
-                                           if (entry_name == "." || entry_name == "..")
-                                           {
-                                               continue;
-                                           }
-                                           if (entry_name == kLongNameTableFileName)
-                                           {
-                                               has_long_name_table = true;
-                                               continue;
-                                           }
-                                           throwVFSException(ENOTEMPTY);
-                                       }
-                                   }
-                                   if (has_long_name_table)
-                                   {
-                                       root_->remove_file_nothrow(
-                                           absl::StrCat(enc_path, "/", kLongNameTableFileName));
-                                   }
-                                   root_->remove_directory(enc_path);
-                               });
+    process_possible_long_name(
+        path,
+        LongNameComponentAction::kDelete,
+        [&](std::string&& enc_path)
+        {
+            try
+            {
+                root_->remove_directory(enc_path);
+                return;
+            }
+            catch (const ExceptionBase& e)
+            {
+                if (e.error_number() != ENOTEMPTY && e.error_number() != EEXIST)
+                {
+                    throw;
+                }
+            }
+            // libfuse's high-level API (fuse_lib_rmdir) does not check emptiness before calling
+            // rmdir (unlike WinFsp's CanDelete). Only delete .long_names.db when long-name mode is
+            // active (!is_no_op()) and .long_names.db is the sole remaining entry, so a failed
+            // rmdir on a non-empty dir cannot destroy its long-name mappings or a user file in
+            // plain-text mode.
+            if (name_trans_->is_no_op() || !has_only_long_name_table(*root_, enc_path))
+            {
+                throwVFSException(ENOTEMPTY);
+            }
+            root_->remove_file_nothrow(absl::StrCat(enc_path, "/", kLongNameTableFileName));
+            root_->remove_directory(enc_path);
+        });
     return 0;
 }
 int FuseHighLevelOps::vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx)
@@ -1066,29 +1083,26 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
     }
 
     auto enc_path = name_trans_->encrypt_full_path(path, nullptr);
-    fuse_stat st{};
-    if (!root_->stat(enc_path, &st))
+    // Call readlink directly without a pre-stat(): non-symlinks and missing paths fail inside
+    // OSService::readlink() (EINVAL / ENOENT), avoiding an extra syscall and stat() pitfalls on
+    // dangling symlinks or huge regular files.
+    constexpr size_t kMaxLinkSize = 65536;
+    std::string buffer(4096, '\0');
+    ssize_t rc = 0;
+    while (true)
     {
-        return -ENOENT;
-    }
-    if ((st.st_mode & S_IFMT) != S_IFLNK)
-    {
-        return -EINVAL;
+        rc = root_->readlink(enc_path, buffer.data(), buffer.size());
+        if (static_cast<size_t>(rc) < buffer.size() || buffer.size() >= kMaxLinkSize)
+        {
+            break;
+        }
+        buffer.resize(std::min(buffer.size() * 2, kMaxLinkSize));
     }
 
-    std::string buffer(std::max<size_t>(st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0, 256),
-                       '\0');
-    ssize_t rc = root_->readlink(enc_path, buffer.data(), buffer.size());
-    std::string_view raw_target(buffer.data(), static_cast<size_t>(rc));
-    std::string resolved;
-    if (!name_trans_->is_no_op())
-    {
-        resolved = name_trans_->decrypt_path_from_symlink(raw_target);
-    }
-    else
-    {
-        resolved.assign(raw_target);
-    }
+    // NoOpNameTranslator::decrypt_path_from_symlink() already returns the input unchanged, so no
+    // is_no_op() branch is needed here.
+    std::string resolved = name_trans_->decrypt_path_from_symlink(
+        std::string_view(buffer.data(), static_cast<size_t>(rc)));
     memset(buf, 0, size);
     memcpy(buf, resolved.data(), std::min(resolved.size(), size - 1));
     return 0;

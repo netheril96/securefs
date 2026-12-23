@@ -450,6 +450,11 @@ int windows_error_to_errno(unsigned long err) noexcept
     };
     if (err < array_length(errorTable))
         return errorTable[err];
+    // OSService::readlink() calls DeviceIoControl(FSCTL_GET_REPARSE_POINT), which fails with
+    // ERROR_NOT_A_REPARSE_POINT on non-symlinks; map to POSIX EINVAL rather than falling through to
+    // EPERM.
+    if (err == ERROR_NOT_A_REPARSE_POINT)
+        return EINVAL;
     return EPERM;
 }
 
