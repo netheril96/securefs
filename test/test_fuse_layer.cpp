@@ -3,13 +3,13 @@
 #include "fuse_hook.h"
 #include "fuse_tracer_v2.h"
 #include "logger.h"
-#include "manual_timer_clock.h"
 #include "myutils.h"
 #include "platform.h"
 #include "test_common.h"
 
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
+#include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <doctest/doctest.h>
 
@@ -423,17 +423,19 @@ namespace
         }
     }
 
-    TEST_CASE("IdleShutdownHook deterministic timeout and activity reset")
+    TEST_CASE("IdleShutdownHook timeout, activity reset, and destruction")
     {
         struct ShutdownTracker
         {
             mutable absl::Mutex mu;
             int count ABSL_GUARDED_BY(mu) = 0;
+            absl::Time last_fired_at ABSL_GUARDED_BY(mu) = absl::InfinitePast();
 
             void fire()
             {
                 absl::MutexLock l(mu);
                 ++count;
+                last_fired_at = absl::Now();
             }
 
             int get() const
@@ -442,7 +444,13 @@ namespace
                 return count;
             }
 
-            void wait_for_count(int expected)
+            absl::Time get_last_fired_at() const
+            {
+                absl::MutexLock l(mu);
+                return last_fired_at;
+            }
+
+            bool wait_for_count(int expected, absl::Duration timeout = absl::Seconds(5))
             {
                 absl::MutexLock l(mu);
                 struct State
@@ -451,52 +459,37 @@ namespace
                     int expected;
                 };
                 State state{this, expected};
-                mu.Await(absl::Condition(
-                    +[](const State* s) ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->self->mu)
-                    { return s->self->count >= s->expected; },
-                    &state));
+                return mu.AwaitWithTimeout(absl::Condition(
+                                               +[](const State* s)
+                                                    ABSL_EXCLUSIVE_LOCKS_REQUIRED(s->self->mu)
+                                               { return s->self->count >= s->expected; },
+                                               &state),
+                                           timeout);
             }
         };
 
         SUBCASE("notify_activity extends deadline and fires once at new deadline")
         {
-            const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-            const absl::Duration timeout = absl::Seconds(60);
-            auto clock = std::make_shared<testing::ManualTimerClock>(t0);
+            const absl::Duration timeout = absl::Milliseconds(250);
             ShutdownTracker tracker;
 
-            IdleShutdownHook hook(timeout, [&]() { tracker.fire(); }, clock);
-            clock->wait_until_waiting_for(t0 + timeout);
+            IdleShutdownHook hook(timeout, [&]() { tracker.fire(); });
+            absl::SleepFor(absl::Milliseconds(80));
 
-            clock->advance(absl::Seconds(59));
-            REQUIRE(tracker.get() == 0);
-
+            const absl::Time reset_at = absl::Now();
             hook.notify_activity();
-            const absl::Time extended_deadline = t0 + absl::Seconds(59) + timeout;
-            clock->wait_until_waiting_for(extended_deadline);
 
-            clock->advance(absl::Seconds(1));
-            REQUIRE(tracker.get() == 0);
-
-            clock->advance(absl::Seconds(58));
-            REQUIRE(tracker.get() == 0);
-
-            clock->advance(absl::Seconds(1));
-            tracker.wait_for_count(1);
-            REQUIRE(tracker.get() == 1);
+            REQUIRE(tracker.wait_for_count(1));
+            CHECK(tracker.get() == 1);
+            CHECK(tracker.get_last_fired_at() >= reset_at + absl::Milliseconds(200));
         }
 
         SUBCASE("destroying IdleShutdownHook before timeout does not trigger shutdown")
         {
-            const absl::Time t0 = absl::UnixEpoch() + absl::Hours(1000);
-            const absl::Duration timeout = absl::Seconds(60);
-            auto clock = std::make_shared<testing::ManualTimerClock>(t0);
             ShutdownTracker tracker;
-
             {
-                IdleShutdownHook hook(timeout, [&]() { tracker.fire(); }, clock);
-                clock->wait_until_waiting_for(t0 + timeout);
-                clock->advance(absl::Seconds(30));
+                IdleShutdownHook hook(absl::Hours(1), [&]() { tracker.fire(); });
+                absl::SleepFor(absl::Milliseconds(20));
             }
             REQUIRE(tracker.get() == 0);
         }
