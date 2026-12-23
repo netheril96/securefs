@@ -891,5 +891,104 @@ namespace
             CHECK(count_long_name_tables() == 1);
         }
     }
+
+    TEST_CASE("Lite vreadlink errors and plain-text-names vrmdir preserves user .long_names.db")
+    {
+        auto make_params = []()
+        {
+            DecryptedSecurefsParams params;
+            params.mutable_size_params()->set_block_size(4096);
+            params.mutable_size_params()->set_iv_size(16);
+            params.mutable_size_params()->set_max_padding_size(0);
+            auto k = make_lite_test_key(19);
+            std::string key_str(reinterpret_cast<const char*>(k.data()), k.size());
+            params.mutable_lite_format_params()->set_content_key(key_str);
+            params.mutable_lite_format_params()->set_padding_key(key_str);
+            params.mutable_lite_format_params()->set_name_key(key_str);
+            params.mutable_lite_format_params()->set_xattr_key(key_str);
+            return params;
+        };
+
+        auto expect_errno = [](auto&& fn, int expected_errno)
+        {
+            try
+            {
+                int rc = fn();
+                REQUIRE(rc < 0);
+                CHECK(-rc == expected_errno);
+            }
+            catch (const ExceptionBase& ex)
+            {
+                CHECK(ex.error_number() == expected_errno);
+            }
+        };
+
+        SUBCASE("vreadlink on regular file fails with EINVAL and missing path fails with ENOENT")
+        {
+            testing::TempDir temp_dir("securefs_lite_vreadlink_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            fuse_context ctx{};
+
+            {
+                fuse_file_info info{};
+                REQUIRE(ops->vcreate("/regular.txt", 0644, &info, &ctx) == 0);
+                REQUIRE(ops->vwrite("/regular.txt", "hello", 5, 0, &info, &ctx) == 5);
+                REQUIRE(ops->vrelease("/regular.txt", &info, &ctx) == 0);
+            }
+
+            char buf[64]{};
+            expect_errno([&] { return ops->vreadlink("/regular.txt", buf, sizeof(buf), &ctx); },
+                         EINVAL);
+            expect_errno([&] { return ops->vreadlink("/does_not_exist", buf, sizeof(buf), &ctx); },
+                         ENOENT);
+        }
+
+        SUBCASE("plain-text-names vrmdir preserves user .long_names.db and vreadlink works")
+        {
+            testing::TempDir temp_dir("securefs_lite_ptn_vrmdir_");
+            auto root = temp_dir.os_service();
+            MountOptions opts;
+            opts.set_plain_text_names(true);
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(), opts);
+            fuse_context ctx{};
+
+            REQUIRE(ops->vmkdir("/userdir", 0755, &ctx) == 0);
+            const std::string user_db_path = absl::StrCat("/userdir/", kLongNameTableFileName);
+            {
+                fuse_file_info info{};
+                REQUIRE(ops->vcreate(user_db_path.c_str(), 0644, &info, &ctx) == 0);
+                REQUIRE(ops->vwrite(user_db_path.c_str(), "user-owned-db", 13, 0, &info, &ctx)
+                        == 13);
+                REQUIRE(ops->vrelease(user_db_path.c_str(), &info, &ctx) == 0);
+            }
+
+            expect_errno([&] { return ops->vrmdir("/userdir", &ctx); }, ENOTEMPTY);
+
+            // User-owned .long_names.db file and contents must remain intact
+            {
+                fuse_file_info info{};
+                info.flags = O_RDONLY;
+                REQUIRE(ops->vopen(user_db_path.c_str(), &info, &ctx) == 0);
+                char read_buf[16]{};
+                CHECK(ops->vread(user_db_path.c_str(), read_buf, sizeof(read_buf), 0, &info, &ctx)
+                      == 13);
+                CHECK(std::string_view(read_buf, 13) == "user-owned-db");
+                REQUIRE(ops->vrelease(user_db_path.c_str(), &info, &ctx) == 0);
+            }
+
+            if (!is_windows())
+            {
+                REQUIRE(ops->vsymlink("plain/target", "/plain_link", &ctx) == 0);
+                char link_buf[64]{};
+                REQUIRE(ops->vreadlink("/plain_link", link_buf, sizeof(link_buf), &ctx) == 0);
+                CHECK(std::string_view(link_buf) == "plain/target");
+                REQUIRE(ops->vunlink("/plain_link", &ctx) == 0);
+            }
+
+            REQUIRE(ops->vunlink(user_db_path.c_str(), &ctx) == 0);
+            CHECK(ops->vrmdir("/userdir", &ctx) == 0);
+        }
+    }
 }    // namespace
 }    // namespace securefs::lite_format

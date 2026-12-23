@@ -71,6 +71,7 @@ TEST_CASE("Test windows_error_to_errno")
     CHECK(securefs::windows_error_to_errno(ERROR_ALREADY_EXISTS) == EEXIST);
     CHECK(securefs::windows_error_to_errno(ERROR_FILENAME_EXCED_RANGE) == ENAMETOOLONG);
     CHECK(securefs::windows_error_to_errno(ERROR_DIRECTORY) == ENOTDIR);
+    CHECK(securefs::windows_error_to_errno(ERROR_NOT_A_REPARSE_POINT) == EINVAL);
     CHECK(securefs::windows_error_to_errno(999999UL) == EPERM);
 }
 
