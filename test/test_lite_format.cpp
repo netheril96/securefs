@@ -3,6 +3,7 @@
 #include "lite_format.h"
 #include "lite_long_name_lookup_table.h"
 #include "lock_guard.h"
+#include "memory_streams.h"
 #include "mystring.h"
 #include "myutils.h"
 #include "params.pb.h"
@@ -336,34 +337,6 @@ namespace
             XattrVerificationException);
     }
 
-    class DummyStream final : public StreamBase
-    {
-    private:
-        std::vector<byte> data_;
-
-    public:
-        length_type read(void* output, offset_type offset, length_type length) override
-        {
-            if (offset >= data_.size())
-                return 0;
-            auto avail
-                = static_cast<length_type>(std::min<offset_type>(length, data_.size() - offset));
-            if (avail > 0)
-                memcpy(output, data_.data() + offset, avail);
-            return avail;
-        }
-        void write(const void* input, offset_type offset, length_type length) override
-        {
-            if (offset + length > data_.size())
-                data_.resize(offset + length, 0);
-            if (length > 0)
-                memcpy(data_.data() + offset, input, length);
-        }
-        length_type size() const override { return data_.size(); }
-        void flush() override {}
-        void resize(length_type new_size) override { data_.resize(new_size, 0); }
-    };
-
     TEST_CASE("Lite StreamOpener validation and stream parameter bounds")
     {
         const key_type content_key = make_lite_test_key(1);
@@ -378,7 +351,7 @@ namespace
                                 StrongType<unsigned, tIvSize>(16),
                                 StrongType<unsigned, tMaxPaddingSize>(0),
                                 StrongType<bool, tVerify>(true));
-            auto s = opener.open(std::make_shared<DummyStream>());
+            auto s = opener.open(std::make_shared<testing::MemoryStream>());
             REQUIRE(s != nullptr);
             CHECK(opener.can_compute_virtual_size());
         }
@@ -401,7 +374,7 @@ namespace
                                 StrongType<unsigned, tMaxPaddingSize>(32),
                                 StrongType<bool, tVerify>(true));
             CHECK_FALSE(opener.can_compute_virtual_size());
-            CHECK(opener.open(std::make_shared<DummyStream>()) != nullptr);
+            CHECK(opener.open(std::make_shared<testing::MemoryStream>()) != nullptr);
         }
 
         // Invalid iv_size and block_size throw on open()
@@ -412,7 +385,8 @@ namespace
                                 StrongType<unsigned, tIvSize>(8),
                                 StrongType<unsigned, tMaxPaddingSize>(0),
                                 StrongType<bool, tVerify>(true));
-            CHECK_THROWS_AS(bad_iv.open(std::make_shared<DummyStream>()), InvalidArgumentException);
+            CHECK_THROWS_AS(bad_iv.open(std::make_shared<testing::MemoryStream>()),
+                            InvalidArgumentException);
 
             StreamOpener bad_block(StrongType<key_type, tContentMasterKey>(content_key),
                                    StrongType<key_type, tPaddingMasterKey>(zero_key),
@@ -420,7 +394,7 @@ namespace
                                    StrongType<unsigned, tIvSize>(16),
                                    StrongType<unsigned, tMaxPaddingSize>(0),
                                    StrongType<bool, tVerify>(true));
-            CHECK_THROWS_AS(bad_block.open(std::make_shared<DummyStream>()),
+            CHECK_THROWS_AS(bad_block.open(std::make_shared<testing::MemoryStream>()),
                             InvalidArgumentException);
         }
     }

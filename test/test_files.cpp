@@ -1,5 +1,6 @@
 #include "exceptions.h"
 #include "files.h"
+#include "memory_streams.h"
 #include "myutils.h"
 #include "platform.h"
 #include "stat_workaround.h"
@@ -47,52 +48,16 @@ namespace
         }
     };
 
-    class FakeFileStream final : public FileStream
+    class FakeFileStream final : public testing::MemoryFileStream
     {
     private:
-        std::vector<byte> data_;
         absl::flat_hash_map<std::string, std::string> xattrs_;
         int utimens_calls_ = 0;
-        int write_calls_ = 0;
-        int resize_calls_ = 0;
         bool last_utimens_was_null_ = false;
         fuse_timespec last_utimens_[2]{};
         std::optional<ssize_t> getxattr_override_;
 
     public:
-        length_type read(void* output, offset_type offset, length_type length) override
-        {
-            if (offset >= data_.size())
-                return 0;
-            auto avail
-                = static_cast<length_type>(std::min<offset_type>(length, data_.size() - offset));
-            if (avail > 0)
-                memcpy(output, data_.data() + offset, avail);
-            return avail;
-        }
-
-        void write(const void* input, offset_type offset, length_type length) override
-        {
-            ++write_calls_;
-            if (length == 0)
-                return;
-            if (offset + length > data_.size())
-                data_.resize(offset + length, 0);
-            memcpy(data_.data() + offset, input, length);
-        }
-
-        length_type size() const override { return data_.size(); }
-
-        void flush() override {}
-
-        void resize(length_type new_size) override
-        {
-            ++resize_calls_;
-            data_.resize(new_size, 0);
-        }
-
-        void fsync() override {}
-
         void utimens(const fuse_timespec ts[2]) override
         {
             ++utimens_calls_;
@@ -110,13 +75,10 @@ namespace
 
         void fstat(fuse_stat* st) const override
         {
-            memset(st, 0, sizeof(*st));
-            st->st_size = static_cast<decltype(st->st_size)>(data_.size());
+            testing::MemoryFileStream::fstat(st);
             set_atim(*st, last_utimens_[0]);
             set_mtim(*st, last_utimens_[1]);
         }
-
-        void close() noexcept override {}
 
         ssize_t listxattr(char* buffer, size_t size) override
         {
@@ -167,21 +129,12 @@ namespace
                 throwVFSException(ENOENT);
         }
 
-        void lock(bool) override {}
-        void unlock() noexcept override {}
-
-        length_type sequential_read(void*, length_type) override { return 0; }
-        void sequential_write(const void*, length_type) override {}
-
         absl::flat_hash_map<std::string, std::string>& raw_xattrs() { return xattrs_; }
-        std::vector<byte>& mutable_raw_data() { return data_; }
         int utimens_calls() const { return utimens_calls_; }
-        int write_calls() const { return write_calls_; }
-        int resize_calls() const { return resize_calls_; }
         void reset_io_counts()
         {
-            write_calls_ = 0;
-            resize_calls_ = 0;
+            reset_write_calls();
+            reset_resize_calls();
         }
         void set_getxattr_override(std::optional<ssize_t> value) { getxattr_override_ = value; }
         bool last_utimens_was_null() const { return last_utimens_was_null_; }

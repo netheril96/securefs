@@ -1,6 +1,7 @@
 #include "btree_dir.h"
 #include "crypto.h"
 #include "exceptions.h"
+#include "memory_streams.h"
 #include "myutils.h"
 #include "test_common.h"
 
@@ -233,45 +234,6 @@ namespace
         CHECK(total_counts.validate > 0);
     }
 
-    class MemoryFileStream final : public FileStream
-    {
-    private:
-        std::vector<byte> data_;
-
-    public:
-        length_type read(void* output, offset_type offset, length_type length) override
-        {
-            if (offset >= data_.size())
-                return 0;
-            auto avail
-                = static_cast<length_type>(std::min<offset_type>(length, data_.size() - offset));
-            if (avail > 0)
-                memcpy(output, data_.data() + offset, avail);
-            return avail;
-        }
-
-        void write(const void* input, offset_type offset, length_type length) override
-        {
-            if (length == 0)
-                return;
-            if (offset + length > data_.size())
-                data_.resize(offset + length, 0);
-            memcpy(data_.data() + offset, input, length);
-        }
-
-        length_type size() const override { return data_.size(); }
-        void flush() override {}
-        void resize(length_type new_size) override { data_.resize(new_size, 0); }
-        void fsync() override {}
-        void utimens(const fuse_timespec[2]) override {}
-        void fstat(fuse_stat* st) const override { memset(st, 0, sizeof(*st)); }
-        void close() noexcept override {}
-        void lock(bool) override {}
-        void unlock() noexcept override {}
-        length_type sequential_read(void*, length_type) override { return 0; }
-        void sequential_write(const void*, length_type) override {}
-    };
-
     key_type make_test_key()
     {
         key_type key{};
@@ -288,8 +250,9 @@ namespace
         return id;
     }
 
-    std::unique_ptr<BtreeDirectory> make_mem_btree(const std::shared_ptr<MemoryFileStream>& data,
-                                                   const std::shared_ptr<MemoryFileStream>& meta)
+    std::unique_ptr<BtreeDirectory>
+    make_mem_btree(const std::shared_ptr<testing::MemoryFileStream>& data,
+                   const std::shared_ptr<testing::MemoryFileStream>& meta)
     {
         return std::make_unique<BtreeDirectory>(Directory::DirNameComparison{binary_compare},
                                                 data,
@@ -303,8 +266,9 @@ namespace
                                                 StrongType<bool, tStoreTimeWithinFs>(false));
     }
 
-    std::unique_ptr<RegularFile> make_mem_raw(const std::shared_ptr<MemoryFileStream>& data,
-                                              const std::shared_ptr<MemoryFileStream>& meta)
+    std::unique_ptr<RegularFile>
+    make_mem_raw(const std::shared_ptr<testing::MemoryFileStream>& data,
+                 const std::shared_ptr<testing::MemoryFileStream>& meta)
     {
         return std::make_unique<RegularFile>(data,
                                              meta,
@@ -317,8 +281,8 @@ namespace
                                              StrongType<bool, tStoreTimeWithinFs>(false));
     }
 
-    length_type get_raw_stream_size(const std::shared_ptr<MemoryFileStream>& data,
-                                    const std::shared_ptr<MemoryFileStream>& meta)
+    length_type get_raw_stream_size(const std::shared_ptr<testing::MemoryFileStream>& data,
+                                    const std::shared_ptr<testing::MemoryFileStream>& meta)
     {
         auto raw = make_mem_raw(data, meta);
         FileLockGuard lg(*raw);
@@ -373,8 +337,8 @@ namespace
 
     TEST_CASE("BtreeDirectory multi-level splits, rotations, merges, root shrinkage, and rebuild")
     {
-        auto data = std::make_shared<MemoryFileStream>();
-        auto meta = std::make_shared<MemoryFileStream>();
+        auto data = std::make_shared<testing::MemoryFileStream>();
+        auto meta = std::make_shared<testing::MemoryFileStream>();
         std::map<std::string, std::pair<id_type, int>> expected;
 
         // 300 entries guarantees height >= 3 (2-level max is 14 * 13 + 13 = 195)
@@ -463,8 +427,8 @@ namespace
     {
         auto make_populated = [](int count)
         {
-            auto data = std::make_shared<MemoryFileStream>();
-            auto meta = std::make_shared<MemoryFileStream>();
+            auto data = std::make_shared<testing::MemoryFileStream>();
+            auto meta = std::make_shared<testing::MemoryFileStream>();
             auto dir = make_mem_btree(data, meta);
             {
                 FileLockGuard lg(*dir);
@@ -587,8 +551,8 @@ namespace
 
     TEST_CASE("BtreeDirectory deallocate_page shrinks tail page cleanly")
     {
-        auto data = std::make_shared<MemoryFileStream>();
-        auto meta = std::make_shared<MemoryFileStream>();
+        auto data = std::make_shared<testing::MemoryFileStream>();
+        auto meta = std::make_shared<testing::MemoryFileStream>();
 
         // 20 sorted entries cause a single split: page 0 (left leaf), page 1 (right leaf), page 2
         // (root) -> stream size == 3 * BLOCK_SIZE.
@@ -704,8 +668,8 @@ namespace
 
         SUBCASE("Filename length exact boundary: 255 accepted, 256 throws ENAMETOOLONG")
         {
-            auto data = std::make_shared<MemoryFileStream>();
-            auto meta = std::make_shared<MemoryFileStream>();
+            auto data = std::make_shared<testing::MemoryFileStream>();
+            auto meta = std::make_shared<testing::MemoryFileStream>();
             auto dir = make_mem_btree(data, meta);
             FileLockGuard lg(*dir);
 
@@ -742,8 +706,8 @@ namespace
         {
             // Self-referencing child page pointer
             {
-                auto data = std::make_shared<MemoryFileStream>();
-                auto meta = std::make_shared<MemoryFileStream>();
+                auto data = std::make_shared<testing::MemoryFileStream>();
+                auto meta = std::make_shared<testing::MemoryFileStream>();
                 {
                     auto dir = make_mem_btree(data, meta);
                     FileLockGuard lg(*dir);
@@ -771,8 +735,8 @@ namespace
             // Chain of depth > BTREE_MAX_DEPTH (34 levels) returns false in
             // validate_btree_structure and throws CorruptedDirectoryException in find_node
             {
-                auto data = std::make_shared<MemoryFileStream>();
-                auto meta = std::make_shared<MemoryFileStream>();
+                auto data = std::make_shared<testing::MemoryFileStream>();
+                auto meta = std::make_shared<testing::MemoryFileStream>();
                 {
                     auto dir = make_mem_btree(data, meta);
                     FileLockGuard lg(*dir);

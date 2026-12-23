@@ -2,6 +2,7 @@
 #include "exceptions.h"
 #include "file_table_v2.h"
 #include "files.h"
+#include "memory_streams.h"
 #include "mystring.h"
 #include "myutils.h"
 #include "platform.h"
@@ -26,58 +27,13 @@ namespace securefs::full_format
 {
 namespace
 {
-    class MemoryFileStream final : public FileStream
-    {
-    private:
-        std::vector<byte> data_;
-        std::atomic<int> flush_calls_{0};
-
-    public:
-        length_type read(void* output, offset_type offset, length_type length) override
-        {
-            if (offset >= data_.size())
-                return 0;
-            auto avail
-                = static_cast<length_type>(std::min<offset_type>(length, data_.size() - offset));
-            if (avail > 0)
-                memcpy(output, data_.data() + offset, avail);
-            return avail;
-        }
-
-        void write(const void* input, offset_type offset, length_type length) override
-        {
-            if (length == 0)
-                return;
-            if (offset + length > data_.size())
-                data_.resize(offset + length, 0);
-            memcpy(data_.data() + offset, input, length);
-        }
-
-        length_type size() const override { return data_.size(); }
-
-        void flush() override { flush_calls_.fetch_add(1, std::memory_order_relaxed); }
-
-        void resize(length_type new_size) override { data_.resize(new_size, 0); }
-        void fsync() override {}
-        void utimens(const fuse_timespec[2]) override {}
-        void fstat(fuse_stat* st) const override { memset(st, 0, sizeof(*st)); }
-        void close() noexcept override {}
-        void lock(bool) override {}
-        void unlock() noexcept override {}
-        length_type sequential_read(void*, length_type) override { return 0; }
-        void sequential_write(const void*, length_type) override {}
-
-        int flush_calls() const noexcept { return flush_calls_.load(std::memory_order_relaxed); }
-        void reset_flush_calls() noexcept { flush_calls_.store(0, std::memory_order_relaxed); }
-    };
-
     class FakeFileTableIO final : public FileTableIO
     {
     private:
         struct StoredPair
         {
-            std::shared_ptr<MemoryFileStream> data;
-            std::shared_ptr<MemoryFileStream> meta;
+            std::shared_ptr<testing::MemoryFileStream> data;
+            std::shared_ptr<testing::MemoryFileStream> meta;
         };
 
         mutable absl::Mutex mu_;
@@ -107,8 +63,8 @@ namespace
             {
                 throwVFSException(EEXIST);
             }
-            StoredPair pair{std::make_shared<MemoryFileStream>(),
-                            std::make_shared<MemoryFileStream>()};
+            StoredPair pair{std::make_shared<testing::MemoryFileStream>(),
+                            std::make_shared<testing::MemoryFileStream>()};
             entries_.emplace(id, pair);
             return {pair.data, pair.meta};
         }
@@ -141,7 +97,7 @@ namespace
             return it == unlink_counts_.end() ? 0 : it->second;
         }
 
-        std::shared_ptr<MemoryFileStream> data_stream(const id_type& id) const
+        std::shared_ptr<testing::MemoryFileStream> data_stream(const id_type& id) const
         {
             absl::MutexLock lock(mu_);
             auto it = entries_.find(id);

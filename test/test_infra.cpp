@@ -5,6 +5,7 @@
 #include "lock_enabled.h"
 #include "lock_guard.h"
 #include "logger.h"
+#include "memory_streams.h"
 #include "myutils.h"
 #include "params.pb.h"
 #include "params_io.h"
@@ -392,28 +393,6 @@ std::function<int()> make_char_reader(std::string_view data)
     };
 }
 
-class StubFileStream final : public securefs::FileStream
-{
-public:
-    void fsync() override {}
-    void utimens(const fuse_timespec[2]) override {}
-    void fstat(fuse_stat*) const override {}
-    void close() noexcept override {}
-    void lock(bool) override {}
-    void unlock() noexcept override {}
-    securefs::length_type sequential_read(void*, securefs::length_type) override { return 0; }
-    void sequential_write(const void*, securefs::length_type) override {}
-    securefs::length_type read(void*, securefs::offset_type, securefs::length_type) override
-    {
-        return 0;
-    }
-    void write(const void*, securefs::offset_type, securefs::length_type) override {}
-    securefs::length_type size() const override { return 0; }
-    void flush() override {}
-    void resize(securefs::length_type) override {}
-    bool is_sparse() const noexcept override { return false; }
-};
-
 struct ThrowingStringifyArg
 {
     template <typename Sink>
@@ -541,7 +520,7 @@ TEST_CASE("common_platform POSIXColourSetter, recursive_traverse, temp_name, and
 
     SUBCASE("Base FileStream xattr methods throw VFSException(ENOTSUP)")
     {
-        StubFileStream stream;
+        securefs::testing::MemoryFileStream stream;
         char buf[8]{};
 
         auto check_enotsup = [](auto&& fn)

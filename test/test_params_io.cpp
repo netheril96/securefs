@@ -1,4 +1,5 @@
 #include "exceptions.h"
+#include "memory_streams.h"
 #include "mystring.h"
 #include "params.pb.h"
 #include "params_io.h"
@@ -25,28 +26,6 @@ namespace securefs
 {
 namespace
 {
-    class FixedBufferStream final : public StreamBase
-    {
-    private:
-        std::string m_data;
-
-    public:
-        explicit FixedBufferStream(std::string data) : m_data(std::move(data)) {}
-
-        length_type read(void* output, offset_type offset, length_type length) override
-        {
-            if (offset >= m_data.size() || length == 0)
-                return 0;
-            auto n = std::min<length_type>(length, m_data.size() - offset);
-            memcpy(output, m_data.data() + offset, n);
-            return n;
-        }
-        void write(const void*, offset_type, length_type) override {}
-        length_type size() const override { return m_data.size(); }
-        void flush() override {}
-        void resize(length_type) override {}
-    };
-
     std::string refdir()
     {
         const char* dir = std::getenv("SECUREFS_TEST_REFERENCE");
@@ -102,7 +81,7 @@ namespace
         OSService root(refdir());
         auto differ = std::make_unique<google::protobuf::util::MessageDifferencer>();
         auto argon2id_params = fast_argon2id_params();
-        FixedBufferStream wrong_key_stream("not-the-real-keyfile-contents");
+        testing::MemoryStream wrong_key_stream("not-the-real-keyfile-contents");
 
         unsigned total_cases = 0;
         for (int version = 1; version <= 4; ++version)
@@ -197,7 +176,7 @@ namespace
         OSService root(refdir());
         auto differ = std::make_unique<google::protobuf::util::MessageDifferencer>();
         auto argon2id_params = fast_argon2id_params();
-        FixedBufferStream wrong_key_stream("wrong-keyfile-contents");
+        testing::MemoryStream wrong_key_stream("wrong-keyfile-contents");
 
         unsigned total_cases = 0;
         for (std::string_view dir_name :
