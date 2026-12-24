@@ -1,5 +1,6 @@
 #include "crypto.h"
 #include "exceptions.h"
+#include "myutils.h"
 
 #include <cryptopp/aes.h>
 #include <cryptopp/gcm.h>
@@ -53,10 +54,12 @@ static void aes256_bitshift_left(byte* buf, const size_t len)
 
 static void aes256_siv_dbl(byte* block)
 {
-    bool need_xor = (block[0] >> 7u) == 1u;
+    const byte mask = static_cast<byte>(0u - static_cast<unsigned>(block[0] >> 7u));
     aes256_bitshift_left(block, 16);
-    if (need_xor)
-        CryptoPP::xorbuf(block, aes256_cmac_Rb, 16);
+    for (size_t i = 0; i < 16; ++i)
+    {
+        block[i] ^= static_cast<byte>(aes256_cmac_Rb[i] & mask);
+    }
 }
 
 static size_t validated_aes_siv_half_key_size(const void* key, size_t size)
@@ -249,10 +252,10 @@ void hkdf(const void* key,
 {
     if (salt && salt_len)
     {
-        byte distilled_key[32];
+        PODArray<byte, 32> distilled_key;
         hmac_sha256_calculate(
-            key, key_len, salt, salt_len, distilled_key, array_length(distilled_key));
-        hkdf_expand(distilled_key, array_length(distilled_key), info, info_len, output, out_len);
+            key, key_len, salt, salt_len, distilled_key.data(), distilled_key.size());
+        hkdf_expand(distilled_key.data(), distilled_key.size(), info, info_len, output, out_len);
     }
     else
     {

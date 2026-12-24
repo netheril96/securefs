@@ -606,6 +606,217 @@ TEST_CASE("AES_SIV s2v boundary lengths and determinism")
     }
 }
 
+TEST_CASE("AES_SIV doubling exercises both MSB=0 and MSB=1 paths")
+{
+    auto ref_dbl = [](std::array<byte, 16>& block) -> bool
+    {
+        const bool msb = (block[0] & 0x80u) != 0;
+        for (size_t i = 0; i < 15; ++i)
+        {
+            block[i] = static_cast<byte>((block[i] << 1u) | (block[i + 1] >> 7u));
+        }
+        block[15] = static_cast<byte>(block[15] << 1u);
+        if (msb)
+        {
+            block[15] ^= 0x87u;
+        }
+        return msb;
+    };
+
+    auto ref_s2v = [&](const byte* mac_key,
+                       size_t half_key_len,
+                       const byte* plaintext,
+                       size_t text_len,
+                       const byte* ad,
+                       size_t ad_len,
+                       int& first_msb,
+                       int& second_msb) -> std::array<byte, 16>
+    {
+        CryptoPP::CMAC<CryptoPP::AES> cmac(mac_key, half_key_len);
+        const std::array<byte, 16> zero_block{};
+        std::array<byte, 16> d{};
+        cmac.CalculateDigest(d.data(), zero_block.data(), zero_block.size());
+
+        first_msb = -1;
+        second_msb = -1;
+        if (ad && ad_len > 0)
+        {
+            first_msb = ref_dbl(d) ? 1 : 0;
+            std::array<byte, 16> ad_mac{};
+            cmac.CalculateDigest(ad_mac.data(), ad, ad_len);
+            for (size_t i = 0; i < 16; ++i)
+            {
+                d[i] ^= ad_mac[i];
+            }
+        }
+
+        std::array<byte, 16> siv{};
+        if (text_len >= 16)
+        {
+            std::vector<byte> t(plaintext, plaintext + text_len);
+            for (size_t i = 0; i < 16; ++i)
+            {
+                t[text_len - 16 + i] ^= d[i];
+            }
+            cmac.CalculateDigest(siv.data(), t.data(), t.size());
+        }
+        else
+        {
+            const int msb = ref_dbl(d) ? 1 : 0;
+            if (first_msb < 0)
+            {
+                first_msb = msb;
+            }
+            else
+            {
+                second_msb = msb;
+            }
+            std::array<byte, 16> padded{};
+            if (text_len > 0)
+            {
+                memcpy(padded.data(), plaintext, text_len);
+            }
+            padded[text_len] = 0x80u;
+            for (size_t i = 0; i < 16; ++i)
+            {
+                d[i] ^= padded[i];
+            }
+            cmac.CalculateDigest(siv.data(), d.data(), d.size());
+        }
+        return siv;
+    };
+
+    const std::array<byte, 12> ad_data
+        = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c};
+    const std::array<byte, 7> short_pt = {0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67};
+    const std::array<byte, 20> long_pt
+        = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+           0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23};
+
+    for (size_t key_len : {size_t{32}, size_t{48}, size_t{64}})
+    {
+        size_t seen_pair[2][2] = {{0, 0}, {0, 0}};
+        size_t seen_single[2] = {0, 0};
+
+        for (unsigned seed = 0; seed < 32; ++seed)
+        {
+            std::vector<byte> key(key_len);
+            for (size_t i = 0; i < key_len; ++i)
+            {
+                key[i] = static_cast<byte>((seed * 29u + i * 7u + 3u) & 0xFFu);
+            }
+            securefs::AES_SIV cipher(key.data(), key.size());
+
+            // 1. Short plaintext with AD -> exercises dbl twice
+            {
+                int first_msb = -1;
+                int second_msb = -1;
+                const auto expected_siv = ref_s2v(key.data(),
+                                                  key_len / 2,
+                                                  short_pt.data(),
+                                                  short_pt.size(),
+                                                  ad_data.data(),
+                                                  ad_data.size(),
+                                                  first_msb,
+                                                  second_msb);
+                REQUIRE(first_msb >= 0);
+                REQUIRE(second_msb >= 0);
+                ++seen_pair[first_msb][second_msb];
+
+                std::array<byte, short_pt.size()> ct{};
+                std::array<byte, 16> actual_siv{};
+                cipher.encrypt_and_authenticate(short_pt.data(),
+                                                short_pt.size(),
+                                                ad_data.data(),
+                                                ad_data.size(),
+                                                ct.data(),
+                                                actual_siv.data());
+                CHECK(actual_siv == expected_siv);
+
+                std::array<byte, short_pt.size()> recovered{};
+                CHECK(cipher.decrypt_and_verify(ct.data(),
+                                                ct.size(),
+                                                ad_data.data(),
+                                                ad_data.size(),
+                                                recovered.data(),
+                                                actual_siv.data()));
+                CHECK(recovered == short_pt);
+            }
+
+            // 2. Short plaintext without AD -> exercises dbl once on CMAC(K1, 0^128)
+            {
+                int first_msb = -1;
+                int second_msb = -1;
+                const auto expected_siv = ref_s2v(key.data(),
+                                                  key_len / 2,
+                                                  short_pt.data(),
+                                                  short_pt.size(),
+                                                  nullptr,
+                                                  0,
+                                                  first_msb,
+                                                  second_msb);
+                REQUIRE(first_msb >= 0);
+                REQUIRE(second_msb == -1);
+                ++seen_single[first_msb];
+
+                std::array<byte, short_pt.size()> ct{};
+                std::array<byte, 16> actual_siv{};
+                cipher.encrypt_and_authenticate(
+                    short_pt.data(), short_pt.size(), nullptr, 0, ct.data(), actual_siv.data());
+                CHECK(actual_siv == expected_siv);
+
+                std::array<byte, short_pt.size()> recovered{};
+                CHECK(cipher.decrypt_and_verify(
+                    ct.data(), ct.size(), nullptr, 0, recovered.data(), actual_siv.data()));
+                CHECK(recovered == short_pt);
+            }
+
+            // 3. Long plaintext with AD -> exercises dbl once before AD XOR
+            {
+                int first_msb = -1;
+                int second_msb = -1;
+                const auto expected_siv = ref_s2v(key.data(),
+                                                  key_len / 2,
+                                                  long_pt.data(),
+                                                  long_pt.size(),
+                                                  ad_data.data(),
+                                                  ad_data.size(),
+                                                  first_msb,
+                                                  second_msb);
+                REQUIRE(first_msb >= 0);
+                REQUIRE(second_msb == -1);
+
+                std::array<byte, long_pt.size()> ct{};
+                std::array<byte, 16> actual_siv{};
+                cipher.encrypt_and_authenticate(long_pt.data(),
+                                                long_pt.size(),
+                                                ad_data.data(),
+                                                ad_data.size(),
+                                                ct.data(),
+                                                actual_siv.data());
+                CHECK(actual_siv == expected_siv);
+
+                std::array<byte, long_pt.size()> recovered{};
+                CHECK(cipher.decrypt_and_verify(ct.data(),
+                                                ct.size(),
+                                                ad_data.data(),
+                                                ad_data.size(),
+                                                recovered.data(),
+                                                actual_siv.data()));
+                CHECK(recovered == long_pt);
+            }
+        }
+
+        CAPTURE(key_len);
+        REQUIRE(seen_single[0] > 0);
+        REQUIRE(seen_single[1] > 0);
+        REQUIRE(seen_pair[0][0] > 0);
+        REQUIRE(seen_pair[0][1] > 0);
+        REQUIRE(seen_pair[1][0] > 0);
+        REQUIRE(seen_pair[1][1] > 0);
+    }
+}
+
 TEST_CASE("hmac_sha256_calculate and hmac_sha256_verify")
 {
     // RFC 4231 Test Case 1
@@ -752,6 +963,73 @@ TEST_CASE("hkdf RFC 5869 and boundary cases")
                        okm.data(),
                        okm.size());
         CHECK(okm == expected_okm);
+    }
+
+    // RFC 5869 Test Case 2 (salted, 80-byte IKM/salt/info -> 82-byte OKM) and determinism
+    {
+        std::array<byte, 80> ikm{};
+        std::array<byte, 80> salt{};
+        std::array<byte, 80> info{};
+        for (size_t i = 0; i < 80; ++i)
+        {
+            ikm[i] = static_cast<byte>(i);
+            salt[i] = static_cast<byte>(0x60u + i);
+            info[i] = static_cast<byte>(0xb0u + i);
+        }
+        const std::array<byte, 82> expected_okm
+            = {0xb1, 0x1e, 0x39, 0x8d, 0xc8, 0x03, 0x27, 0xa1, 0xc8, 0xe7, 0xf7, 0x8c, 0x59, 0x6a,
+               0x49, 0x34, 0x4f, 0x01, 0x2e, 0xda, 0x2d, 0x4e, 0xfa, 0xd8, 0xa0, 0x50, 0xcc, 0x4c,
+               0x19, 0xaf, 0xa9, 0x7c, 0x59, 0x04, 0x5a, 0x99, 0xca, 0xc7, 0x82, 0x72, 0x71, 0xcb,
+               0x41, 0xc6, 0x5e, 0x59, 0x0e, 0x09, 0xda, 0x32, 0x75, 0x60, 0x0c, 0x2f, 0x09, 0xb8,
+               0x36, 0x77, 0x93, 0xa9, 0xac, 0xa3, 0xdb, 0x71, 0xcc, 0x30, 0xc5, 0x81, 0x79, 0xec,
+               0x3e, 0x87, 0xc1, 0x4c, 0x01, 0xd5, 0xc1, 0xf3, 0x43, 0x4f, 0x1d, 0x87};
+
+        std::array<byte, 82> okm1{};
+        std::array<byte, 82> okm2{};
+        securefs::hkdf(ikm.data(),
+                       ikm.size(),
+                       salt.data(),
+                       salt.size(),
+                       info.data(),
+                       info.size(),
+                       okm1.data(),
+                       okm1.size());
+        securefs::hkdf(ikm.data(),
+                       ikm.size(),
+                       salt.data(),
+                       salt.size(),
+                       info.data(),
+                       info.size(),
+                       okm2.data(),
+                       okm2.size());
+        CHECK(okm1 == expected_okm);
+        CHECK(okm1 == okm2);
+
+        // Changing a single bit in salt produces distinct output
+        auto alt_salt = salt;
+        alt_salt[0] ^= 0x01u;
+        std::array<byte, 82> okm_alt{};
+        securefs::hkdf(ikm.data(),
+                       ikm.size(),
+                       alt_salt.data(),
+                       alt_salt.size(),
+                       info.data(),
+                       info.size(),
+                       okm_alt.data(),
+                       okm_alt.size());
+        CHECK(okm_alt != okm1);
+
+        // Oversized output length with salt throws (unwinding PODArray<byte, 32> distilled_key)
+        std::vector<byte> too_long(255 * 32 + 1);
+        CHECK_THROWS_AS(securefs::hkdf(ikm.data(),
+                                       ikm.size(),
+                                       salt.data(),
+                                       salt.size(),
+                                       info.data(),
+                                       info.size(),
+                                       too_long.data(),
+                                       too_long.size()),
+                        securefs::InvalidArgumentException);
     }
 
     const std::array<byte, 32> key

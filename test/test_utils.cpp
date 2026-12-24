@@ -234,6 +234,140 @@ TEST_CASE("base32_encode and base32_decode edge cases and validation")
             CHECK_THROWS_AS(base32_decode(bad.data(), bad.size(), out), InvalidArgumentException);
         }
     }
+
+    SUBCASE("invalid unpadded base32 lengths throw InvalidArgumentException")
+    {
+        std::string out;
+        for (const size_t bad_len :
+             {size_t{1}, size_t{3}, size_t{6}, size_t{9}, size_t{11}, size_t{14}})
+        {
+            CAPTURE(bad_len);
+            const std::string all_a(bad_len, 'A');
+            const std::string all_9(bad_len, '9');
+            const std::string all_lower(bad_len, 'a');
+            CHECK_THROWS_AS(base32_decode(all_a.data(), all_a.size(), out),
+                            InvalidArgumentException);
+            CHECK_THROWS_AS(base32_decode(all_9.data(), all_9.size(), out),
+                            InvalidArgumentException);
+            CHECK_THROWS_AS(base32_decode(all_lower.data(), all_lower.size(), out),
+                            InvalidArgumentException);
+        }
+    }
+
+    SUBCASE("non-canonical trailing bits are rejected across all remainder classes")
+    {
+        constexpr std::string_view kAlphabet = "ABCDEFGHIJKMNPQRSTUVWXYZ23456789";
+        static_assert(kAlphabet.size() == 32);
+
+        struct RemainderCase
+        {
+            size_t byte_len;
+            size_t expected_rem;
+            unsigned trailing_bits;
+        };
+
+        const std::array<RemainderCase, 8> cases = {{
+            {1, 2, 2},
+            {2, 4, 4},
+            {3, 5, 1},
+            {4, 7, 3},
+            {6, 2, 2},
+            {7, 4, 4},
+            {8, 5, 1},
+            {9, 7, 3},
+        }};
+
+        for (const auto& tc : cases)
+        {
+            const std::array<std::string, 3> payloads = {
+                std::string(tc.byte_len, '\x00'),
+                std::string(tc.byte_len, '\xff'),
+                [&]()
+                {
+                    std::string s(tc.byte_len, '\0');
+                    for (size_t i = 0; i < tc.byte_len; ++i)
+                    {
+                        s[i] = static_cast<char>((i * 0x5Au + 0xA5u) & 0xFFu);
+                    }
+                    return s;
+                }(),
+            };
+
+            for (const auto& raw : payloads)
+            {
+                std::string canonical;
+                base32_encode(reinterpret_cast<const byte*>(raw.data()), raw.size(), canonical);
+                REQUIRE(canonical.size() % 8 == tc.expected_rem);
+
+                std::string decoded;
+                base32_decode(canonical.data(), canonical.size(), decoded);
+                CHECK(decoded == raw);
+
+                const size_t pos = kAlphabet.find(canonical.back());
+                REQUIRE(pos != std::string_view::npos);
+                const unsigned canonical_group = static_cast<unsigned>(pos);
+                const unsigned trailing_mask = (1u << tc.trailing_bits) - 1u;
+                REQUIRE((canonical_group & trailing_mask) == 0u);
+
+                for (unsigned bad_bits = 1u; bad_bits <= trailing_mask; ++bad_bits)
+                {
+                    std::string mutated = canonical;
+                    mutated.back() = kAlphabet[canonical_group | bad_bits];
+                    CAPTURE(tc.byte_len);
+                    CAPTURE(tc.expected_rem);
+                    CAPTURE(bad_bits);
+                    CAPTURE(mutated);
+
+                    std::string out;
+                    CHECK_THROWS_AS(base32_decode(mutated.data(), mutated.size(), out),
+                                    InvalidArgumentException);
+
+                    if (mutated.back() >= 'A' && mutated.back() <= 'Z')
+                    {
+                        mutated.back() = static_cast<char>(mutated.back() - 'A' + 'a');
+                        CHECK_THROWS_AS(base32_decode(mutated.data(), mutated.size(), out),
+                                        InvalidArgumentException);
+                    }
+                }
+            }
+        }
+    }
+
+    SUBCASE("canonical round-trips succeed across all length classes and reference fixtures")
+    {
+        for (size_t byte_len = 0; byte_len <= 20; ++byte_len)
+        {
+            std::string raw(byte_len, '\0');
+            for (size_t i = 0; i < byte_len; ++i)
+            {
+                raw[i] = static_cast<char>((i * 37u + 13u) & 0xFFu);
+            }
+            std::string encoded;
+            base32_encode(reinterpret_cast<const byte*>(raw.data()), raw.size(), encoded);
+            std::string decoded;
+            base32_decode(encoded.data(), encoded.size(), decoded);
+            CHECK(decoded == raw);
+        }
+
+        const std::array<std::string_view, 8> reference_names = {
+            "A2GUH632MZF6S8TQ9RQSSRDZRYT3DS5UDYDN86CM",
+            "A8QMWPP32A5PPV7K5PCM52AQ93USB2XVIHVNDNRC9HKN85KJG9WQKDXF7XAA",
+            "AVJJUV8EC2NXD9HGCTBVKT9R8V68KZEQVR8UA",
+            "VGW4SA2UUXC93ER6TQ9AH2T5Q45SF5AGQ5NS",
+            "BVF3SIR4PC2HWYASP6R9TRP664I2A8UNB8NJN",
+            "W7F4IKJPT6WZ2IH3HGEUURDWSEBGCVPVKB295N65",
+            "4TVSJ5JPZ2DCF8J4GXJG9EFNTK9K2QDDPNR8MB3W",
+            "XGXEDW8YNXB5QU7CTVCMDUN3HAYBZ6M66BJHQ",
+        };
+        for (std::string_view name : reference_names)
+        {
+            std::string decoded;
+            base32_decode(name.data(), name.size(), decoded);
+            std::string reencoded;
+            base32_encode(reinterpret_cast<const byte*>(decoded.data()), decoded.size(), reencoded);
+            CHECK(reencoded == name);
+        }
+    }
 }
 
 TEST_CASE("parse_hex validation and edge cases")

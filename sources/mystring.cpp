@@ -262,6 +262,11 @@ static std::pair<unsigned, unsigned> get_base32_pair(unsigned group, size_t i)
 
 void base32_decode(const char* input, size_t size, std::string& output)
 {
+    const size_t rem = size % 8;
+    if (rem == 1 || rem == 3 || rem == 6)
+    {
+        throwInvalidArgumentException("Invalid base32 length");
+    }
     output.assign(size * 5 / 8, '\0');
     auto out = (byte*)(output.data());
 
@@ -282,6 +287,8 @@ void base32_decode(const char* input, size_t size, std::string& output)
         out[byte_index] |= p.first;
         if (byte_index + 1 < output.size())
             out[byte_index + 1] |= p.second;
+        else if (p.second != 0)
+            throwInvalidArgumentException("Non-canonical base32 trailing bits");
     }
 }
 
