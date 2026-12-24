@@ -325,6 +325,28 @@ inline uint64_t to_inode_number(const id_type& id)
     return ~from_little_endian<uint64_t>(id.data());
 }
 
+// Compute the big-endian unsigned integer represented by `N` bytes modulo `modulus`.
+// Preferred over CryptoPP::Integer::Modulo, which heap-allocates and has an MSVC-vs-clang-cl ABI
+// mismatch on Windows x64 because CryptoPP::word differs (word64 vs word32) across compilers.
+template <size_t N>
+inline uint32_t big_endian_modulo(const byte* bytes, uint32_t modulus)
+{
+    static_assert(N % 4 == 0, "big_endian_modulo requires byte length to be a multiple of 4");
+    if (modulus == 0)
+    {
+        throw std::invalid_argument("big_endian_modulo requires modulus > 0");
+    }
+    uint32_t rem = 0;
+    for (size_t i = 0; i < N; i += 4)
+    {
+        uint32_t chunk = (static_cast<uint32_t>(bytes[i]) << 24)
+            | (static_cast<uint32_t>(bytes[i + 1]) << 16)
+            | (static_cast<uint32_t>(bytes[i + 2]) << 8) | static_cast<uint32_t>(bytes[i + 3]);
+        rem = static_cast<uint32_t>(((static_cast<uint64_t>(rem) << 32) | chunk) % modulus);
+    }
+    return rem;
+}
+
 struct id_hash
 {
     size_t operator()(const id_type& id) const noexcept

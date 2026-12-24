@@ -306,10 +306,10 @@ TEST_CASE("AESGCMCryptStream header AEAD verification and check=false")
     securefs::generate_random(meta_key.data(), meta_key.size());
     securefs::generate_random(id.data(), id.size());
 
-    constexpr unsigned kBlockSize = 64;
-    constexpr unsigned kIvSize = 12;
-    constexpr unsigned kHeaderSize = 32;
-    constexpr securefs::offset_type kHmacPrefixSize = 32;
+    static constexpr unsigned kBlockSize = 64;
+    static constexpr unsigned kIvSize = 12;
+    static constexpr unsigned kHeaderSize = 32;
+    static constexpr securefs::offset_type kHmacPrefixSize = 32;
 
     auto make_populated = [&](std::shared_ptr<securefs::testing::MemoryStream>& data_mem,
                               std::shared_ptr<securefs::testing::MemoryStream>& meta_mem,

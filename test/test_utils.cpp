@@ -706,4 +706,49 @@ TEST_CASE("myutils bit/hash/key helpers")
         warn_if_key_not_random(random_key, __FILE__, __LINE__);
         warn_if_key_not_random(zero_key.data(), zero_key.size(), __FILE__, __LINE__);
     }
+
+    SUBCASE("big_endian_modulo")
+    {
+        auto ref_mod = [](const byte* data, size_t len, uint32_t mod) -> uint32_t
+        {
+            uint64_t rem = 0;
+            for (size_t i = 0; i < len; ++i)
+            {
+                rem = ((rem << 8) | data[i]) % mod;
+            }
+            return static_cast<uint32_t>(rem);
+        };
+
+        CHECK(big_endian_modulo<0>(nullptr, 1) == 0);
+        CHECK_THROWS_AS(big_endian_modulo<0>(nullptr, 0), std::invalid_argument);
+
+        const byte four[4] = {0x12, 0x34, 0x56, 0x78};
+        CHECK(big_endian_modulo<4>(four, 1) == 0);
+        CHECK(big_endian_modulo<4>(four, 97) == 0x12345678u % 97u);
+        CHECK(big_endian_modulo<4>(four, std::numeric_limits<uint32_t>::max()) == 0x12345678u);
+        CHECK_THROWS_AS(big_endian_modulo<4>(four, 0), std::invalid_argument);
+
+        std::array<byte, 16> max128{};
+        max128.fill(0xFF);
+        // 2^128 - 1 is divisible by 255, 65535, and 2^32 - 1.
+        CHECK(big_endian_modulo<16>(max128.data(), 1) == 0);
+        CHECK(big_endian_modulo<16>(max128.data(), 2) == 1);
+        CHECK(big_endian_modulo<16>(max128.data(), 255) == 0);
+        CHECK(big_endian_modulo<16>(max128.data(), 65535) == 0);
+        CHECK(big_endian_modulo<16>(max128.data(), std::numeric_limits<uint32_t>::max()) == 0);
+        max128.back() = 0xFE;
+        CHECK(big_endian_modulo<16>(max128.data(), std::numeric_limits<uint32_t>::max())
+              == std::numeric_limits<uint32_t>::max() - 1);
+
+        std::array<byte, 32> seq32{};
+        for (size_t i = 0; i < seq32.size(); ++i)
+        {
+            seq32[i] = static_cast<byte>(i * 7 + 3);
+        }
+        for (uint32_t mod : {1u, 2u, 17u, 256u, 4096u, 65537u, 1000000007u, 0xFFFFFFFFu})
+        {
+            CHECK(big_endian_modulo<16>(seq32.data(), mod) == ref_mod(seq32.data(), 16, mod));
+            CHECK(big_endian_modulo<32>(seq32.data(), mod) == ref_mod(seq32.data(), 32, mod));
+        }
+    }
 }

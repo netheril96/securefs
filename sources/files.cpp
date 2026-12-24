@@ -5,7 +5,6 @@
 #include "stat_workaround.h"
 #include "xattr_name.h"
 
-#include <cryptopp/integer.h>
 #include <cryptopp/secblock.h>
 
 #include <utility>
@@ -173,11 +172,8 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
     if (max_padding_size > 0)
     {
         warn_if_key_not_random(generated_keys, sizeof(generated_keys), __FILE__, __LINE__);
-        CryptoPP::Integer integer(generated_keys + 3 * KEY_LENGTH,
-                                  KEY_LENGTH,
-                                  CryptoPP::Integer::UNSIGNED,
-                                  CryptoPP::BIG_ENDIAN_ORDER);
-        auto padding_size = static_cast<unsigned>(integer.Modulo(max_padding_size + 1));
+        auto padding_size
+            = big_endian_modulo<KEY_LENGTH>(generated_keys + 3 * KEY_LENGTH, max_padding_size + 1);
         m_stream = std::make_shared<PaddedStream>(std::move(m_stream), padding_size);
     }
 }
