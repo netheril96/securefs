@@ -215,5 +215,204 @@ namespace
             }
         }
     }
+
+    TEST_CASE("LongNameLookupTable blocks adversarial schemas and unlocks mutex on lock() error")
+    {
+        auto create_raw_db = [](const std::string& path, const std::vector<const char*>& stmts)
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(
+                        path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
+                    == SQLITE_OK);
+            for (const char* sql : stmts)
+            {
+                char* err = nullptr;
+                int rc = sqlite3_exec(raw, sql, nullptr, nullptr, &err);
+                if (err)
+                {
+                    sqlite3_free(err);
+                }
+                REQUIRE(rc == SQLITE_OK);
+            }
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        };
+
+        auto count_rows_raw = [](const std::string& path, const char* table) -> int64_t
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr)
+                    == SQLITE_OK);
+            sqlite3_stmt* stmt = nullptr;
+            std::string sql = std::string("SELECT count(*) FROM ") + table + ";";
+            REQUIRE(sqlite3_prepare_v2(raw, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+            REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+            int64_t count = sqlite3_column_int64(stmt, 0);
+            sqlite3_finalize(stmt);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+            return count;
+        };
+
+        SUBCASE("Recursive CTE view replacing encrypted_mappings is blocked")
+        {
+            testing::TempDir tmp("securefs_lnt_view_");
+            const std::string db_path = tmp.path() + "/.long_names.db";
+            create_raw_db(
+                db_path,
+                {"CREATE VIEW encrypted_mappings(keyed_hash, encrypted_name) AS "
+                 "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 1000000) "
+                 "SELECT 'h1', 'forged' FROM c;"});
+
+            LongNameLookupTable ro(db_path, true);
+            LockGuard<LongNameLookupTable> lg(ro);
+            CHECK_THROWS_AS(ro.lookup("h1"), SQLiteException);
+            CHECK_THROWS_AS(ro.list_hashes(), SQLiteException);
+        }
+
+        SUBCASE("Triggers attached to encrypted_mappings do not fire")
+        {
+            testing::TempDir tmp("securefs_lnt_trig_");
+            const std::string db_path = tmp.path() + "/.long_names.db";
+            create_raw_db(db_path,
+                          {"CREATE TABLE encrypted_mappings ("
+                           "keyed_hash TEXT NOT NULL PRIMARY KEY, encrypted_name TEXT NOT NULL);",
+                           "CREATE TABLE pwned (marker TEXT);",
+                           "CREATE TRIGGER t_before BEFORE INSERT ON encrypted_mappings BEGIN "
+                           "INSERT INTO pwned VALUES ('before'); END;",
+                           "CREATE TRIGGER t_after AFTER INSERT ON encrypted_mappings BEGIN "
+                           "INSERT INTO pwned VALUES ('after'); END;"});
+
+            {
+                LongNameLookupTable rw(db_path, false);
+                LockGuard<LongNameLookupTable> lg(rw);
+                rw.update_mapping("h1", "enc1");
+                CHECK(rw.lookup("h1") == "enc1");
+            }
+            CHECK(count_rows_raw(db_path, "pwned") == 0);
+        }
+
+        SUBCASE("CHECK constraints invoking oversized zeroblob or load_extension are blocked")
+        {
+            {
+                testing::TempDir tmp("securefs_lnt_check_blob_");
+                const std::string db_path = tmp.path() + "/.long_names.db";
+                create_raw_db(db_path,
+                              {"CREATE TABLE encrypted_mappings ("
+                               "keyed_hash TEXT NOT NULL PRIMARY KEY, "
+                               "encrypted_name TEXT NOT NULL "
+                               "CHECK(length(zeroblob(1048577)) >= 0));"});
+
+                LongNameLookupTable rw(db_path, false);
+                LockGuard<LongNameLookupTable> lg(rw);
+                CHECK_THROWS_AS(rw.update_mapping("h1", "enc1"), SQLiteException);
+            }
+            {
+                testing::TempDir tmp("securefs_lnt_check_ext_");
+                const std::string db_path = tmp.path() + "/.long_names.db";
+                sqlite3* raw = nullptr;
+                REQUIRE(
+                    sqlite3_open_v2(
+                        db_path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
+                    == SQLITE_OK);
+                char* err = nullptr;
+                int rc = sqlite3_exec(raw,
+                                      "CREATE TABLE encrypted_mappings ("
+                                      "keyed_hash TEXT NOT NULL PRIMARY KEY, "
+                                      "encrypted_name TEXT NOT NULL "
+                                      "CHECK(load_extension('nonexistent_evil') IS NULL));",
+                                      nullptr,
+                                      nullptr,
+                                      &err);
+                if (err)
+                {
+                    sqlite3_free(err);
+                }
+                REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+                if (rc == SQLITE_OK)
+                {
+                    LongNameLookupTable rw(db_path, false);
+                    LockGuard<LongNameLookupTable> lg(rw);
+                    CHECK_THROWS_AS(rw.update_mapping("h1", "enc1"), SQLiteException);
+                }
+            }
+        }
+
+        SUBCASE("Expression index allocating oversized blob is blocked by SQLITE_LIMIT_LENGTH")
+        {
+            testing::TempDir tmp("securefs_lnt_expridx_");
+            const std::string db_path = tmp.path() + "/.long_names.db";
+            create_raw_db(db_path,
+                          {"CREATE TABLE encrypted_mappings ("
+                           "keyed_hash TEXT NOT NULL PRIMARY KEY, encrypted_name TEXT NOT NULL);",
+                           "CREATE INDEX idx_evil ON encrypted_mappings(zeroblob(1048577));"});
+
+            LongNameLookupTable rw(db_path, false);
+            LockGuard<LongNameLookupTable> lg(rw);
+            CHECK_THROWS_AS(rw.update_mapping("h1", "enc1"), SQLiteException);
+        }
+
+        SUBCASE("Virtual table replacing encrypted_mappings is blocked if supported")
+        {
+            testing::TempDir tmp("securefs_lnt_vtab_");
+            const std::string db_path = tmp.path() + "/.long_names.db";
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(
+                        db_path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
+                    == SQLITE_OK);
+            char* err = nullptr;
+            int rc = sqlite3_exec(
+                raw,
+                "CREATE VIRTUAL TABLE encrypted_mappings USING fts5(keyed_hash, encrypted_name);",
+                nullptr,
+                nullptr,
+                &err);
+            if (err)
+            {
+                sqlite3_free(err);
+            }
+            if (rc == SQLITE_OK)
+            {
+                REQUIRE(sqlite3_exec(raw,
+                                     "INSERT INTO encrypted_mappings VALUES ('h1', 'enc1');",
+                                     nullptr,
+                                     nullptr,
+                                     nullptr)
+                        == SQLITE_OK);
+                REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+
+                LongNameLookupTable ro(db_path, true);
+                LockGuard<LongNameLookupTable> lg(ro);
+                CHECK_THROWS_AS(ro.lookup("h1"), SQLiteException);
+            }
+            else
+            {
+                REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+            }
+        }
+
+        SUBCASE("Repeated lock attempts on corrupt readonly DB do not self-deadlock")
+        {
+            testing::TempDir tmp("securefs_lnt_corrupt_lock_");
+            const std::string db_path = tmp.path() + "/.long_names.db";
+            {
+                auto os = tmp.os_service();
+                auto s = os->open_file_stream(".long_names.db", O_RDWR | O_CREAT | O_TRUNC, 0644);
+                const char garbage[] = "not a sqlite database file at all!";
+                s->write(garbage, 0, sizeof(garbage));
+                s->flush();
+            }
+
+            LongNameLookupTable ro(db_path, true);
+            for (int i = 0; i < 3; ++i)
+            {
+                CHECK_THROWS_AS(
+                    [&]
+                    {
+                        LockGuard<LongNameLookupTable> lg(ro);
+                        (void)ro.lookup("h1");
+                    }(),
+                    SQLiteException);
+            }
+        }
+    }
 }    // namespace
 }    // namespace securefs

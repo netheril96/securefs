@@ -31,9 +31,46 @@ SQLiteDB::SQLiteDB(const char* filename, int flags, const char* vfs)
 {
     ptr_ = std::make_shared<SQLiteDBWrapper>();
     check_sqlite_call(sqlite3_open_v2(filename, &ptr_->db, flags, vfs));
+
+#ifdef SQLITE_DBCONFIG_DEFENSIVE
+    check_sqlite_call(ptr_->db, sqlite3_db_config(ptr_->db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr));
+#endif
+#ifdef SQLITE_DBCONFIG_TRUSTED_SCHEMA
+    check_sqlite_call(ptr_->db,
+                      sqlite3_db_config(ptr_->db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr));
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_TRIGGER
+    check_sqlite_call(ptr_->db,
+                      sqlite3_db_config(ptr_->db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr));
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_VIEW
+    check_sqlite_call(ptr_->db,
+                      sqlite3_db_config(ptr_->db, SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr));
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION
+    check_sqlite_call(
+        ptr_->db, sqlite3_db_config(ptr_->db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr));
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
+    check_sqlite_call(
+        ptr_->db, sqlite3_db_config(ptr_->db, SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, 0, nullptr));
+#endif
+
+    sqlite3_limit(ptr_->db, SQLITE_LIMIT_LENGTH, 1 << 20);
+    sqlite3_limit(ptr_->db, SQLITE_LIMIT_SQL_LENGTH, 65536);
+    sqlite3_limit(ptr_->db, SQLITE_LIMIT_EXPR_DEPTH, 32);
+    sqlite3_limit(ptr_->db, SQLITE_LIMIT_COMPOUND_SELECT, 4);
+    sqlite3_limit(ptr_->db, SQLITE_LIMIT_ATTACHED, 1);
+    sqlite3_limit(ptr_->db, SQLITE_LIMIT_TRIGGER_DEPTH, 0);
 }
 
 void SQLiteDB::set_timeout(int ms) { check_sqlite_call(get(), sqlite3_busy_timeout(get(), ms)); }
+
+void SQLiteDB::set_authorizer(
+    int (*xAuth)(void*, int, const char*, const char*, const char*, const char*), void* user_data)
+{
+    check_sqlite_call(get(), sqlite3_set_authorizer(get(), xAuth, user_data));
+}
 
 void SQLiteDB::exec(const char* sql)
 {

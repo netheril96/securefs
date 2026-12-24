@@ -188,11 +188,11 @@ namespace
         }
 
     protected:
-        AES_SIV& get_siv() { return name_aes_siv_.get(); }
+        AES_SIV& get_siv() const { return name_aes_siv_.get(); }
 
     protected:
         key_type name_master_key_;
-        ThreadLocal<AES_SIV> name_aes_siv_;
+        mutable ThreadLocal<AES_SIV> name_aes_siv_;
     };
 
     class LegacyNameTranslator : public AESSIVBasedNameTranslator
@@ -421,27 +421,7 @@ namespace
                 }
                 else
                 {
-                    aes_buffer.resize(kHashSize + kSIVSize);
-                    CryptoPP::BLAKE2b blake(reinterpret_cast<const byte*>(name_master_key_.data()),
-                                            name_master_key_.size(),
-                                            nullptr,
-                                            0,
-                                            nullptr,
-                                            0,
-                                            false,
-                                            kHashSize);
-                    blake.Update(reinterpret_cast<const byte*>(view.data()), view.size());
-                    std::array<unsigned char, kHashSize> digest;
-                    blake.TruncatedFinal(digest.data(), digest.size());
-                    siv.encrypt_and_authenticate(digest.data(),
-                                                 digest.size(),
-                                                 nullptr,
-                                                 0,
-                                                 aes_buffer.data() + kSIVSize,
-                                                 aes_buffer.data());
-                    base32_encode(aes_buffer.data(), aes_buffer.size(), part);
-                    result.append(part);
-                    result.append(long_name_suffix_);
+                    result.append(compute_long_name_physical_component(view));
                 }
             }
             if (out_encrypted_last_component != nullptr && !splits.empty()
@@ -550,6 +530,16 @@ namespace
             return tmp;
         }
 
+        bool verify_long_name_mapping(std::string_view physical_name,
+                                      std::string_view decrypted_name) const override
+        {
+            if (decrypted_name.size() <= threshold_)
+            {
+                return false;
+            }
+            return compute_long_name_physical_component(decrypted_name) == physical_name;
+        }
+
         unsigned max_virtual_path_component_size(unsigned physical_path_component_size) override
         {
             if (physical_path_component_size * 5 / 8 <= kSIVSize)
@@ -561,6 +551,33 @@ namespace
                 return physical_path_component_size * 5 / 8 - kSIVSize;
             }
             return 65535;
+        }
+
+    private:
+        std::string compute_long_name_physical_component(std::string_view component) const
+        {
+            std::array<unsigned char, kHashSize + kSIVSize> aes_buffer;
+            CryptoPP::BLAKE2b blake(reinterpret_cast<const byte*>(name_master_key_.data()),
+                                    name_master_key_.size(),
+                                    nullptr,
+                                    0,
+                                    nullptr,
+                                    0,
+                                    false,
+                                    kHashSize);
+            blake.Update(reinterpret_cast<const byte*>(component.data()), component.size());
+            std::array<unsigned char, kHashSize> digest;
+            blake.TruncatedFinal(digest.data(), digest.size());
+            get_siv().encrypt_and_authenticate(digest.data(),
+                                               digest.size(),
+                                               nullptr,
+                                               0,
+                                               aes_buffer.data() + kSIVSize,
+                                               aes_buffer.data());
+            std::string physical;
+            base32_encode(aes_buffer.data(), aes_buffer.size(), physical);
+            physical.append(long_name_suffix_);
+            return physical;
         }
     };
 
@@ -651,6 +668,12 @@ namespace
             return delegate_->decrypt_path_from_symlink(path);
         }
 
+        bool verify_long_name_mapping(std::string_view physical_name,
+                                      std::string_view decrypted_name) const override
+        {
+            return delegate_->verify_long_name_mapping(physical_name, decrypted_name);
+        }
+
         unsigned max_virtual_path_component_size(unsigned physical_path_component_size) override
         {
             return delegate_->max_virtual_path_component_size(physical_path_component_size);
@@ -723,33 +746,51 @@ namespace
                     // and missing/corrupt .long_names.db lookups instead of returning true with a
                     // stale *name or throwing std::bad_variant_access.
                     bool ok = std::visit(
-                        Overload{[&](std::string&& decoded)
-                                 {
-                                     decoded.swap(*name);
-                                     return true;
-                                 },
-                                 [](const InvalidNameTag&) { return false; },
-                                 [&](const LongNameTag&) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
-                                 {
-                                     auto&& table = lazy_get_table();
-                                     std::string encrypted_name;
-                                     {
-                                         LockGuard<LongNameLookupTable> lg(table);
-                                         encrypted_name = table.lookup(under_name);
-                                     }
-                                     if (encrypted_name.empty())
-                                     {
-                                         return false;
-                                     }
-                                     auto decoded
-                                         = name_trans_.decrypt_path_component(encrypted_name);
-                                     if (auto* str = std::get_if<std::string>(&decoded))
-                                     {
-                                         str->swap(*name);
-                                         return true;
-                                     }
-                                     return false;
-                                 }},
+                        Overload{
+                            [&](std::string&& decoded)
+                            {
+                                decoded.swap(*name);
+                                return true;
+                            },
+                            [](const InvalidNameTag&) { return false; },
+                            [&](const LongNameTag&) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+                            {
+                                constexpr size_t kMaxEncryptedLongNameSize = 65536;
+                                auto&& table = lazy_get_table();
+                                std::string encrypted_name;
+                                {
+                                    LockGuard<LongNameLookupTable> lg(table);
+                                    encrypted_name = table.lookup(under_name);
+                                }
+                                if (encrypted_name.empty())
+                                {
+                                    return false;
+                                }
+                                if (encrypted_name.size() > kMaxEncryptedLongNameSize)
+                                {
+                                    WARN_LOG("Skipping oversized long-name mapping for %s/%s "
+                                             "(size %zu)",
+                                             dir_abs_path_,
+                                             under_name,
+                                             encrypted_name.size());
+                                    return false;
+                                }
+                                auto decoded = name_trans_.decrypt_path_component(encrypted_name);
+                                if (auto* str = std::get_if<std::string>(&decoded))
+                                {
+                                    if (!name_trans_.verify_long_name_mapping(under_name, *str))
+                                    {
+                                        WARN_LOG("Skipping unverified long-name mapping "
+                                                 "for %s/%s",
+                                                 dir_abs_path_,
+                                                 under_name);
+                                        return false;
+                                    }
+                                    str->swap(*name);
+                                    return true;
+                                }
+                                return false;
+                            }},
                         name_trans_.decrypt_path_component(under_name));
                     if (!ok)
                     {

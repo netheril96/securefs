@@ -17,6 +17,7 @@
 #include <absl/strings/str_split.h>
 #include <absl/utility/utility.h>
 #include <doctest/doctest.h>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
@@ -1329,6 +1330,264 @@ namespace
                     CHECK(std::string_view(out.c_str()) == valid_target);
                 }
             }
+        }
+    }
+
+    TEST_CASE("Lite .long_names.db lookup authentication, corrupt DB non-deadlock, and "
+              "adversarial schema handling")
+    {
+        const key_type raw_key = make_lite_test_key(29);
+        const auto name_key = StrongType<key_type, tNameMasterKey>(raw_key);
+
+        auto make_params = [&](unsigned threshold = 10)
+        {
+            DecryptedSecurefsParams params;
+            params.mutable_size_params()->set_block_size(4096);
+            params.mutable_size_params()->set_iv_size(16);
+            params.mutable_size_params()->set_max_padding_size(0);
+            std::string key_str(reinterpret_cast<const char*>(raw_key.data()), raw_key.size());
+            params.mutable_lite_format_params()->set_content_key(key_str);
+            params.mutable_lite_format_params()->set_padding_key(key_str);
+            params.mutable_lite_format_params()->set_name_key(key_str);
+            params.mutable_lite_format_params()->set_xattr_key(key_str);
+            params.mutable_lite_format_params()->set_long_name_threshold(threshold);
+            params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+            return params;
+        };
+
+        auto list_dir = [](FuseHighLevelOpsBase& ops, const char* path)
+        {
+            fuse_context ctx{};
+            fuse_file_info dinfo{};
+            REQUIRE(ops.vopendir(path, &dinfo, &ctx) == 0);
+            std::vector<std::string> names;
+            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            {
+                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                return 0;
+            };
+            REQUIRE(ops.vreaddir(path, &names, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops.vreleasedir(path, &dinfo, &ctx) == 0);
+            std::sort(names.begin(), names.end());
+            return names;
+        };
+
+        SUBCASE("NameTranslator::verify_long_name_mapping fails closed by default and verifies "
+                "NewStyle + PathNormalizing")
+        {
+            {
+                NameNormalizationFlags flags{};
+                flags.no_op = true;
+                auto noop = make_name_translator(flags, name_key);
+                CHECK_FALSE(noop->verify_long_name_mapping("anything.ll", "long_filename_12345"));
+            }
+            {
+                NameNormalizationFlags flags{};
+                flags.long_name_threshold = 0;
+                auto legacy = make_name_translator(flags, name_key);
+                CHECK_FALSE(legacy->verify_long_name_mapping("anything.ll", "long_filename_12345"));
+            }
+            {
+                NameNormalizationFlags flags{};
+                flags.long_name_threshold = 10;
+                flags.long_name_suffix = ".ll";
+                auto modern = make_name_translator(flags, name_key);
+
+                std::string enc_last;
+                const std::string long_name = "this_name_is_longer_than_ten";
+                const std::string enc_path = modern->encrypt_full_path("/" + long_name, &enc_last);
+                const std::string_view physical = NameTranslator::get_last_component(enc_path);
+
+                CHECK(modern->verify_long_name_mapping(physical, long_name));
+                CHECK_FALSE(modern->verify_long_name_mapping(physical, "different_long_filename"));
+                CHECK_FALSE(modern->verify_long_name_mapping(physical, "short"));
+                CHECK_FALSE(modern->verify_long_name_mapping(physical, "exact_ten!"));
+                CHECK_FALSE(modern->verify_long_name_mapping("wrong_hash.ll", long_name));
+            }
+            {
+                NameNormalizationFlags flags{};
+                flags.should_case_fold = true;
+                flags.should_normalize_nfc = true;
+                flags.long_name_threshold = 10;
+                flags.long_name_suffix = ".ll";
+                auto norm = make_name_translator(flags, name_key);
+
+                std::string enc_last;
+                const std::string enc_path
+                    = norm->encrypt_full_path("/Long_A\xcc\x88_File_Name", &enc_last);
+                const std::string_view physical = NameTranslator::get_last_component(enc_path);
+                auto dec = norm->decrypt_path_component(enc_last);
+                REQUIRE(std::holds_alternative<std::string>(dec));
+                CHECK(norm->verify_long_name_mapping(physical, std::get<std::string>(dec)));
+                CHECK_FALSE(norm->verify_long_name_mapping(physical, "unmatched_long_name"));
+            }
+        }
+
+        SUBCASE("Corrupt .long_names.db with >= 2 .ll entries completes vreaddir without deadlock")
+        {
+            testing::TempDir temp_dir("securefs_lite_corrupt_ldb_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(10), MountOptions{});
+            fuse_context ctx{};
+
+            for (const char* path : {"/short.txt",
+                                     "/first_very_long_filename_alpha.txt",
+                                     "/second_very_long_filename_beta.txt"})
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate(path, 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vrelease(path, &finfo, &ctx) == 0);
+            }
+
+            // Overwrite .long_names.db with corrupt non-SQLite bytes
+            {
+                auto s = root->open_file_stream(
+                    std::string(kLongNameTableFileName), O_WRONLY | O_TRUNC, 0644);
+                const char garbage[] = "corrupt non-sqlite header bytes!!!";
+                s->write(garbage, 0, sizeof(garbage));
+                s->flush();
+            }
+
+            CHECK(list_dir(*ops, "/") == std::vector<std::string>{".", "..", "short.txt"});
+        }
+
+        SUBCASE("Adversarial view replacing encrypted_mappings is skipped cleanly in vreaddir")
+        {
+            testing::TempDir temp_dir("securefs_lite_view_ldb_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(10), MountOptions{});
+            fuse_context ctx{};
+
+            for (const char* path : {"/short.txt", "/very_long_filename_target.txt"})
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate(path, 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vrelease(path, &finfo, &ctx) == 0);
+            }
+
+            // Replace .long_names.db with a recursive CTE view
+            const std::string db_path = root->norm_path_narrowed(kLongNameTableFileName);
+            root->remove_file(std::string(kLongNameTableFileName));
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(
+                        db_path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
+                    == SQLITE_OK);
+            REQUIRE(sqlite3_exec(
+                        raw,
+                        "CREATE VIEW encrypted_mappings(keyed_hash, encrypted_name) AS "
+                        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < "
+                        "100000) SELECT 'k', 'v' FROM c;",
+                        nullptr,
+                        nullptr,
+                        nullptr)
+                    == SQLITE_OK);
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+
+            CHECK(list_dir(*ops, "/") == std::vector<std::string>{".", "..", "short.txt"});
+        }
+
+        SUBCASE("Forged .long_names.db rows (hash mismatch, short name, oversized) are rejected")
+        {
+            testing::TempDir temp_dir("securefs_lite_forged_ldb_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(10), MountOptions{});
+            fuse_context ctx{};
+
+            const char* long_a = "/long_filename_alpha_one.txt";
+            const char* long_b = "/long_filename_beta_two.txt";
+            const char* long_c = "/long_filename_gamma_three.txt";
+            const char* long_ok = "/long_filename_valid_four.txt";
+            for (const char* path : {"/short.txt", long_a, long_b, long_c, long_ok})
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate(path, 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vrelease(path, &finfo, &ctx) == 0);
+            }
+
+            NameNormalizationFlags flags{};
+            flags.long_name_threshold = 10;
+            flags.long_name_suffix = ".ll";
+            auto trans = make_name_translator(flags, name_key);
+
+            std::string enc_a, enc_b, enc_c;
+            const std::string phys_a = std::string(
+                NameTranslator::get_last_component(trans->encrypt_full_path(long_a, &enc_a)));
+            const std::string phys_b = std::string(
+                NameTranslator::get_last_component(trans->encrypt_full_path(long_b, &enc_b)));
+            const std::string phys_c = std::string(
+                NameTranslator::get_last_component(trans->encrypt_full_path(long_c, &enc_c)));
+            const std::string enc_short = std::string(NameTranslator::get_last_component(
+                trans->encrypt_full_path("/short.txt", nullptr)));
+
+            // Tamper .long_names.db directly:
+            // 1. phys_a -> enc_b (valid encrypted long name, but hash mismatch for phys_a)
+            // 2. phys_b -> enc_short (valid encrypted short name <= threshold_)
+            // 3. phys_c -> oversized (> 65536 bytes)
+            const std::string db_path = root->norm_path_narrowed(kLongNameTableFileName);
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(db_path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr)
+                    == SQLITE_OK);
+            auto update_raw = [&](const std::string& hash, const std::string& val)
+            {
+                sqlite3_stmt* stmt = nullptr;
+                REQUIRE(
+                    sqlite3_prepare_v2(
+                        raw,
+                        "UPDATE encrypted_mappings SET encrypted_name = ? WHERE keyed_hash = ?;",
+                        -1,
+                        &stmt,
+                        nullptr)
+                    == SQLITE_OK);
+                REQUIRE(sqlite3_bind_text(
+                            stmt, 1, val.data(), static_cast<int>(val.size()), SQLITE_TRANSIENT)
+                        == SQLITE_OK);
+                REQUIRE(sqlite3_bind_text(
+                            stmt, 2, hash.data(), static_cast<int>(hash.size()), SQLITE_TRANSIENT)
+                        == SQLITE_OK);
+                REQUIRE(sqlite3_step(stmt) == SQLITE_DONE);
+                sqlite3_finalize(stmt);
+            };
+            update_raw(phys_a, enc_b);
+            update_raw(phys_b, enc_short);
+            update_raw(phys_c, std::string(65537, 'A'));
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+
+            // Only the legitimate short file and un-tampered long_ok survive vreaddir
+            CHECK(list_dir(*ops, "/")
+                  == std::vector<std::string>{
+                      ".", "..", "long_filename_valid_four.txt", "short.txt"});
+        }
+
+        SUBCASE("Legitimate long-name create, readdir, rename, unlink with case-fold and NFC")
+        {
+            testing::TempDir temp_dir("securefs_lite_norm_long_");
+            auto root = temp_dir.os_service();
+            MountOptions opts;
+            opts.set_case_fold(true);
+            opts.set_unicode_normalize_nfc(true);
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(10), opts);
+            fuse_context ctx{};
+
+            const std::string orig = "/Long_A\xcc\x88_Original_Filename.txt";
+            const std::string renamed = "/Long_O\xcc\x88_Renamed_Filename.txt";
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate(orig.c_str(), 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vwrite(orig.c_str(), "norm-ok", 7, 0, &finfo, &ctx) == 7);
+                REQUIRE(ops->vrelease(orig.c_str(), &finfo, &ctx) == 0);
+            }
+            CHECK(list_dir(*ops, "/")
+                  == std::vector<std::string>{".", "..", "long_\xc3\xa4_original_filename.txt"});
+
+            REQUIRE(ops->vmkdir("/sub", 0755, &ctx) == 0);
+            const std::string moved = "/sub" + renamed;
+            REQUIRE(ops->vrename(orig.c_str(), moved.c_str(), &ctx) == 0);
+            CHECK(list_dir(*ops, "/") == std::vector<std::string>{".", "..", "sub"});
+            CHECK(list_dir(*ops, "/sub")
+                  == std::vector<std::string>{".", "..", "long_\xc3\xb6_renamed_filename.txt"});
+
+            REQUIRE(ops->vunlink(moved.c_str(), &ctx) == 0);
+            CHECK(list_dir(*ops, "/sub") == std::vector<std::string>{".", ".."});
         }
     }
 }    // namespace

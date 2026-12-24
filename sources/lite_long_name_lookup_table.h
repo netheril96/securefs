@@ -20,7 +20,15 @@ namespace internal
         void lock() ABSL_EXCLUSIVE_LOCK_FUNCTION(*this) ABSL_NO_THREAD_SAFETY_ANALYSIS
         {
             db_.mutex().lock();
-            begin();
+            try
+            {
+                begin();
+            }
+            catch (...)
+            {
+                db_.mutex().unlock();
+                throw;
+            }
         }
 
         void unlock() ABSL_UNLOCK_FUNCTION(*this) ABSL_NO_THREAD_SAFETY_ANALYSIS

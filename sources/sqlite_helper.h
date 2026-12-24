@@ -18,6 +18,9 @@ public:
     SQLiteDB() = default;
     SQLiteDB(const char* filename, int flags, const char* vfs);
     void set_timeout(int ms);
+    void
+    set_authorizer(int (*xAuth)(void*, int, const char*, const char*, const char*, const char*),
+                   void* user_data);
     void exec(const char* sql);
 
     sqlite3* get() noexcept { return ptr_ ? ptr_->db : nullptr; }

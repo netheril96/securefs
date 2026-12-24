@@ -168,5 +168,106 @@ namespace
         SQLiteStatement bad(db, "SELECT * FROM nonexistent_table;");
         CHECK_THROWS_AS(bad.step(), SQLiteException);
     }
+
+    TEST_CASE("SQLiteDB hardening disables views, triggers, oversized blobs, and honors authorizer")
+    {
+        testing::TempDir tmp("securefs_sqlite_harden_");
+        const std::string db_path = tmp.path() + "/adversarial.db";
+
+        // Build an adversarial database via raw sqlite3_open_v2 (without SQLiteDB hardening)
+        {
+            sqlite3* raw = nullptr;
+            REQUIRE(sqlite3_open_v2(
+                        db_path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr)
+                    == SQLITE_OK);
+            auto exec_raw = [&](const char* sql)
+            {
+                char* err = nullptr;
+                int rc = sqlite3_exec(raw, sql, nullptr, nullptr, &err);
+                if (err)
+                {
+                    sqlite3_free(err);
+                }
+                REQUIRE(rc == SQLITE_OK);
+            };
+            exec_raw("CREATE TABLE base (k TEXT PRIMARY KEY, v TEXT);");
+            exec_raw("CREATE TABLE side_effect (hit INTEGER);");
+            exec_raw("CREATE VIEW malicious_view AS SELECT 'spoofed' AS k, 'val' AS v;");
+            exec_raw("CREATE TRIGGER evil_trig AFTER INSERT ON base BEGIN "
+                     "INSERT INTO side_effect VALUES (1); END;");
+            REQUIRE(sqlite3_close(raw) == SQLITE_OK);
+        }
+
+        // Open through hardened SQLiteDB
+        {
+            SQLiteDB db(db_path.c_str(), SQLITE_OPEN_READWRITE, nullptr);
+
+            // Verify hardening flags and limits directly
+            int val = -1;
+#ifdef SQLITE_DBCONFIG_DEFENSIVE
+            REQUIRE(sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, -1, &val) == SQLITE_OK);
+            CHECK(val == 1);
+#endif
+#ifdef SQLITE_DBCONFIG_TRUSTED_SCHEMA
+            REQUIRE(sqlite3_db_config(db.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, -1, &val)
+                    == SQLITE_OK);
+            CHECK(val == 0);
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_TRIGGER
+            REQUIRE(sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_TRIGGER, -1, &val)
+                    == SQLITE_OK);
+            CHECK(val == 0);
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_VIEW
+            REQUIRE(sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_VIEW, -1, &val)
+                    == SQLITE_OK);
+            CHECK(val == 0);
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION
+            REQUIRE(sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, -1, &val)
+                    == SQLITE_OK);
+            CHECK(val == 0);
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
+            REQUIRE(sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, -1, &val)
+                    == SQLITE_OK);
+            CHECK(val == 0);
+#endif
+            CHECK(sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, -1) == (1 << 20));
+            CHECK(sqlite3_limit(db.get(), SQLITE_LIMIT_SQL_LENGTH, -1) == 65536);
+            CHECK(sqlite3_limit(db.get(), SQLITE_LIMIT_EXPR_DEPTH, -1) == 32);
+            CHECK(sqlite3_limit(db.get(), SQLITE_LIMIT_COMPOUND_SELECT, -1) == 4);
+            CHECK(sqlite3_limit(db.get(), SQLITE_LIMIT_ATTACHED, -1) == 1);
+            CHECK(sqlite3_limit(db.get(), SQLITE_LIMIT_TRIGGER_DEPTH, -1) == 0);
+
+            // Views are disabled (SQLITE_DBCONFIG_ENABLE_VIEW = 0)
+            CHECK_THROWS_AS(db.exec("SELECT * FROM malicious_view;"), SQLiteException);
+
+            // Triggers do not fire (SQLITE_DBCONFIG_ENABLE_TRIGGER = 0)
+            db.exec("INSERT INTO base (k, v) VALUES ('a', 'b');");
+            SQLiteStatement count_q(db, "SELECT count(*) FROM side_effect;");
+            REQUIRE(count_q.step());
+            CHECK(count_q.get_int(0) == 0);
+
+            // SQLITE_LIMIT_LENGTH = 1 MiB blocks oversized values
+            CHECK_THROWS_AS(db.exec("SELECT zeroblob(1048577);"), SQLiteException);
+
+            // SQLITE_LIMIT_EXPR_DEPTH = 32 blocks deeply nested expressions
+            std::string deep_expr = "SELECT ";
+            for (int i = 0; i < 40; ++i)
+                deep_expr += "(";
+            deep_expr += "1";
+            for (int i = 0; i < 40; ++i)
+                deep_expr += "+1)";
+            deep_expr += ";";
+            CHECK_THROWS_AS(db.exec(deep_expr.c_str()), SQLiteException);
+
+            // Authorizer rejects unauthorized operations
+            auto deny_all = [](void*, int, const char*, const char*, const char*, const char*)
+            { return SQLITE_DENY; };
+            db.set_authorizer(deny_all, nullptr);
+            CHECK_THROWS_AS(db.exec("SELECT 1;"), SQLiteException);
+        }
+    }
 }    // namespace
 }    // namespace securefs

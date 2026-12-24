@@ -227,6 +227,12 @@ struct NameTranslator : public Object
     virtual std::string encrypt_path_for_symlink(std::string_view path) = 0;
     virtual std::string decrypt_path_from_symlink(std::string_view path) = 0;
 
+    virtual bool verify_long_name_mapping(std::string_view physical_name,
+                                          std::string_view decrypted_name) const
+    {
+        return false;
+    }
+
     virtual unsigned max_virtual_path_component_size(unsigned physical_path_component_size) = 0;
 
     static std::string_view get_last_component(std::string_view path);
