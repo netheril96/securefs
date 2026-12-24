@@ -10,13 +10,18 @@
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
+#include <argon2.h>
+#include <cryptopp/aes.h>
+#include <cryptopp/gcm.h>
 #include <doctest/doctest.h>
 #include <google/protobuf/util/json_util.h>
 #include <google/protobuf/util/message_differencer.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -122,8 +127,10 @@ namespace
                               ->as_string();
                     try
                     {
-                        params.emplace_back(
-                            decrypt(content, as_byte_span(password), key_stream.get()));
+                        bool is_legacy_json = false;
+                        params.emplace_back(decrypt(
+                            content, as_byte_span(password), key_stream.get(), &is_legacy_json));
+                        CHECK(is_legacy_json);
                     }
                     catch (const PasswordOrKeyfileIncorrectException&)
                     {
@@ -213,7 +220,10 @@ namespace
 
                 auto content = root.open_file_stream(absl::StrCat(dir_name, "/", name), O_RDONLY, 0)
                                    ->as_string();
-                params.emplace_back(decrypt(content, as_byte_span(password), key_stream.get()));
+                bool is_legacy_json = true;
+                params.emplace_back(
+                    decrypt(content, as_byte_span(password), key_stream.get(), &is_legacy_json));
+                CHECK_FALSE(is_legacy_json);
                 ++total_cases;
 
                 // Round-trip encrypt -> decrypt matches
@@ -438,9 +448,11 @@ namespace
                 bad.mutable_encrypted_key()->set_iv("");
                 expect_bad_legacy(bad);
             }
+            for (size_t iv_bytes : {size_t{1}, size_t{4}, size_t{8}, size_t{11}, size_t{33}})
             {
+                CAPTURE(iv_bytes);
                 auto bad = make_valid_legacy_params();
-                bad.mutable_encrypted_key()->set_iv(std::string(66, 'b'));    // 33 bytes
+                bad.mutable_encrypted_key()->set_iv(std::string(iv_bytes * 2, 'b'));
                 expect_bad_legacy(bad);
             }
             {
@@ -476,6 +488,154 @@ namespace
                 auto bad = make_valid_legacy_params(4);
                 bad.mutable_encrypted_key()->set_ciphertext(std::string(hex_len, 'd'));
                 expect_bad_legacy(bad);
+            }
+        }
+
+        SUBCASE("SizeParams bounds enforced in validate_size_params, encrypt, and decrypt")
+        {
+            // Valid exact boundaries pass validate_size_params and encrypt/decrypt round-trip
+            for (unsigned iv_sz : {kMinIvSize, kMaxIvSize})
+            {
+                for (unsigned blk_sz : {kMinBlockSize, kMaxBlockSize})
+                {
+                    for (unsigned pad_sz : {0u, kMaxPaddingSize})
+                    {
+                        auto dec = make_sample_decrypted_params();
+                        dec.mutable_size_params()->set_iv_size(iv_sz);
+                        dec.mutable_size_params()->set_block_size(blk_sz);
+                        dec.mutable_size_params()->set_max_padding_size(pad_sz);
+                        CHECK_NOTHROW(validate_size_params(dec.size_params()));
+                    }
+                }
+            }
+            {
+                auto dec = make_sample_decrypted_params();
+                dec.mutable_size_params()->set_iv_size(kMaxIvSize);
+                dec.mutable_size_params()->set_block_size(kMaxBlockSize);
+                dec.mutable_size_params()->set_max_padding_size(kMaxPaddingSize);
+                auto enc = encrypt(dec, fast_argon2id_params(), pw, nullptr);
+                bool is_legacy_json = true;
+                auto roundtrip = decrypt(enc.SerializeAsString(), pw, nullptr, &is_legacy_json);
+                CHECK_FALSE(is_legacy_json);
+                CHECK(roundtrip.size_params().iv_size() == kMaxIvSize);
+                CHECK(roundtrip.size_params().block_size() == kMaxBlockSize);
+                CHECK(roundtrip.size_params().max_padding_size() == kMaxPaddingSize);
+            }
+
+            // Helper to bypass encrypt() validation and craft an authenticated protobuf config
+            // carrying out-of-range SizeParams to verify decrypt(EncryptedSecurefsParams) rejects.
+            auto craft_encrypted_raw = [&](const DecryptedSecurefsParams& bad_dec)
+            {
+                EncryptedSecurefsParams enc;
+                enc.set_salt(std::string(32, '\x11'));
+                enc.set_iv(std::string(12, '\x22'));
+                enc.mutable_mac()->resize(16);
+                *enc.mutable_argon2id_params() = fast_argon2id_params();
+
+                key_type key{};
+                int rc = ::argon2id_hash_raw(enc.argon2id_params().time_cost(),
+                                             enc.argon2id_params().memory_cost(),
+                                             enc.argon2id_params().parallelism(),
+                                             pw.data(),
+                                             pw.size(),
+                                             reinterpret_cast<const byte*>(enc.salt().data()),
+                                             enc.salt().size(),
+                                             key.data(),
+                                             key.size());
+                REQUIRE(rc == 0);
+
+                std::string pt = bad_dec.SerializeAsString();
+                enc.mutable_ciphertext()->resize(pt.size());
+                CryptoPP::GCM<CryptoPP::AES>::Encryption aes;
+                aes.SetKeyWithIV(key.data(),
+                                 key.size(),
+                                 reinterpret_cast<const byte*>(enc.iv().data()),
+                                 enc.iv().size());
+                aes.EncryptAndAuthenticate(
+                    reinterpret_cast<byte*>(enc.mutable_ciphertext()->data()),
+                    reinterpret_cast<byte*>(enc.mutable_mac()->data()),
+                    16,
+                    reinterpret_cast<const byte*>(enc.iv().data()),
+                    12,
+                    nullptr,
+                    0,
+                    reinterpret_cast<const byte*>(pt.data()),
+                    pt.size());
+                return enc;
+            };
+
+            auto expect_bad_size_params = [&](const DecryptedSecurefsParams& bad_dec)
+            {
+                CHECK_THROWS_AS(validate_size_params(bad_dec.size_params()),
+                                InvalidArgumentException);
+                CHECK_THROWS_AS(encrypt(bad_dec, fast_argon2id_params(), pw, nullptr),
+                                InvalidArgumentException);
+                auto crafted = craft_encrypted_raw(bad_dec);
+                CHECK_THROWS_AS(decrypt(crafted, pw, nullptr), InvalidArgumentException);
+                CHECK_THROWS_AS(decrypt(crafted.SerializeAsString(), pw, nullptr),
+                                InvalidArgumentException);
+            };
+
+            for (unsigned bad_iv : {0u, 1u, 11u, 33u})
+            {
+                CAPTURE(bad_iv);
+                auto bad = make_sample_decrypted_params();
+                bad.mutable_size_params()->set_iv_size(bad_iv);
+                expect_bad_size_params(bad);
+
+                // Legacy JSON rejects before KDF work (huge Argon2id cost would fail/OOM if run)
+                auto legacy = make_valid_legacy_params();
+                legacy.set_pbkdf("argon2id");
+                legacy.set_iterations(1000000);
+                legacy.set_argon2_m_cost(100000000);
+                legacy.set_argon2_p(1);
+                legacy.set_iv_size(bad_iv);
+                CHECK_THROWS_AS(decrypt(legacy, pw, nullptr), InvalidArgumentException);
+                CHECK_THROWS_AS(decrypt(to_json_string(legacy), pw, nullptr),
+                                InvalidArgumentException);
+            }
+
+            for (unsigned bad_block : {0u, 31u, kMaxBlockSize + 1})
+            {
+                CAPTURE(bad_block);
+                auto bad = make_sample_decrypted_params();
+                bad.mutable_size_params()->set_block_size(bad_block);
+                expect_bad_size_params(bad);
+
+                auto legacy = make_valid_legacy_params();
+                legacy.set_pbkdf("argon2id");
+                legacy.set_iterations(1000000);
+                legacy.set_argon2_m_cost(100000000);
+                legacy.set_argon2_p(1);
+                legacy.set_block_size(bad_block);
+                CHECK_THROWS_AS(decrypt(legacy, pw, nullptr), InvalidArgumentException);
+                CHECK_THROWS_AS(decrypt(to_json_string(legacy), pw, nullptr),
+                                InvalidArgumentException);
+            }
+
+            for (unsigned bad_pad : {kMaxPaddingSize + 1, std::numeric_limits<uint32_t>::max()})
+            {
+                CAPTURE(bad_pad);
+                auto bad = make_sample_decrypted_params();
+                bad.mutable_size_params()->set_max_padding_size(bad_pad);
+                expect_bad_size_params(bad);
+
+                auto legacy = make_valid_legacy_params();
+                legacy.set_pbkdf("argon2id");
+                legacy.set_iterations(1000000);
+                legacy.set_argon2_m_cost(100000000);
+                legacy.set_argon2_p(1);
+                legacy.set_max_padding(bad_pad);
+                CHECK_THROWS_AS(decrypt(legacy, pw, nullptr), InvalidArgumentException);
+                CHECK_THROWS_AS(decrypt(to_json_string(legacy), pw, nullptr),
+                                InvalidArgumentException);
+            }
+
+            // Missing size_params in decrypted protobuf fails closed
+            {
+                auto bad = make_sample_decrypted_params();
+                bad.clear_size_params();
+                expect_bad_size_params(bad);
             }
         }
     }

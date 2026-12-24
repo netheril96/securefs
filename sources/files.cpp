@@ -133,6 +133,10 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
     , m_time_now(std::move(time_now))
     , m_stream()
 {
+    if (max_padding_size > kMaxPaddingSize)
+    {
+        throwInvalidArgumentException("Max padding size exceeds 64 MiB");
+    }
     warn_if_key_not_random(key_, __FILE__, __LINE__);
     std::array<key_type, 4> generated_keys;
     static_assert(sizeof(generated_keys) == 4 * KEY_LENGTH,

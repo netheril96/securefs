@@ -341,6 +341,19 @@ namespace internal
 
         const id_type& id() const noexcept { return m_id; }
 
+        static unsigned validate_ctor_params(unsigned block_size, unsigned iv_size)
+        {
+            if (iv_size < kMinIvSize || iv_size > kMaxIvSize)
+            {
+                throwInvalidArgumentException("IV size must be between 12 and 32 bytes");
+            }
+            if (block_size < kMinBlockSize || block_size > kMaxBlockSize)
+            {
+                throwInvalidArgumentException("Block size must be between 32 bytes and 16 MiB");
+            }
+            return block_size;
+        }
+
     public:
         explicit AESGCMCryptStream(std::shared_ptr<StreamBase> data_stream,
                                    std::shared_ptr<StreamBase> meta_stream,
@@ -351,7 +364,7 @@ namespace internal
                                    unsigned block_size,
                                    unsigned iv_size,
                                    unsigned header_size)
-            : BlockBasedStream(block_size)
+            : BlockBasedStream(validate_ctor_params(block_size, iv_size))
             , m_stream(std::move(data_stream))
             , m_metastream(meta_key, id_, std::move(meta_stream), check)
             , m_id(id_)

@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -66,6 +67,18 @@ unsigned StreamOpener::compute_padding(const std::array<unsigned char, 16>& id)
 
 void StreamOpener::validate()
 {
+    if (iv_size_ < kMinIvSize || iv_size_ > kMaxIvSize)
+    {
+        throwInvalidArgumentException("IV size must be between 12 and 32 bytes");
+    }
+    if (block_size_ < kMinBlockSize || block_size_ > kMaxBlockSize)
+    {
+        throwInvalidArgumentException("Block size must be between 32 bytes and 16 MiB");
+    }
+    if (max_padding_size_ > kMaxPaddingSize)
+    {
+        throwInvalidArgumentException("Max padding size exceeds 64 MiB");
+    }
     warn_if_key_not_random(content_master_key_, __FILE__, __LINE__);
     if (max_padding_size_ > 0)
     {
@@ -127,6 +140,10 @@ size_t XattrCryptor::infer_decrypted_size(size_t encrypted_size)
 }
 size_t XattrCryptor::infer_encrypted_size(size_t decrypted_size)
 {
+    if (decrypted_size > std::numeric_limits<size_t>::max() - iv_size_ - kMacSize)
+    {
+        throwInvalidArgumentException("Decrypted xattr size too large");
+    }
     return decrypted_size + iv_size_ + kMacSize;
 }
 

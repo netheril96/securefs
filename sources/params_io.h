@@ -18,6 +18,7 @@ class PasswordOrKeyfileIncorrectException : public std::exception
 public:
     const char* what() const noexcept override { return "Password/keyfile is incorrect"; }
 };
+void validate_size_params(const DecryptedSecurefsParams::SizeParams& size_params);
 DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
                                 absl::Span<const byte> password,
                                 /* nullable */ StreamBase* key_stream);
@@ -26,7 +27,8 @@ DecryptedSecurefsParams decrypt(const EncryptedSecurefsParams& encparams,
                                 /* nullable */ StreamBase* key_stream);
 DecryptedSecurefsParams decrypt(std::string_view content,
                                 absl::Span<const byte> password,
-                                /* nullable */ StreamBase* key_stream);
+                                /* nullable */ StreamBase* key_stream,
+                                /* nullable */ bool* is_legacy_json = nullptr);
 EncryptedSecurefsParams encrypt(const DecryptedSecurefsParams& decparams,
                                 const EncryptedSecurefsParams::Argon2idParams& argon2id_params,
                                 absl::Span<const byte> password,

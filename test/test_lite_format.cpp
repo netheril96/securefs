@@ -21,7 +21,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -227,6 +229,31 @@ namespace
                 unverified.decrypt(tampered.data(), tampered.size(), out.data(), out.size());
             }
         }
+
+        SUBCASE("XattrCryptor iv_size bounds and infer_encrypted_size overflow protection")
+        {
+            for (unsigned bad_iv : {0u, 1u, 11u, 33u})
+            {
+                CAPTURE(bad_iv);
+                CHECK_THROWS_AS(XattrCryptor(StrongType<key_type, tXattrMasterKey>(key),
+                                             StrongType<unsigned, tIvSize>(bad_iv),
+                                             StrongType<bool, tVerify>(true)),
+                                InvalidArgumentException);
+            }
+            CHECK_NOTHROW(XattrCryptor(StrongType<key_type, tXattrMasterKey>(key),
+                                       StrongType<unsigned, tIvSize>(kMinIvSize),
+                                       StrongType<bool, tVerify>(true)));
+            CHECK_NOTHROW(XattrCryptor(StrongType<key_type, tXattrMasterKey>(key),
+                                       StrongType<unsigned, tIvSize>(kMaxIvSize),
+                                       StrongType<bool, tVerify>(true)));
+
+            const size_t max_safe
+                = std::numeric_limits<size_t>::max() - kIvSize - XattrCryptor::kMacSize;
+            CHECK(cryptor.infer_encrypted_size(max_safe) == std::numeric_limits<size_t>::max());
+            CHECK_THROWS_AS(cryptor.infer_encrypted_size(max_safe + 1), InvalidArgumentException);
+            CHECK_THROWS_AS(cryptor.infer_encrypted_size(std::numeric_limits<size_t>::max()),
+                            InvalidArgumentException);
+        }
     }
 
     TEST_CASE("Lite FuseHighLevelOps::vgetxattr oversized buffer, size==0, and truncation")
@@ -377,26 +404,53 @@ namespace
             CHECK(opener.open(std::make_shared<testing::MemoryStream>()) != nullptr);
         }
 
-        // Invalid iv_size and block_size throw on open()
+        // Invalid iv_size, block_size, and max_padding_size throw in constructor
+        for (unsigned bad_iv : {0u, 1u, 8u, 11u, 33u})
         {
-            StreamOpener bad_iv(StrongType<key_type, tContentMasterKey>(content_key),
-                                StrongType<key_type, tPaddingMasterKey>(zero_key),
-                                StrongType<unsigned, tBlockSize>(4096),
-                                StrongType<unsigned, tIvSize>(8),
-                                StrongType<unsigned, tMaxPaddingSize>(0),
-                                StrongType<bool, tVerify>(true));
-            CHECK_THROWS_AS(bad_iv.open(std::make_shared<testing::MemoryStream>()),
-                            InvalidArgumentException);
-
-            StreamOpener bad_block(StrongType<key_type, tContentMasterKey>(content_key),
-                                   StrongType<key_type, tPaddingMasterKey>(zero_key),
-                                   StrongType<unsigned, tBlockSize>(16),
-                                   StrongType<unsigned, tIvSize>(16),
-                                   StrongType<unsigned, tMaxPaddingSize>(0),
-                                   StrongType<bool, tVerify>(true));
-            CHECK_THROWS_AS(bad_block.open(std::make_shared<testing::MemoryStream>()),
+            CAPTURE(bad_iv);
+            CHECK_THROWS_AS(StreamOpener(StrongType<key_type, tContentMasterKey>(content_key),
+                                         StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                         StrongType<unsigned, tBlockSize>(4096),
+                                         StrongType<unsigned, tIvSize>(bad_iv),
+                                         StrongType<unsigned, tMaxPaddingSize>(0),
+                                         StrongType<bool, tVerify>(true)),
                             InvalidArgumentException);
         }
+        for (unsigned bad_block : {0u, 16u, 31u, kMaxBlockSize + 1})
+        {
+            CAPTURE(bad_block);
+            CHECK_THROWS_AS(StreamOpener(StrongType<key_type, tContentMasterKey>(content_key),
+                                         StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                         StrongType<unsigned, tBlockSize>(bad_block),
+                                         StrongType<unsigned, tIvSize>(16),
+                                         StrongType<unsigned, tMaxPaddingSize>(0),
+                                         StrongType<bool, tVerify>(true)),
+                            InvalidArgumentException);
+        }
+        for (unsigned bad_pad : {kMaxPaddingSize + 1, std::numeric_limits<uint32_t>::max()})
+        {
+            CAPTURE(bad_pad);
+            CHECK_THROWS_AS(StreamOpener(StrongType<key_type, tContentMasterKey>(content_key),
+                                         StrongType<key_type, tPaddingMasterKey>(pad_key),
+                                         StrongType<unsigned, tBlockSize>(4096),
+                                         StrongType<unsigned, tIvSize>(16),
+                                         StrongType<unsigned, tMaxPaddingSize>(bad_pad),
+                                         StrongType<bool, tVerify>(true)),
+                            InvalidArgumentException);
+        }
+        // Valid exact boundary values succeed
+        CHECK_NOTHROW(StreamOpener(StrongType<key_type, tContentMasterKey>(content_key),
+                                   StrongType<key_type, tPaddingMasterKey>(pad_key),
+                                   StrongType<unsigned, tBlockSize>(kMinBlockSize),
+                                   StrongType<unsigned, tIvSize>(kMinIvSize),
+                                   StrongType<unsigned, tMaxPaddingSize>(kMaxPaddingSize),
+                                   StrongType<bool, tVerify>(true)));
+        CHECK_NOTHROW(StreamOpener(StrongType<key_type, tContentMasterKey>(content_key),
+                                   StrongType<key_type, tPaddingMasterKey>(zero_key),
+                                   StrongType<unsigned, tBlockSize>(kMaxBlockSize),
+                                   StrongType<unsigned, tIvSize>(kMaxIvSize),
+                                   StrongType<unsigned, tMaxPaddingSize>(0),
+                                   StrongType<bool, tVerify>(true)));
     }
 
     TEST_CASE("Lite NameTranslator variants, thresholds, symlink chunking, and max_virtual_path")

@@ -29,6 +29,10 @@ namespace
             , padding_aes(padding_aes)
             , max_padding_size(max_padding_size)
         {
+            if (max_padding_size > kMaxPaddingSize)
+            {
+                throwInvalidArgumentException("Max padding size exceeds 64 MiB");
+            }
         }
         virtual void compute_session_key(const std::array<unsigned char, 16>& id,
                                          std::array<unsigned char, 16>& outkey) override
@@ -86,12 +90,12 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
     , m_padding_size(0)
     , m_check(check)
 {
-    if (m_iv_size < 12 || m_iv_size > 32)
+    if (m_iv_size < kMinIvSize || m_iv_size > kMaxIvSize)
         throwInvalidArgumentException("IV size too small or too large");
     if (!m_stream)
         throwInvalidArgumentException("Null stream");
-    if (block_size < 32)
-        throwInvalidArgumentException("Block size too small");
+    if (block_size < kMinBlockSize || block_size > kMaxBlockSize)
+        throwInvalidArgumentException("Block size too small or too large");
 
     std::array<byte, get_id_size()> id, session_key;
     auto rc = m_stream->read(id.data(), 0, id.size());
@@ -99,9 +103,11 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
     if (rc == 0)
     {
         generate_random(id.data(), id.size());
-        m_stream->write(id.data(), 0, id.size());
         m_padding_size = calc.compute_padding(id);
+        if (m_padding_size > kMaxPaddingSize)
+            throwInvalidArgumentException("Padding size too large");
         m_auxiliary.resize(sizeof(std::uint32_t) + m_padding_size, 0);
+        m_stream->write(id.data(), 0, id.size());
         if (m_padding_size)
         {
             generate_random(m_auxiliary.data(), m_auxiliary.size());
@@ -115,6 +121,8 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
     else
     {
         m_padding_size = calc.compute_padding(id);
+        if (m_padding_size > kMaxPaddingSize)
+            throwInvalidArgumentException("Padding size too large");
         m_auxiliary.resize(sizeof(std::uint32_t) + m_padding_size, 0);
         if (m_padding_size
             && m_stream->read(m_auxiliary.data() + sizeof(std::uint32_t), id.size(), m_padding_size)
@@ -282,6 +290,10 @@ unsigned default_compute_padding(unsigned max_padding,
     if (!max_padding)
     {
         return 0;
+    }
+    if (max_padding > kMaxPaddingSize)
+    {
+        throwInvalidArgumentException("Max padding size exceeds 64 MiB");
     }
     PODArray<byte, 16> transformed;
     padding_aes.ProcessData(transformed.data(), id, id_size);

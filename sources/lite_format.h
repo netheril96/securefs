@@ -255,6 +255,10 @@ private:
         , iv_size_(iv_size)
         , verify_(verify)
     {
+        if (iv_size_ < kMinIvSize || iv_size_ > kMaxIvSize)
+        {
+            throwInvalidArgumentException("IV size must be between 12 and 32 bytes");
+        }
     }
 
 public:

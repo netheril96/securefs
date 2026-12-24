@@ -10,6 +10,12 @@
 namespace securefs
 {
 
+inline constexpr unsigned kMinIvSize = 12;
+inline constexpr unsigned kMaxIvSize = 32;
+inline constexpr unsigned kMinBlockSize = 32;
+inline constexpr unsigned kMaxBlockSize = 16u * 1024u * 1024u;      // 16 MiB
+inline constexpr unsigned kMaxPaddingSize = 64u * 1024u * 1024u;    // 64 MiB
+
 /**
  * Base classes for byte streams.
  **/

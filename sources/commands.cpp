@@ -305,12 +305,13 @@ public:
 
     int execute() override
     {
-        OSService::get_default().ensure_directory(single_pass_holder_.data_dir.getValue(), 0755);
-
         DecryptedSecurefsParams params;
         params.mutable_size_params()->set_iv_size(iv_size.getValue());
         params.mutable_size_params()->set_block_size(block_size.getValue());
         params.mutable_size_params()->set_max_padding_size(max_padding.getValue());
+        validate_size_params(params.size_params());
+
+        OSService::get_default().ensure_directory(single_pass_holder_.data_dir.getValue(), 0755);
 
         if (absl::EqualsIgnoreCase(format.getValue(), "lite") || format.getValue() == "4")
         {
@@ -450,6 +451,10 @@ public:
         if (oldpass.isSet())
         {
             assign(oldpass.getValue(), old_password);
+            if (!oldpass.getValue().empty())
+            {
+                secure_wipe(&oldpass.getValue()[0], oldpass.getValue().size());
+            }
         }
         else if (old_key_file.getValue().empty() || askoldpass.getValue())
         {
@@ -463,6 +468,10 @@ public:
         if (newpass.isSet())
         {
             assign(newpass.getValue(), new_password);
+            if (!newpass.getValue().empty())
+            {
+                secure_wipe(&newpass.getValue()[0], newpass.getValue().size());
+            }
         }
         else if (new_key_file.getValue().empty() || asknewpass.getValue())
         {
@@ -480,17 +489,25 @@ public:
         byte buffer[16];
         generate_random(buffer, array_length(buffer));
         auto tmp_path = original_path + hexify(buffer, array_length(buffer));
-        auto stream = OSService::get_default().open_file_stream(original_path, O_RDONLY, 0644);
+        bool is_legacy_json = false;
         auto params = decrypt(
             OSService::get_default().open_file_stream(original_path, O_RDONLY, 0644)->as_string(),
             {old_password.data(), old_password.size()},
-            maybe_open_key_stream(old_key_file).get());
+            maybe_open_key_stream(old_key_file).get(),
+            &is_legacy_json);
+        if (is_legacy_json)
+        {
+            WARN_LOG("Legacy JSON configuration %s has unauthenticated parameters (block_size, "
+                     "iv_size, max_padding); sealing them into the encrypted configuration format. "
+                     "Verify these parameters if the storage backend is untrusted.",
+                     original_path);
+        }
         auto encrypted_data = encrypt(params,
                                       argon2.to_params(),
                                       {new_password.data(), new_password.size()},
                                       maybe_open_key_stream(new_key_file).get())
                                   .SerializeAsString();
-        stream = OSService::get_default().open_file_stream(
+        auto stream = OSService::get_default().open_file_stream(
             tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
         DEFER(if (has_uncaught_exceptions()) {
             OSService::get_default().remove_file_nothrow(tmp_path);
@@ -850,8 +867,12 @@ private:
             return internal_mount(internal_mount_data);
 
         std::array<std::string_view, 2> args = {executable_name_, "protomount"};
-        auto child = OSService::execute_child_process_with_data(
-            args, internal_mount_data.SerializeAsString());
+        std::unique_ptr<OSService::ChildProcess> child;
+        {
+            std::string serialized = internal_mount_data.SerializeAsString();
+            DEFER(secure_wipe(serialized.data(), serialized.size()));
+            child = OSService::execute_child_process_with_data(args, serialized);
+        }
         while (true)
         {
             if (is_mounted_by_fuse(mount_point.getValue()))
@@ -998,10 +1019,19 @@ public:
     int execute() override
     {
         auto real_config_path = single_pass_holder_.get_real_config_path_for_reading();
+        bool is_legacy_json = false;
         auto params = decrypt(
             OSService::get_default().open_file_stream(real_config_path, O_RDONLY, 0)->as_string(),
             {single_pass_holder_.password.data(), single_pass_holder_.password.size()},
-            maybe_open_key_stream(single_pass_holder_.keyfile.getValue()).get());
+            maybe_open_key_stream(single_pass_holder_.keyfile.getValue()).get(),
+            &is_legacy_json);
+        if (is_legacy_json)
+        {
+            WARN_LOG("Legacy JSON configuration %s has unauthenticated parameters (block_size, "
+                     "iv_size, max_padding); sealing them into the encrypted configuration format. "
+                     "Verify these parameters if the storage backend is untrusted.",
+                     real_config_path);
+        }
         if (!params.has_lite_format_params())
         {
             throw_runtime_error("This command is only available for lite format repositories.");

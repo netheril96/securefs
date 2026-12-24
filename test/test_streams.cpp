@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string.h>
 #include <vector>
@@ -770,12 +771,77 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
         auto mem = std::make_shared<securefs::testing::MemoryStream>();
         CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(nullptr, key, kBlockSize, kIvSize, true),
                         securefs::InvalidArgumentException);
-        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, 11, true),
-                        securefs::InvalidArgumentException);
-        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, 33, true),
-                        securefs::InvalidArgumentException);
-        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, 31, kIvSize, true),
-                        securefs::InvalidArgumentException);
+        for (unsigned bad_iv : {0u, 1u, 11u, 33u})
+        {
+            CAPTURE(bad_iv);
+            CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, kBlockSize, bad_iv, true),
+                            securefs::InvalidArgumentException);
+        }
+        for (unsigned bad_block : {0u, 31u, securefs::kMaxBlockSize + 1})
+        {
+            CAPTURE(bad_block);
+            CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, key, bad_block, kIvSize, true),
+                            securefs::InvalidArgumentException);
+        }
+        for (unsigned bad_pad :
+             {securefs::kMaxPaddingSize + 1, std::numeric_limits<uint32_t>::max()})
+        {
+            CAPTURE(bad_pad);
+            CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(
+                                mem, key, kBlockSize, kIvSize, true, bad_pad, &padding_aes),
+                            securefs::InvalidArgumentException);
+            const std::array<byte, 16> id_bytes{};
+            CHECK_THROWS_AS(securefs::lite::default_compute_padding(
+                                bad_pad, padding_aes, id_bytes.data(), id_bytes.size()),
+                            securefs::InvalidArgumentException);
+        }
+        // Valid exact upper bounds: max_block_size and max_padding_size (compute_padding)
+        {
+            auto valid_max_block_mem = std::make_shared<securefs::testing::MemoryStream>();
+            CHECK_NOTHROW(securefs::lite::AESGCMCryptStream(
+                valid_max_block_mem, key, securefs::kMaxBlockSize, securefs::kMaxIvSize, true));
+            const std::array<byte, 16> id_bytes{};
+            CHECK(securefs::lite::default_compute_padding(
+                      securefs::kMaxPaddingSize, padding_aes, id_bytes.data(), id_bytes.size())
+                  <= securefs::kMaxPaddingSize);
+        }
+
+        // Full AESGCMCryptStream parameter bounds
+        {
+            auto data_mem = std::make_shared<securefs::testing::MemoryStream>();
+            auto meta_mem = std::make_shared<securefs::testing::MemoryStream>();
+            securefs::id_type id{};
+            for (unsigned bad_iv : {0u, 1u, 11u, 33u})
+            {
+                CAPTURE(bad_iv);
+                CHECK_THROWS_AS(securefs::make_cryptstream_aes_gcm(
+                                    data_mem, meta_mem, key, key, id, true, kBlockSize, bad_iv),
+                                securefs::InvalidArgumentException);
+            }
+            for (unsigned bad_block : {0u, 31u, securefs::kMaxBlockSize + 1})
+            {
+                CAPTURE(bad_block);
+                CHECK_THROWS_AS(securefs::make_cryptstream_aes_gcm(
+                                    data_mem, meta_mem, key, key, id, true, bad_block, kIvSize),
+                                securefs::InvalidArgumentException);
+            }
+            CHECK_NOTHROW(securefs::make_cryptstream_aes_gcm(data_mem,
+                                                             meta_mem,
+                                                             key,
+                                                             key,
+                                                             id,
+                                                             true,
+                                                             securefs::kMinBlockSize,
+                                                             securefs::kMinIvSize));
+            CHECK_NOTHROW(securefs::make_cryptstream_aes_gcm(data_mem,
+                                                             meta_mem,
+                                                             key,
+                                                             key,
+                                                             id,
+                                                             true,
+                                                             securefs::kMaxBlockSize,
+                                                             securefs::kMaxIvSize));
+        }
 
         // max_padding_size > 0 with padding_aes == nullptr disables padding (0 padding bytes)
         {
@@ -793,17 +859,27 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
         // Truncated padding on non-empty stream throws
         struct FixedPadCalc final : public securefs::lite::AESGCMCryptStream::ParamCalculator
         {
+            unsigned pad;
+            explicit FixedPadCalc(unsigned p) : pad(p) {}
             void compute_session_key(const std::array<unsigned char, 16>&,
                                      std::array<unsigned char, 16>& outkey) override
             {
                 outkey.fill(0x42);
             }
-            unsigned compute_padding(const std::array<unsigned char, 16>&) override { return 10; }
+            unsigned compute_padding(const std::array<unsigned char, 16>&) override { return pad; }
         };
-        FixedPadCalc calc;
+        FixedPadCalc calc(10);
         mem->resize(kIdSize + 9);
         CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(mem, calc, kBlockSize, kIvSize, true),
                         securefs::InvalidArgumentException);
+
+        // Oversized custom ParamCalculator padding throws before mutating empty stream
+        FixedPadCalc oversized_calc(securefs::kMaxPaddingSize + 1);
+        auto untouched_mem = std::make_shared<securefs::testing::MemoryStream>();
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(
+                            untouched_mem, oversized_calc, kBlockSize, kIvSize, true),
+                        securefs::InvalidArgumentException);
+        CHECK(untouched_mem->size() == 0);
     }
 
     // StreamTooLongException on oversized offset for both lite::AESGCMCryptStream and

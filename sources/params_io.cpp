@@ -17,6 +17,7 @@
 #include <cryptopp/gcm.h>
 #include <cryptopp/pwdbased.h>
 #include <cryptopp/scrypt.h>
+#include <cryptopp/secblock.h>
 #include <cryptopp/sha.h>
 #include <cstdint>
 #include <google/protobuf/util/json_util.h>
@@ -154,7 +155,7 @@ namespace
         out_mac = parse_hex(legacy.encrypted_key().mac());
         out_ciphertext = parse_hex(legacy.encrypted_key().ciphertext());
 
-        if (out_iv.empty() || out_iv.size() > 32)
+        if (out_iv.size() < kMinIvSize || out_iv.size() > kMaxIvSize)
         {
             throwInvalidArgumentException("Invalid IV size in legacy config");
         }
@@ -280,6 +281,23 @@ namespace
         return key;
     }
 }    // namespace
+
+void validate_size_params(const DecryptedSecurefsParams::SizeParams& size_params)
+{
+    if (size_params.iv_size() < kMinIvSize || size_params.iv_size() > kMaxIvSize)
+    {
+        throwInvalidArgumentException("IV size must be between 12 and 32 bytes");
+    }
+    if (size_params.block_size() < kMinBlockSize || size_params.block_size() > kMaxBlockSize)
+    {
+        throwInvalidArgumentException("Block size must be between 32 bytes and 16 MiB");
+    }
+    if (size_params.max_padding_size() > kMaxPaddingSize)
+    {
+        throwInvalidArgumentException("Max padding size exceeds 64 MiB");
+    }
+}
+
 DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
                                 absl::Span<const byte> password,
                                 /* nullable */ StreamBase* key_stream)
@@ -293,8 +311,9 @@ DecryptedSecurefsParams decrypt(const LegacySecurefsJsonParams& legacy,
                                                                          : 4096);
     result.mutable_size_params()->set_iv_size(legacy.has_iv_size() ? legacy.iv_size() : 32);
     result.mutable_size_params()->set_max_padding_size(legacy.max_padding());
+    validate_size_params(result.size_params());
 
-    std::vector<byte> master_key;
+    CryptoPP::AlignedSecByteBlock master_key;
 
     bool success = try_legacy_password_derived_key(
         legacy,
@@ -392,7 +411,7 @@ DecryptedSecurefsParams decrypt(const EncryptedSecurefsParams& encparams,
                      wrapping_key.size(),
                      reinterpret_cast<const byte*>(encparams.iv().data()),
                      encparams.iv().size());
-    std::vector<byte> plaintext(encparams.ciphertext().size());
+    CryptoPP::AlignedSecByteBlock plaintext(encparams.ciphertext().size());
     if (!dec.DecryptAndVerify(plaintext.data(),
                               reinterpret_cast<const byte*>(encparams.mac().data()),
                               encparams.mac().size(),
@@ -411,6 +430,7 @@ DecryptedSecurefsParams decrypt(const EncryptedSecurefsParams& encparams,
         throwInvalidArgumentException(
             "The config file has an invalid format, even though it decrypted successfully");
     }
+    validate_size_params(result.size_params());
     return result;
 }
 EncryptedSecurefsParams encrypt(const DecryptedSecurefsParams& decparams,
@@ -418,6 +438,8 @@ EncryptedSecurefsParams encrypt(const DecryptedSecurefsParams& decparams,
                                 absl::Span<const byte> password,
                                 /* nullable */ StreamBase* key_stream)
 {
+    validate_size_params(decparams.size_params());
+
     EncryptedSecurefsParams result;
     randomize(result.mutable_iv(), kParamIvSize);
     randomize(result.mutable_salt(), kParamSaltSize);
@@ -425,6 +447,7 @@ EncryptedSecurefsParams encrypt(const DecryptedSecurefsParams& decparams,
     result.mutable_argon2id_params()->CopyFrom(argon2id_params);
 
     auto plaintext = decparams.SerializeAsString();
+    DEFER(CryptoPP::SecureWipeBuffer(reinterpret_cast<byte*>(plaintext.data()), plaintext.size()));
     result.mutable_ciphertext()->resize(plaintext.size());
 
     auto wrapping_key = compute_password_derived_key(result, password, key_stream);
@@ -447,7 +470,8 @@ EncryptedSecurefsParams encrypt(const DecryptedSecurefsParams& decparams,
 
 DecryptedSecurefsParams decrypt(std::string_view content,
                                 absl::Span<const byte> password,
-                                /* nullable */ StreamBase* key_stream)
+                                /* nullable */ StreamBase* key_stream,
+                                /* nullable */ bool* is_legacy_json)
 {
     if (content.empty())
     {
@@ -457,7 +481,12 @@ DecryptedSecurefsParams decrypt(std::string_view content,
     if (content.size() <= static_cast<size_t>(std::numeric_limits<int>::max())
         && encparams.ParseFromArray(content.data(), static_cast<int>(content.size())))
     {
-        return decrypt(encparams, password, key_stream);
+        auto result = decrypt(encparams, password, key_stream);
+        if (is_legacy_json)
+        {
+            *is_legacy_json = false;
+        }
+        return result;
     }
     LegacySecurefsJsonParams legacy;
     google::protobuf::util::JsonParseOptions parse_options;
@@ -468,6 +497,11 @@ DecryptedSecurefsParams decrypt(std::string_view content,
         throwInvalidArgumentException(
             "The configuration file can neither be parsed as protobuf nor as JSON");
     }
-    return decrypt(legacy, password, key_stream);
+    auto result = decrypt(legacy, password, key_stream);
+    if (is_legacy_json)
+    {
+        *is_legacy_json = true;
+    }
+    return result;
 }
 }    // namespace securefs

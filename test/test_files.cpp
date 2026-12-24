@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -233,6 +235,57 @@ namespace
                                                  StrongType<unsigned, tMaxPaddingSize>(0),
                                                  StrongType<bool, tStoreTimeWithinFs>(store_time),
                                                  std::move(time_now));
+    }
+
+    TEST_CASE("FileBase rejects out-of-range block_size, iv_size, and max_padding_size")
+    {
+        auto data = std::make_shared<FakeFileStream>();
+        auto meta = std::make_shared<FakeFileStream>();
+
+        for (unsigned bad_iv : {0u, 1u, 11u, 33u})
+        {
+            CAPTURE(bad_iv);
+            CHECK_THROWS_AS(RegularFile(data,
+                                        meta,
+                                        StrongType<key_type, tMasterKey>(make_test_key()),
+                                        make_test_id(),
+                                        StrongType<bool, tVerify>(true),
+                                        StrongType<unsigned, tBlockSize>(kBlockSize),
+                                        StrongType<unsigned, tIvSize>(bad_iv),
+                                        StrongType<unsigned, tMaxPaddingSize>(0),
+                                        StrongType<bool, tStoreTimeWithinFs>(false)),
+                            InvalidArgumentException);
+        }
+
+        for (unsigned bad_block : {0u, 31u, kMaxBlockSize + 1})
+        {
+            CAPTURE(bad_block);
+            CHECK_THROWS_AS(RegularFile(data,
+                                        meta,
+                                        StrongType<key_type, tMasterKey>(make_test_key()),
+                                        make_test_id(),
+                                        StrongType<bool, tVerify>(true),
+                                        StrongType<unsigned, tBlockSize>(bad_block),
+                                        StrongType<unsigned, tIvSize>(kIvSize),
+                                        StrongType<unsigned, tMaxPaddingSize>(0),
+                                        StrongType<bool, tStoreTimeWithinFs>(false)),
+                            InvalidArgumentException);
+        }
+
+        for (unsigned bad_pad : {kMaxPaddingSize + 1, std::numeric_limits<uint32_t>::max()})
+        {
+            CAPTURE(bad_pad);
+            CHECK_THROWS_AS(RegularFile(data,
+                                        meta,
+                                        StrongType<key_type, tMasterKey>(make_test_key()),
+                                        make_test_id(),
+                                        StrongType<bool, tVerify>(true),
+                                        StrongType<unsigned, tBlockSize>(kBlockSize),
+                                        StrongType<unsigned, tIvSize>(kIvSize),
+                                        StrongType<unsigned, tMaxPaddingSize>(bad_pad),
+                                        StrongType<bool, tStoreTimeWithinFs>(false)),
+                            InvalidArgumentException);
+        }
     }
 
     TEST_CASE("FileBase store_time header sizes, stat, and flush persistence")
