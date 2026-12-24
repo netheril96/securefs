@@ -102,10 +102,13 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
         throwInvalidArgumentException("Block size too small or too large");
 
     std::array<byte, get_id_size()> id, session_key;
+    DEFER(CryptoPP::SecureWipeArray(session_key.data(), session_key.size()));
     auto rc = m_stream->read(id.data(), 0, id.size());
 
-    if (rc == 0)
+    if (m_mode == StreamOpenMode::kCreateNew)
     {
+        if (rc != 0)
+            throwInvalidArgumentException("Underlying stream is not empty on create");
         generate_random(id.data(), id.size());
         m_padding_size = calc.compute_padding(id);
         if (m_padding_size > kMaxPaddingSize)
@@ -118,12 +121,20 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
             m_stream->write(m_auxiliary.data() + sizeof(std::uint32_t), id.size(), m_padding_size);
         }
     }
-    else if (rc != id.size())
-    {
-        throwInvalidArgumentException("Underlying stream has invalid ID size");
-    }
     else
     {
+        if (rc == 0)
+        {
+            if (m_check)
+                throw LiteMessageVerificationException();
+            throwInvalidArgumentException("Underlying stream is empty");
+        }
+        if (rc != id.size())
+        {
+            if (m_check)
+                throw LiteMessageVerificationException();
+            throwInvalidArgumentException("Underlying stream has invalid ID size");
+        }
         m_padding_size = calc.compute_padding(id);
         if (m_padding_size > kMaxPaddingSize)
             throwInvalidArgumentException("Padding size too large");
@@ -170,6 +181,8 @@ AESGCMCryptStream::read_multi_blocks(offset_type start_block, offset_type end_bl
         auto this_block_underlying_size = std::min(get_underlying_block_size(), rc - i);
         if (this_block_underlying_size <= get_mac_size() + get_iv_size())
         {
+            if (m_check)
+                throw LiteMessageVerificationException();
             return transformed_read_len;
         }
         auto this_block_virtual_size = this_block_underlying_size - get_mac_size() - get_iv_size();
@@ -215,8 +228,9 @@ void AESGCMCryptStream::write_multi_blocks(offset_type start_block,
                                            offset_type end_residue,
                                            const void* input)
 {
-    if (end_block > MAX_BLOCKS)
-        throw StreamTooLongException(MAX_BLOCKS * get_block_size(), end_block * get_block_size());
+    const auto final_block = end_block + (end_residue > 0 ? 1 : 0);
+    if (final_block > MAX_BLOCKS)
+        throw StreamTooLongException(MAX_BLOCKS * get_block_size(), final_block * get_block_size());
 
     std::vector<unsigned char> buffer(
         (end_block - start_block) * get_underlying_block_size()
@@ -259,17 +273,57 @@ void AESGCMCryptStream::write_multi_blocks(offset_type start_block,
 length_type AESGCMCryptStream::size() const
 {
     auto underlying_size = m_stream->size();
-    return underlying_size <= get_header_size()
-        ? 0
-        : calculate_real_size(underlying_size - m_padding_size, m_block_size, m_iv_size);
+    if (underlying_size < get_header_size())
+    {
+        if (m_check)
+        {
+            throw LiteMessageVerificationException();
+        }
+        return 0;
+    }
+    if (underlying_size == get_header_size())
+    {
+        return 0;
+    }
+    const auto unpadded_size = underlying_size - m_padding_size;
+    if (m_check && has_corrupted_trailing_block(unpadded_size, m_block_size, m_iv_size))
+    {
+        throw LiteMessageVerificationException();
+    }
+    return calculate_real_size(unpadded_size, m_block_size, m_iv_size);
+}
+
+void AESGCMCryptStream::validate_logical_size(length_type length) const
+{
+    auto new_blocks = length / get_block_size();
+    auto residue = length % get_block_size();
+    if (new_blocks + (residue > 0 ? 1 : 0) > MAX_BLOCKS)
+    {
+        throw StreamTooLongException(MAX_BLOCKS * get_block_size(),
+                                     static_cast<int64_t>(std::min<length_type>(
+                                         length, std::numeric_limits<int64_t>::max())));
+    }
 }
 
 void AESGCMCryptStream::adjust_logical_size(length_type length)
 {
+    validate_logical_size(length);
     auto new_blocks = length / get_block_size();
     auto residue = length % get_block_size();
     m_stream->resize(get_header_size() + new_blocks * get_underlying_block_size()
                      + (residue > 0 ? residue + get_iv_size() + get_mac_size() : 0));
+}
+
+bool AESGCMCryptStream::has_corrupted_trailing_block(length_type underlying_size,
+                                                     length_type block_size,
+                                                     length_type iv_size) noexcept
+{
+    const auto id_size = get_id_size();
+    if (underlying_size <= id_size)
+        return false;
+    const auto underlying_block_size = block_size + iv_size + get_mac_size();
+    const auto residue = (underlying_size - id_size) % underlying_block_size;
+    return residue > 0 && residue <= iv_size + get_mac_size();
 }
 
 length_type AESGCMCryptStream::calculate_real_size(length_type underlying_size,

@@ -41,12 +41,30 @@ namespace
         absl::flat_hash_map<id_type, int, id_hash> open_counts_ ABSL_GUARDED_BY(mu_);
         absl::flat_hash_map<id_type, int, id_hash> create_counts_ ABSL_GUARDED_BY(mu_);
         absl::flat_hash_map<id_type, int, id_hash> unlink_counts_ ABSL_GUARDED_BY(mu_);
+        bool readonly_ ABSL_GUARDED_BY(mu_) = false;
+        int forced_open_errno_ ABSL_GUARDED_BY(mu_) = 0;
 
     public:
+        void set_readonly(bool ro)
+        {
+            absl::MutexLock lock(mu_);
+            readonly_ = ro;
+        }
+
+        void set_forced_open_errno(int err)
+        {
+            absl::MutexLock lock(mu_);
+            forced_open_errno_ = err;
+        }
+
         FileStreamPtrPair open(const id_type& id) override
         {
             absl::MutexLock lock(mu_);
             ++open_counts_[id];
+            if (forced_open_errno_ != 0)
+            {
+                throwVFSException(forced_open_errno_);
+            }
             auto it = entries_.find(id);
             if (it == entries_.end())
             {
@@ -58,6 +76,10 @@ namespace
         FileStreamPtrPair create(const id_type& id) override
         {
             absl::MutexLock lock(mu_);
+            if (readonly_)
+            {
+                throwVFSException(EROFS);
+            }
             ++create_counts_[id];
             if (entries_.contains(id))
             {
@@ -74,6 +96,12 @@ namespace
             absl::MutexLock lock(mu_);
             ++unlink_counts_[id];
             entries_.erase(id);
+        }
+
+        bool is_empty_repo() const override
+        {
+            absl::MutexLock lock(mu_);
+            return entries_.empty();
         }
 
         int open_count(const id_type& id) const
@@ -317,7 +345,20 @@ namespace
             for (uint32_t i = 0; i < 51; ++i)
             {
                 id_type id = make_same_shard_id(i);
-                fx.io->create(id);
+                auto [d, m] = fx.io->create(id);
+                RegularFile init_file(std::move(d),
+                                      std::move(m),
+                                      StrongType<key_type, tMasterKey>(fx.key),
+                                      id,
+                                      StrongType<bool, tVerify>(true),
+                                      StrongType<unsigned, tBlockSize>(4096),
+                                      StrongType<unsigned, tIvSize>(12),
+                                      StrongType<unsigned, tMaxPaddingSize>(0),
+                                      StrongType<bool, tStoreTimeWithinFs>(false),
+                                      StreamOpenMode::kCreateNew);
+                FileLockGuard lg(init_file);
+                init_file.initialize_empty(S_IFREG | 0644, 0, 0);
+                init_file.flush();
                 ids.push_back(id);
             }
 
@@ -568,6 +609,96 @@ namespace
             CHECK_FALSE(os->stat(leaf, &st));
             CHECK_FALSE(os->stat(meta, &st));
             CHECK_FALSE(os->stat(dir, &st));
+        }
+    }
+
+    TEST_CASE("FileTable refuses silent root recreation in non-empty, readonly, or non-ENOENT "
+              "repos")
+    {
+        SUBCASE("Non-empty FakeFileTableIO with missing kRootId throws CorruptedMetaDataException")
+        {
+            FileTableFixture fx;
+            id_type other_id = make_same_shard_id(1);
+            (void)fx.io->create(other_id);
+            CHECK_FALSE(fx.io->is_empty_repo());
+
+            CHECK_THROWS_AS(fx.make_table(), CorruptedMetaDataException);
+            CHECK(fx.io->create_count(kRootId) == 0);
+        }
+
+        SUBCASE("Non-ENOENT errors opening kRootId propagate without recreating root")
+        {
+            for (int err : {EACCES, EIO})
+            {
+                CAPTURE(err);
+                FileTableFixture fx;
+                fx.io->set_forced_open_errno(err);
+                try
+                {
+                    (void)fx.make_table();
+                    FAIL("Expected VFSException");
+                }
+                catch (const VFSException& ex)
+                {
+                    CHECK(ex.error_number() == err);
+                }
+                CHECK(fx.io->create_count(kRootId) == 0);
+            }
+        }
+
+        SUBCASE("Read-only empty repo rejects lazy root creation with EROFS")
+        {
+            FileTableFixture fx;
+            fx.io->set_readonly(true);
+            try
+            {
+                (void)fx.make_table();
+                FAIL("Expected VFSException(EROFS)");
+            }
+            catch (const VFSException& ex)
+            {
+                CHECK(ex.error_number() == EROFS);
+            }
+            CHECK(fx.io->create_count(kRootId) == 0);
+        }
+
+        SUBCASE("Real FileTableIOVersion1 and Version2 is_empty_repo and readonly EROFS")
+        {
+            for (bool legacy : {false, true})
+            {
+                CAPTURE(legacy);
+                testing::TempDir tmp("securefs_ft_empty_");
+                auto os = tmp.os_service();
+                auto io = make_table_io(
+                    os, StrongType<bool, tLegacy>(legacy), StrongType<bool, tReadOnly>(false));
+                auto ro_io = make_table_io(
+                    os, StrongType<bool, tLegacy>(legacy), StrongType<bool, tReadOnly>(true));
+
+                CHECK(io->is_empty_repo());
+
+                // Known metadata/config/lock files still count as empty repo
+                os->open_file_stream(".config.pb", O_WRONLY | O_CREAT, 0644)->close();
+                os->open_file_stream(".securefs.json", O_WRONLY | O_CREAT, 0644)->close();
+                os->open_file_stream(".securefs.lock", O_WRONLY | O_CREAT, 0644)->close();
+                CHECK(io->is_empty_repo());
+
+                // Read-only create fails with EROFS
+                try
+                {
+                    (void)ro_io->create(kRootId);
+                    FAIL("Expected VFSException(EROFS)");
+                }
+                catch (const VFSException& ex)
+                {
+                    CHECK(ex.error_number() == EROFS);
+                }
+
+                // Adding any shard/object makes is_empty_repo() return false
+                id_type some_id{};
+                some_id.data()[0] = 0xab;
+                (void)io->create(some_id);
+                CHECK_FALSE(io->is_empty_repo());
+            }
         }
     }
 }    // namespace

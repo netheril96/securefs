@@ -166,9 +166,14 @@ int FuseHighLevelOps::vread(const char* path,
                             fuse_file_info* info,
                             const fuse_context* ctx)
 {
+    if (offset < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = get_file(info);
     FileLockGuard lg(*fp);
-    return static_cast<int>(fp->cast_as<RegularFile>()->read(buf, offset, size));
+    return static_cast<int>(
+        fp->cast_as<RegularFile>()->read(buf, static_cast<offset_type>(offset), size));
 };
 int FuseHighLevelOps::vwrite(const char* path,
                              const char* buf,
@@ -177,9 +182,13 @@ int FuseHighLevelOps::vwrite(const char* path,
                              fuse_file_info* info,
                              const fuse_context* ctx)
 {
+    if (offset < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = get_file(info);
     FileLockGuard lg(*fp);
-    fp->cast_as<RegularFile>()->write(buf, offset, size);
+    fp->cast_as<RegularFile>()->write(buf, static_cast<offset_type>(offset), size);
     return static_cast<int>(size);
 };
 int FuseHighLevelOps::vflush(const char* path, fuse_file_info* info, const fuse_context* ctx)
@@ -194,9 +203,13 @@ int FuseHighLevelOps::vftruncate(const char* path,
                                  fuse_file_info* info,
                                  const fuse_context* ctx)
 {
+    if (len < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = get_file(info);
     FileLockGuard lg(*fp);
-    fp->cast_as<RegularFile>()->truncate(len);
+    fp->cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
     return 0;
 };
 int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
@@ -392,13 +405,17 @@ int FuseHighLevelOps::vfsync(const char* path,
 };
 int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx)
 {
+    if (len < 0)
+    {
+        return -EINVAL;
+    }
     auto opened = open_all(path, true);
     if (!opened)
     {
         return -ENOENT;
     }
     FileLockGuard fg(**opened);
-    (**opened).cast_as<RegularFile>()->truncate(len);
+    (**opened).cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
     return 0;
 };
 int FuseHighLevelOps::vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx)

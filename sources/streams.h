@@ -3,6 +3,7 @@
 #include "myutils.h"
 #include "object.h"
 
+#include <limits>
 #include <memory>
 #include <utility>
 #include <variant>
@@ -118,6 +119,7 @@ protected:
                                     offset_type end_residue,
                                     const void* input)
         = 0;
+    virtual void validate_logical_size(length_type) const {}
     virtual void adjust_logical_size(length_type length) = 0;
 
 private:
@@ -169,11 +171,21 @@ public:
 
     length_type read(void* output, offset_type offset, length_type length) override
     {
+        if (offset > std::numeric_limits<offset_type>::max() - m_padding_size)
+        {
+            throw StreamTooLongException(std::numeric_limits<int64_t>::max(),
+                                         std::numeric_limits<int64_t>::max());
+        }
         return m_delegate->read(output, offset + m_padding_size, length);
     }
 
     void write(const void* input, offset_type offset, length_type length) override
     {
+        if (offset > std::numeric_limits<offset_type>::max() - m_padding_size)
+        {
+            throw StreamTooLongException(std::numeric_limits<int64_t>::max(),
+                                         std::numeric_limits<int64_t>::max());
+        }
         return m_delegate->write(input, offset + m_padding_size, length);
     }
 
@@ -185,7 +197,15 @@ public:
 
     void flush() override { return m_delegate->flush(); }
 
-    void resize(length_type size) override { return m_delegate->resize(size + m_padding_size); }
+    void resize(length_type size) override
+    {
+        if (size > std::numeric_limits<length_type>::max() - m_padding_size)
+        {
+            throw StreamTooLongException(std::numeric_limits<int64_t>::max(),
+                                         std::numeric_limits<int64_t>::max());
+        }
+        return m_delegate->resize(size + m_padding_size);
+    }
 
     bool is_sparse() const noexcept override { return m_delegate->is_sparse(); }
 

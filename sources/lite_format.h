@@ -90,6 +90,12 @@ public:
     }
 
     bool can_compute_virtual_size() const noexcept { return max_padding_size_ <= 0; }
+    bool is_verify_enabled() const noexcept { return verify_; }
+    bool has_corrupted_trailing_block(length_type physical_size) const noexcept
+    {
+        return lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            physical_size, block_size_, iv_size_);
+    }
 
     void compute_session_key(const std::array<unsigned char, 16>& id,
                              std::array<unsigned char, 16>& outkey) override;

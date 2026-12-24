@@ -903,12 +903,12 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
     auto enc_path = name_trans_->encrypt_full_path(path, nullptr);
     if (!root_->stat(enc_path, buf))
         return -ENOENT;
-    if (buf->st_size <= 0)
-        return 0;
     switch (buf->st_mode & S_IFMT)
     {
     case S_IFLNK:
     {
+        if (buf->st_size <= 0)
+            return 0;
         // This is a workaround for Interix symbolic links on NTFS volumes
         // (https://github.com/netheril96/securefs/issues/43).
 
@@ -935,30 +935,41 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
     case S_IFDIR:
         break;
     case S_IFREG:
-        if (buf->st_size > 0)
+        if (buf->st_size < static_cast<fuse_off_t>(lite::AESGCMCryptStream::get_id_size()))
         {
-            if (opener_->can_compute_virtual_size())
+            if (opener_->is_verify_enabled())
             {
-                buf->st_size = opener_->compute_virtual_size(buf->st_size);
+                throw LiteMessageVerificationException();
             }
-            else
+            buf->st_size = 0;
+            break;
+        }
+        if (opener_->can_compute_virtual_size())
+        {
+            if (opener_->is_verify_enabled()
+                && opener_->has_corrupted_trailing_block(static_cast<length_type>(buf->st_size)))
             {
-                try
-                {
-                    auto physical_file = root_->open_file_stream(enc_path, O_RDONLY, 0);
-                    physical_file->lock(true);
-                    DEFER(physical_file->unlock());
-                    auto virtual_file = opener_->open(physical_file, StreamOpenMode::kOpenExisting);
-                    buf->st_size = virtual_file->size();
-                }
-                catch (const std::exception& e)
-                {
-                    ERROR_LOG("Encountered exception %s when opening file %s for read: %s",
-                              get_type_name(e).get(),
-                              path,
-                              e.what());
-                    throw;
-                }
+                throw LiteMessageVerificationException();
+            }
+            buf->st_size = opener_->compute_virtual_size(static_cast<length_type>(buf->st_size));
+        }
+        else
+        {
+            try
+            {
+                auto physical_file = root_->open_file_stream(enc_path, O_RDONLY, 0);
+                physical_file->lock(true);
+                DEFER(physical_file->unlock());
+                auto virtual_file = opener_->open(physical_file, StreamOpenMode::kOpenExisting);
+                buf->st_size = virtual_file->size();
+            }
+            catch (const std::exception& e)
+            {
+                ERROR_LOG("Encountered exception %s when opening file %s for read: %s",
+                          get_type_name(e).get(),
+                          path,
+                          e.what());
+                throw;
             }
         }
         break;
@@ -1042,9 +1053,13 @@ int FuseHighLevelOps::vread(const char* path,
                             fuse_file_info* info,
                             const fuse_context* ctx)
 {
+    if (offset < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = get_file_checked(info);
     LockGuard<File> lg(*fp);
-    return static_cast<int>(fp->read(buf, offset, size));
+    return static_cast<int>(fp->read(buf, static_cast<offset_type>(offset), size));
 }
 int FuseHighLevelOps::vwrite(const char* path,
                              const char* buf,
@@ -1053,9 +1068,13 @@ int FuseHighLevelOps::vwrite(const char* path,
                              fuse_file_info* info,
                              const fuse_context* ctx)
 {
+    if (offset < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = get_file_checked(info);
     LockGuard<File> lg(*fp);
-    fp->write(buf, offset, size);
+    fp->write(buf, static_cast<offset_type>(offset), size);
     return static_cast<int>(size);
 }
 int FuseHighLevelOps::vflush(const char* path, fuse_file_info* info, const fuse_context* ctx)
@@ -1070,9 +1089,13 @@ int FuseHighLevelOps::vftruncate(const char* path,
                                  fuse_file_info* info,
                                  const fuse_context* ctx)
 {
+    if (len < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = get_file_checked(info);
     LockGuard<File> lg(*fp);
-    fp->resize(len);
+    fp->resize(static_cast<length_type>(len));
     return 0;
 }
 int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
@@ -1253,9 +1276,13 @@ int FuseHighLevelOps::vfsync(const char* path,
 }
 int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx)
 {
+    if (len < 0)
+    {
+        return -EINVAL;
+    }
     auto fp = open(path, O_WRONLY, 0);
     LockGuard<File> lg(*fp);
-    fp->resize(len);
+    fp->resize(static_cast<length_type>(len));
     return 0;
 }
 int FuseHighLevelOps::vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx)
@@ -1359,6 +1386,9 @@ std::unique_ptr<File> FuseHighLevelOps::open(std::string_view path, int flags, u
         // See https://github.com/netheril96/securefs/issues/58.
     }
 
+    const bool truncate = (flags & O_TRUNC) != 0;
+    flags &= ~O_TRUNC;
+
     // Files cannot be opened write-only because the header must be read in order to derive the
     // session key
     if ((flags & O_ACCMODE) == O_WRONLY)
@@ -1371,18 +1401,62 @@ std::unique_ptr<File> FuseHighLevelOps::open(std::string_view path, int flags, u
     }
     std::unique_ptr<File> fp;
 
-    process_possible_long_name(
-        path,
-        (flags & O_CREAT) ? LongNameComponentAction::kCreate : LongNameComponentAction::kIgnore,
-        [&](std::string&& enc_path)
-        {
-            fp = std::make_unique<File>(root_->open_file_stream(enc_path, flags, mode),
-                                        *opener_,
-                                        (flags & O_CREAT) ? StreamOpenMode::kCreateNew
-                                                          : StreamOpenMode::kOpenExisting);
-        });
+    auto open_existing = [&](const std::string& enc_path, int existing_flags)
+    {
+        return std::make_unique<File>(root_->open_file_stream(enc_path, existing_flags, mode),
+                                      *opener_,
+                                      StreamOpenMode::kOpenExisting);
+    };
+    auto create_new = [&](const std::string& enc_path, int create_flags)
+    {
+        return std::make_unique<File>(root_->open_file_stream(enc_path, create_flags, mode),
+                                      *opener_,
+                                      StreamOpenMode::kCreateNew);
+    };
 
-    if (flags & O_TRUNC)
+    process_possible_long_name(path,
+                               (flags & O_CREAT) ? LongNameComponentAction::kCreate
+                                                 : LongNameComponentAction::kIgnore,
+                               [&](std::string&& enc_path)
+                               {
+                                   if ((flags & O_CREAT) && (flags & O_EXCL))
+                                   {
+                                       fp = create_new(enc_path, flags);
+                                   }
+                                   else if (flags & O_CREAT)
+                                   {
+                                       const int existing_flags = flags & ~O_CREAT;
+                                       try
+                                       {
+                                           fp = open_existing(enc_path, existing_flags);
+                                       }
+                                       catch (const ExceptionBase& e)
+                                       {
+                                           if (e.error_number() != ENOENT)
+                                           {
+                                               throw;
+                                           }
+                                           try
+                                           {
+                                               fp = create_new(enc_path, flags | O_EXCL);
+                                           }
+                                           catch (const ExceptionBase& create_err)
+                                           {
+                                               if (create_err.error_number() != EEXIST)
+                                               {
+                                                   throw;
+                                               }
+                                               fp = open_existing(enc_path, existing_flags);
+                                           }
+                                       }
+                                   }
+                                   else
+                                   {
+                                       fp = open_existing(enc_path, flags);
+                                   }
+                               });
+
+    if (truncate)
     {
         LockGuard<File> lock_guard(*fp, true);
         fp->resize(0);

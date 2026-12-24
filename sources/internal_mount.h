@@ -27,5 +27,11 @@ make_lite_format_fuse_high_level_ops(std::shared_ptr<OSService> os_service,
                                      const DecryptedSecurefsParams& params,
                                      const MountOptions& mount_options);
 
+namespace full_format
+{
+    void initialize_empty_root(std::shared_ptr<OSService> os_service,
+                               const DecryptedSecurefsParams& params);
+}    // namespace full_format
+
 int internal_mount(const InternalMountData& mount_data);
 }    // namespace securefs

@@ -91,8 +91,16 @@ namespace internal
             {
                 std::array<byte, hmac_length> hmac;
                 auto rc = m_stream->read(hmac.data(), 0, hmac.size());
-                if (rc == 0)
+                if (mode == StreamOpenMode::kCreateNew)
+                {
+                    if (rc != 0)
+                        throw InvalidHMACStreamException(
+                            id(), "Expected empty stream when creating a new HMAC stream");
                     return;
+                }
+                if (rc == 0)
+                    throw InvalidHMACStreamException(
+                        id(), "Missing HMAC header in existing metadata stream");
                 if (rc != hmac_length)
                     throw InvalidHMACStreamException(
                         id(), "The header field for stream is not of enough length");
@@ -184,6 +192,11 @@ length_type BlockBasedStream::read(void* output, offset_type offset, length_type
     {
         return length;
     }
+    if (offset > std::numeric_limits<offset_type>::max() - length)
+    {
+        throw StreamTooLongException(std::numeric_limits<int64_t>::max(),
+                                     std::numeric_limits<int64_t>::max());
+    }
     auto [start_block, start_residue] = divmod(offset, m_block_size);
     auto [end_block, end_residue] = divmod(offset + length, m_block_size);
     if (start_residue == 0 && end_residue == 0)
@@ -209,6 +222,12 @@ void BlockBasedStream::write(const void* input, offset_type offset, length_type 
     {
         return;
     }
+    if (offset > std::numeric_limits<offset_type>::max() - length)
+    {
+        throw StreamTooLongException(std::numeric_limits<int64_t>::max(),
+                                     std::numeric_limits<int64_t>::max());
+    }
+    validate_logical_size(offset + length);
     auto current_size = this->size();
     if (offset > current_size)
         unchecked_resize(current_size, offset);
@@ -223,6 +242,11 @@ void BlockBasedStream::unchecked_write(std::variant<const void*, ZeroFillTag> in
     if (length <= 0)
     {
         return;
+    }
+    if (offset > std::numeric_limits<offset_type>::max() - length)
+    {
+        throw StreamTooLongException(std::numeric_limits<int64_t>::max(),
+                                     std::numeric_limits<int64_t>::max());
     }
     auto [start_block, start_residue] = divmod(offset, m_block_size);
     auto [end_block, end_residue] = divmod(offset + length, m_block_size);
@@ -275,7 +299,8 @@ void BlockBasedStream::unchecked_resize(length_type current_size, length_type ne
 {
     if (new_size == current_size)
         return;
-    else if (new_size < current_size)
+    validate_logical_size(new_size);
+    if (new_size < current_size)
     {
         auto residue = new_size % m_block_size;
         auto block_num = new_size / m_block_size;
@@ -337,7 +362,7 @@ namespace internal
             return get_encrypted_header_size() + get_meta_size() * (block_num);
         }
 
-        void check_block_number(offset_type block_number)
+        void check_block_number(offset_type block_number) const
         {
             if (block_number > max_block_number)
                 throw StreamTooLongException(max_block_number * this->m_block_size,
@@ -392,7 +417,7 @@ namespace internal
                                 offset_type end_residue,
                                 const void* input) override
         {
-            check_block_number(end_block);
+            check_block_number(end_block + (end_residue > 0 ? 1 : 0));
 
             std::vector<byte> buffer((m_block_size + get_meta_size()) * (end_block - start_block)
                                      + (end_residue <= 0 ? 0 : end_residue + get_meta_size()));
@@ -455,6 +480,11 @@ namespace internal
             {
                 throw MessageVerificationException(id(), start_block * m_block_size);
             }
+            const length_type expected_blocks = (data_read_len - 1) / m_block_size + 1;
+            if (m_check && meta_read_len < expected_blocks * get_meta_size())
+            {
+                throw MessageVerificationException(id(), start_block * m_block_size);
+            }
             memset(output, 0, data_buffer_size);
 
             for (length_type i = 0; i < data_read_len;)
@@ -488,10 +518,22 @@ namespace internal
             return data_read_len;
         }
 
+        void validate_logical_size(length_type length) const override
+        {
+            if (length > std::numeric_limits<length_type>::max() - (this->m_block_size - 1))
+            {
+                throw StreamTooLongException(max_block_number * this->m_block_size,
+                                             std::numeric_limits<int64_t>::max());
+            }
+            auto block_num = (length + this->m_block_size - 1) / this->m_block_size;
+            check_block_number(block_num);
+        }
+
         void adjust_logical_size(length_type length) override
         {
-            m_stream->resize(length);
+            validate_logical_size(length);
             auto block_num = (length + this->m_block_size - 1) / this->m_block_size;
+            m_stream->resize(length);
             m_metastream.resize(meta_position_for_iv(block_num));
         }
 
@@ -515,7 +557,12 @@ namespace internal
             auto buffer = make_unique_array<byte>(get_encrypted_header_size());
             auto rc = m_metastream.read(buffer.get(), 0, get_encrypted_header_size());
             if (rc == 0)
+            {
+                if (m_check && m_mode == StreamOpenMode::kOpenExisting)
+                    throw CorruptedMetaDataException(id(),
+                                                     "Missing header in existing metadata stream");
                 return 0;
+            }
             if (rc != get_encrypted_header_size())
                 throw CorruptedMetaDataException(id(), "Not enough header field");
 
@@ -625,6 +672,10 @@ PaddedStream::PaddedStream(std::shared_ptr<StreamBase> delegate,
 {
     if (m_delegate->size() < padding_size)
     {
+        if (m_mode == StreamOpenMode::kOpenExisting)
+        {
+            throw CorruptedPaddedStreamException();
+        }
         auto buffer = make_unique_array<byte>(padding_size);
         generate_random(buffer.get(), padding_size);
         m_delegate->write(buffer.get(), 0, padding_size);

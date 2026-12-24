@@ -1592,5 +1592,395 @@ namespace
             CHECK(list_dir(*ops, "/sub") == std::vector<std::string>{".", ".."});
         }
     }
+
+    TEST_CASE("Lite FUSE stream integrity: 0-byte/truncated files, O_TRUNC header preservation, "
+              "O_CREAT without O_EXCL, trailing partial blocks, and negative offsets")
+    {
+        const key_type raw_key = make_lite_test_key(31);
+
+        auto make_params = [&](unsigned max_padding = 0, unsigned long_name_threshold = 128)
+        {
+            DecryptedSecurefsParams params;
+            params.mutable_size_params()->set_block_size(64);
+            params.mutable_size_params()->set_iv_size(12);
+            params.mutable_size_params()->set_max_padding_size(max_padding);
+            std::string key_str(reinterpret_cast<const char*>(raw_key.data()), raw_key.size());
+            params.mutable_lite_format_params()->set_content_key(key_str);
+            params.mutable_lite_format_params()->set_padding_key(key_str);
+            params.mutable_lite_format_params()->set_name_key(key_str);
+            params.mutable_lite_format_params()->set_xattr_key(key_str);
+            params.mutable_lite_format_params()->set_long_name_threshold(long_name_threshold);
+            params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+            return params;
+        };
+
+        auto list_dir = [](FuseHighLevelOpsBase& ops, const char* path)
+        {
+            fuse_context ctx{};
+            fuse_file_info dinfo{};
+            REQUIRE(ops.vopendir(path, &dinfo, &ctx) == 0);
+            std::vector<std::string> names;
+            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            {
+                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                return 0;
+            };
+            REQUIRE(ops.vreaddir(path, &names, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops.vreleasedir(path, &dinfo, &ctx) == 0);
+            std::sort(names.begin(), names.end());
+            return names;
+        };
+
+        SUBCASE("0-byte and <16-byte existing Lite files fail closed in vgetattr and vopen "
+                "(including O_TRUNC and O_CREAT)")
+        {
+            for (unsigned max_padding : {0u, 32u})
+            {
+                CAPTURE(max_padding);
+                testing::TempDir temp_dir("securefs_lite_trunc_hdr_");
+                auto root = temp_dir.os_service();
+                auto ops = make_lite_format_fuse_high_level_ops(
+                    root, make_params(max_padding), MountOptions{});
+                fuse_context ctx{};
+
+                {
+                    fuse_file_info finfo{};
+                    REQUIRE(ops->vcreate("/victim.bin", 0644, &finfo, &ctx) == 0);
+                    REQUIRE(ops->vwrite("/victim.bin", "payload", 7, 0, &finfo, &ctx) == 7);
+                    REQUIRE(ops->vrelease("/victim.bin", &finfo, &ctx) == 0);
+                }
+
+                // Locate backing file
+                std::string enc_file;
+                root->recursive_traverse(".",
+                                         [&](const std::string&, const std::string& name, int type)
+                                         {
+                                             if (type == S_IFREG)
+                                                 enc_file = name;
+                                         });
+                REQUIRE_FALSE(enc_file.empty());
+
+                for (size_t bad_len : {size_t{0}, size_t{8}, size_t{15}})
+                {
+                    CAPTURE(bad_len);
+                    {
+                        auto s = root->open_file_stream(enc_file, O_RDWR, 0);
+                        s->resize(bad_len);
+                        s->flush();
+                    }
+
+                    fuse_stat st{};
+                    CHECK_THROWS_AS(ops->vgetattr("/victim.bin", &st, &ctx),
+                                    LiteMessageVerificationException);
+
+                    for (int flags :
+                         {O_RDONLY, O_RDWR, O_WRONLY | O_TRUNC, O_RDWR | O_CREAT | O_TRUNC})
+                    {
+                        CAPTURE(flags);
+                        fuse_file_info finfo{};
+                        finfo.flags = flags;
+                        CHECK_THROWS_AS(ops->vopen("/victim.bin", &finfo, &ctx),
+                                        LiteMessageVerificationException);
+                    }
+
+                    // Backing file must not have been overwritten with a fresh 16-byte ID
+                    auto s = root->open_file_stream(enc_file, O_RDONLY, 0);
+                    CHECK(s->size() == bad_len);
+                }
+            }
+        }
+
+        SUBCASE("Trailing partial block (1..iv+mac bytes) fails closed in vgetattr, vfgetattr, and "
+                "vread")
+        {
+            for (unsigned max_padding : {0u, 32u})
+            {
+                CAPTURE(max_padding);
+                testing::TempDir temp_dir("securefs_lite_trailing_");
+                auto root = temp_dir.os_service();
+                auto ops = make_lite_format_fuse_high_level_ops(
+                    root, make_params(max_padding), MountOptions{});
+                fuse_context ctx{};
+
+                {
+                    fuse_file_info finfo{};
+                    REQUIRE(ops->vcreate("/data.bin", 0644, &finfo, &ctx) == 0);
+                    REQUIRE(ops->vwrite("/data.bin", "hello-world", 11, 0, &finfo, &ctx) == 11);
+                    REQUIRE(ops->vrelease("/data.bin", &finfo, &ctx) == 0);
+                }
+
+                std::string enc_file;
+                root->recursive_traverse(".",
+                                         [&](const std::string&, const std::string& name, int type)
+                                         {
+                                             if (type == S_IFREG)
+                                                 enc_file = name;
+                                         });
+                REQUIRE_FALSE(enc_file.empty());
+
+                // Original backing size = header_size + 12 (iv) + 11 (ct) + 16 (mac)
+                // Truncate off 11 bytes of ciphertext -> leaves header_size + 28 (iv+mac)
+                {
+                    auto s = root->open_file_stream(enc_file, O_RDWR, 0);
+                    const auto orig_sz = s->size();
+                    REQUIRE(orig_sz > 28);
+                    s->resize(orig_sz - 11);
+                    s->flush();
+                }
+
+                fuse_stat st{};
+                CHECK_THROWS_AS(ops->vgetattr("/data.bin", &st, &ctx),
+                                LiteMessageVerificationException);
+
+                fuse_file_info finfo{};
+                finfo.flags = O_RDONLY;
+                REQUIRE(ops->vopen("/data.bin", &finfo, &ctx) == 0);
+                CHECK_THROWS_AS(ops->vfgetattr("/data.bin", &st, &finfo, &ctx),
+                                LiteMessageVerificationException);
+                char buf[32]{};
+                CHECK_THROWS_AS(ops->vread("/data.bin", buf, sizeof(buf), 0, &finfo, &ctx),
+                                LiteMessageVerificationException);
+                REQUIRE(ops->vrelease("/data.bin", &finfo, &ctx) == 0);
+            }
+        }
+
+        SUBCASE("vopen O_TRUNC preserves existing header ID and O_CREAT without O_EXCL handles "
+                "both new and existing files")
+        {
+            testing::TempDir temp_dir("securefs_lite_otrunc_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(0), MountOptions{});
+            fuse_context ctx{};
+
+            // O_CREAT without O_EXCL creates a brand-new file cleanly
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_RDWR | O_CREAT;
+                REQUIRE(ops->vopen("/created_via_open.bin", &finfo, &ctx) == 0);
+                REQUIRE(ops->vwrite("/created_via_open.bin", "via-open", 8, 0, &finfo, &ctx) == 8);
+                REQUIRE(ops->vrelease("/created_via_open.bin", &finfo, &ctx) == 0);
+                // Reopen read-only to confirm written data persisted
+                fuse_file_info rinfo{};
+                rinfo.flags = O_RDONLY;
+                REQUIRE(ops->vopen("/created_via_open.bin", &rinfo, &ctx) == 0);
+                char rbuf[8]{};
+                CHECK(ops->vread("/created_via_open.bin", rbuf, sizeof(rbuf), 0, &rinfo, &ctx)
+                      == 8);
+                CHECK(std::string_view(rbuf, 8) == "via-open");
+                REQUIRE(ops->vrelease("/created_via_open.bin", &rinfo, &ctx) == 0);
+                REQUIRE(ops->vunlink("/created_via_open.bin", &ctx) == 0);
+            }
+
+            // Create a writable (0644) file via vcreate, then test O_CREAT without O_EXCL and
+            // O_TRUNC on the existing file
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate("/fresh.bin", 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vwrite("/fresh.bin", "initial-data", 12, 0, &finfo, &ctx) == 12);
+                REQUIRE(ops->vrelease("/fresh.bin", &finfo, &ctx) == 0);
+            }
+
+            std::string enc_file;
+            root->recursive_traverse(".",
+                                     [&](const std::string&, const std::string& name, int type)
+                                     {
+                                         if (type == S_IFREG)
+                                             enc_file = name;
+                                     });
+            REQUIRE_FALSE(enc_file.empty());
+
+            std::array<byte, 16> orig_id{};
+            {
+                auto s = root->open_file_stream(enc_file, O_RDONLY, 0);
+                REQUIRE(s->read(orig_id.data(), 0, orig_id.size()) == orig_id.size());
+            }
+
+            // O_CREAT without O_EXCL on existing file opens without regenerating ID
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_RDWR | O_CREAT;
+                REQUIRE(ops->vopen("/fresh.bin", &finfo, &ctx) == 0);
+                char buf[12]{};
+                CHECK(ops->vread("/fresh.bin", buf, sizeof(buf), 0, &finfo, &ctx) == 12);
+                CHECK(std::string_view(buf, 12) == "initial-data");
+                REQUIRE(ops->vrelease("/fresh.bin", &finfo, &ctx) == 0);
+            }
+
+            // O_WRONLY | O_TRUNC truncates virtual size to 0 while preserving the 16-byte ID
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_WRONLY | O_TRUNC;
+                REQUIRE(ops->vopen("/fresh.bin", &finfo, &ctx) == 0);
+                fuse_stat st{};
+                REQUIRE(ops->vfgetattr("/fresh.bin", &st, &finfo, &ctx) == 0);
+                CHECK(st.st_size == 0);
+                REQUIRE(ops->vrelease("/fresh.bin", &finfo, &ctx) == 0);
+            }
+
+            std::array<byte, 16> after_trunc_id{};
+            {
+                auto s = root->open_file_stream(enc_file, O_RDONLY, 0);
+                CHECK(s->size() == 16);
+                REQUIRE(s->read(after_trunc_id.data(), 0, after_trunc_id.size())
+                        == after_trunc_id.size());
+            }
+            CHECK(after_trunc_id == orig_id);
+
+            // Negative offset/len rejected with -EINVAL
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_RDWR;
+                REQUIRE(ops->vopen("/fresh.bin", &finfo, &ctx) == 0);
+                char buf[8]{};
+                CHECK(ops->vread("/fresh.bin", buf, sizeof(buf), -1, &finfo, &ctx) == -EINVAL);
+                CHECK(ops->vwrite("/fresh.bin", "abc", 3, -1, &finfo, &ctx) == -EINVAL);
+                CHECK(ops->vftruncate("/fresh.bin", -1, &finfo, &ctx) == -EINVAL);
+                REQUIRE(ops->vrelease("/fresh.bin", &finfo, &ctx) == 0);
+                CHECK(ops->vtruncate("/fresh.bin", -1, &ctx) == -EINVAL);
+            }
+        }
+
+        SUBCASE("vfgetattr on open Lite file truncated on disk below header_size fails closed")
+        {
+            for (unsigned max_padding : {0u, 32u})
+            {
+                CAPTURE(max_padding);
+                testing::TempDir temp_dir("securefs_lite_vfgetattr_trunc_");
+                auto root = temp_dir.os_service();
+                auto ops = make_lite_format_fuse_high_level_ops(
+                    root, make_params(max_padding), MountOptions{});
+                fuse_context ctx{};
+
+                // Keep the file open across external backing-file truncation
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate("/open_victim.bin", 0644, &finfo, &ctx) == 0);
+
+                std::string enc_file;
+                root->recursive_traverse(".",
+                                         [&](const std::string&, const std::string& name, int type)
+                                         {
+                                             if (type == S_IFREG)
+                                                 enc_file = name;
+                                         });
+                REQUIRE_FALSE(enc_file.empty());
+
+                // Empty virtual file on disk has exact size == header_size (16 + padding_size)
+                length_type header_size = 0;
+                {
+                    auto s = root->open_file_stream(enc_file, O_RDONLY, 0);
+                    header_size = s->size();
+                }
+                REQUIRE(header_size >= 16);
+
+                for (length_type bad_len : {length_type{0}, header_size - 1})
+                {
+                    CAPTURE(bad_len);
+                    {
+                        auto s = root->open_file_stream(enc_file, O_RDWR, 0);
+                        s->resize(bad_len);
+                        s->flush();
+                    }
+                    fuse_stat st{};
+                    CHECK_THROWS_AS(ops->vfgetattr("/open_victim.bin", &st, &finfo, &ctx),
+                                    LiteMessageVerificationException);
+                }
+
+                REQUIRE(ops->vrelease("/open_victim.bin", &finfo, &ctx) == 0);
+            }
+        }
+
+        SUBCASE("Long-filename vopen exercises O_CREAT without O_EXCL, O_TRUNC, and corrupt "
+                "0-byte rollback with .long_names.db")
+        {
+            testing::TempDir temp_dir("securefs_lite_long_vopen_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(
+                root, make_params(/*max_padding=*/0, /*long_name_threshold=*/10), MountOptions{});
+            fuse_context ctx{};
+
+            const char* new_long = "/very_long_filename_created_by_vopen.bin";
+            const char* existing_long = "/very_long_filename_existing_file.bin";
+
+            // 1. O_CREAT without O_EXCL on brand-new long-name file commits .long_names.db entry
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_RDWR | O_CREAT;
+                REQUIRE(ops->vopen(new_long, &finfo, &ctx) == 0);
+                REQUIRE(ops->vwrite(new_long, "long-new", 8, 0, &finfo, &ctx) == 8);
+                REQUIRE(ops->vrelease(new_long, &finfo, &ctx) == 0);
+
+                fuse_file_info rinfo{};
+                rinfo.flags = O_RDONLY;
+                REQUIRE(ops->vopen(new_long, &rinfo, &ctx) == 0);
+                char rbuf[8]{};
+                CHECK(ops->vread(new_long, rbuf, sizeof(rbuf), 0, &rinfo, &ctx) == 8);
+                CHECK(std::string_view(rbuf, 8) == "long-new");
+                REQUIRE(ops->vrelease(new_long, &rinfo, &ctx) == 0);
+            }
+
+            // 2. Existing long-name file opened with O_CREAT (no O_EXCL) and with O_TRUNC
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate(existing_long, 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vwrite(existing_long, "long-existing", 13, 0, &finfo, &ctx) == 13);
+                REQUIRE(ops->vrelease(existing_long, &finfo, &ctx) == 0);
+            }
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_RDWR | O_CREAT;
+                REQUIRE(ops->vopen(existing_long, &finfo, &ctx) == 0);
+                char rbuf[13]{};
+                CHECK(ops->vread(existing_long, rbuf, sizeof(rbuf), 0, &finfo, &ctx) == 13);
+                CHECK(std::string_view(rbuf, 13) == "long-existing");
+                REQUIRE(ops->vrelease(existing_long, &finfo, &ctx) == 0);
+            }
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_WRONLY | O_TRUNC;
+                REQUIRE(ops->vopen(existing_long, &finfo, &ctx) == 0);
+                fuse_stat st{};
+                REQUIRE(ops->vfgetattr(existing_long, &st, &finfo, &ctx) == 0);
+                CHECK(st.st_size == 0);
+                REQUIRE(ops->vrelease(existing_long, &finfo, &ctx) == 0);
+            }
+
+            // Verify both long-name entries are visible in vreaddir
+            CHECK(list_dir(*ops, "/")
+                  == std::vector<std::string>{".",
+                                              "..",
+                                              "very_long_filename_created_by_vopen.bin",
+                                              "very_long_filename_existing_file.bin"});
+
+            // 3. Corrupt the existing long-name backing file to 0 bytes -> O_CREAT | O_TRUNC must
+            // fail closed without overwriting the backing file or corrupting .long_names.db
+            NameNormalizationFlags nflags{};
+            nflags.long_name_threshold = 10;
+            nflags.long_name_suffix = ".ll";
+            auto trans
+                = make_name_translator(nflags, StrongType<key_type, tNameMasterKey>(raw_key));
+            const std::string phys_existing = std::string(NameTranslator::get_last_component(
+                trans->encrypt_full_path(existing_long, nullptr)));
+            {
+                auto s = root->open_file_stream(phys_existing, O_RDWR, 0);
+                s->resize(0);
+                s->flush();
+            }
+            {
+                fuse_file_info finfo{};
+                finfo.flags = O_RDWR | O_CREAT | O_TRUNC;
+                CHECK_THROWS_AS(ops->vopen(existing_long, &finfo, &ctx),
+                                LiteMessageVerificationException);
+            }
+            {
+                auto s = root->open_file_stream(phys_existing, O_RDONLY, 0);
+                CHECK(s->size() == 0);
+            }
+            CHECK(list_dir(*ops, "/")
+                  == std::vector<std::string>{".",
+                                              "..",
+                                              "very_long_filename_created_by_vopen.bin",
+                                              "very_long_filename_existing_file.bin"});
+        }
+    }
 }    // namespace
 }    // namespace securefs::lite_format

@@ -27,6 +27,15 @@ void FileTable::init()
     }
     catch (const ExceptionBase& e)
     {
+        if (e.error_number() != ENOENT)
+        {
+            throw;
+        }
+        if (!io_->is_empty_repo())
+        {
+            throw CorruptedMetaDataException(kRootId,
+                                             "Root directory is missing in a non-empty repository");
+        }
         INFO_LOG("Root directory not initialized, creating... (%s)", e.what());
         pair = io_->create(kRootId);
         newly = true;
@@ -236,6 +245,22 @@ FileTable::~FileTable()
 
 namespace
 {
+    bool is_empty_repo_dir(const OSService& root)
+    {
+        auto traverser = root.create_traverser(".");
+        std::string name;
+        while (traverser->next(&name, nullptr))
+        {
+            if (name == "." || name == ".." || name == ".config.pb" || name == ".securefs.json"
+                || name == ".securefs.lock")
+            {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
     class FileTableIOVersion1 : public FileTableIO
     {
     private:
@@ -278,6 +303,10 @@ namespace
 
         FileStreamPtrPair create(const id_type& id) override
         {
+            if (m_readonly)
+            {
+                throwVFSException(EROFS);
+            }
             std::string first_level_dir, second_level_dir, filename, metaname;
             calculate_paths(id, first_level_dir, second_level_dir, filename, metaname);
             m_root->ensure_directory(first_level_dir, 0755);
@@ -296,6 +325,8 @@ namespace
             m_root->remove_directory_nothrow(second_level_dir);
             m_root->remove_directory_nothrow(first_level_dir);
         }
+
+        bool is_empty_repo() const override { return is_empty_repo_dir(*m_root); }
     };
 
     class FileTableIOVersion2 : public FileTableIO
@@ -332,6 +363,10 @@ namespace
 
         FileStreamPtrPair create(const id_type& id) override
         {
+            if (m_readonly)
+            {
+                throwVFSException(EROFS);
+            }
             std::string dir, filename, metaname;
             calculate_paths(id, dir, filename, metaname);
             m_root->ensure_directory(dir, 0755);
@@ -348,6 +383,8 @@ namespace
             m_root->remove_file_nothrow(metaname);
             m_root->remove_directory_nothrow(dir);
         }
+
+        bool is_empty_repo() const override { return is_empty_repo_dir(*m_root); }
     };
 
 }    // namespace

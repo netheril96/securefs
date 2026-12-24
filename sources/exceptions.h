@@ -190,6 +190,15 @@ public:
     std::string message() const override { return "File content has invalid checksum"; }
 };
 
+class CorruptedPaddedStreamException : public VerificationException
+{
+public:
+    std::string message() const override
+    {
+        return "Padded stream is shorter than its expected padding size";
+    }
+};
+
 class StreamTooLongException : public ExceptionBase
 {
 private:

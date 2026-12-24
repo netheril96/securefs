@@ -787,7 +787,7 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
             CHECK_NOTHROW(unchecked.read(out.data(), 0, out.size()));
         }
 
-        // Truncated block below iv + mac returns 0 bytes
+        // Truncated block below iv + mac fails closed when check=true, returns 0 when check=false
         {
             auto mem = make_populated();
             mem->resize(kHeaderIdSize + kIvSize + 8);
@@ -795,7 +795,14 @@ TEST_CASE("Stream tamper detection and verify=false behavior")
             securefs::lite::AESGCMCryptStream checked(
                 mem, data_key, kBlockSize, kIvSize, true, securefs::StreamOpenMode::kOpenExisting);
             std::array<byte, 40> out{};
-            CHECK(checked.read(out.data(), 0, out.size()) == 0);
+            CHECK_THROWS_AS(checked.read(out.data(), 0, out.size()),
+                            securefs::LiteMessageVerificationException);
+            CHECK_THROWS_AS(checked.size(), securefs::LiteMessageVerificationException);
+
+            securefs::lite::AESGCMCryptStream unchecked(
+                mem, data_key, kBlockSize, kIvSize, false, securefs::StreamOpenMode::kOpenExisting);
+            CHECK(unchecked.read(out.data(), 0, out.size()) == 0);
+            CHECK(unchecked.size() == 0);
         }
     }
 }
@@ -854,20 +861,37 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
                                                  securefs::StreamOpenMode::kCreateNew,
                                                  max_padding,
                                                  pad_ptr);
+        securefs::lite::AESGCMCryptStream unchecked_stream(mem,
+                                                           key,
+                                                           kBlockSize,
+                                                           kIvSize,
+                                                           false,
+                                                           securefs::StreamOpenMode::kOpenExisting,
+                                                           max_padding,
+                                                           pad_ptr);
         const auto header_size = stream.get_header_size();
         CHECK(header_size == kIdSize + stream.get_padding_size());
         CHECK(stream.size() == 0);
 
         mem->resize(header_size - 1);
-        CHECK(stream.size() == 0);
+        CHECK_THROWS_AS(stream.size(), securefs::LiteMessageVerificationException);
+        CHECK(unchecked_stream.size() == 0);
         mem->resize(header_size);
         CHECK(stream.size() == 0);
+        CHECK(unchecked_stream.size() == 0);
+        mem->resize(header_size + 1);
+        CHECK_THROWS_AS(stream.size(), securefs::LiteMessageVerificationException);
+        CHECK(unchecked_stream.size() == 0);
         mem->resize(header_size + kMetaSize);
-        CHECK(stream.size() == 0);
+        CHECK_THROWS_AS(stream.size(), securefs::LiteMessageVerificationException);
+        CHECK(unchecked_stream.size() == 0);
         mem->resize(header_size + kMetaSize + 1);
         CHECK(stream.size() == 1);
         mem->resize(header_size + kUnderlyingBlock);
         CHECK(stream.size() == kBlockSize);
+        mem->resize(header_size + kUnderlyingBlock + kMetaSize);
+        CHECK_THROWS_AS(stream.size(), securefs::LiteMessageVerificationException);
+        CHECK(unchecked_stream.size() == kBlockSize);
         mem->resize(header_size + kUnderlyingBlock + kMetaSize + 1);
         CHECK(stream.size() == kBlockSize + 1);
     }
@@ -997,11 +1021,15 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
             CHECK(no_pad_stream.get_padding_size() == 0);
         }
 
-        // Truncated ID (1..15 bytes) on non-empty stream throws
+        // Truncated ID (1..15 bytes) on existing stream fails closed
         mem->resize(15);
         CHECK_THROWS_AS(
             securefs::lite::AESGCMCryptStream(
                 mem, key, kBlockSize, kIvSize, true, securefs::StreamOpenMode::kOpenExisting),
+            securefs::LiteMessageVerificationException);
+        CHECK_THROWS_AS(
+            securefs::lite::AESGCMCryptStream(
+                mem, key, kBlockSize, kIvSize, false, securefs::StreamOpenMode::kOpenExisting),
             securefs::InvalidArgumentException);
 
         // Truncated padding on non-empty stream throws
@@ -1092,6 +1120,256 @@ TEST_CASE("lite::AESGCMCryptStream calculate_real_size boundaries, ctor validati
                             securefs::StreamTooLongException);
             CHECK_THROWS_AS(pair.first->write(buf.data(), kTooBigOffset, buf.size()),
                             securefs::StreamTooLongException);
+        }
+    }
+}
+
+TEST_CASE("Full and Lite StreamOpenMode integrity checks and overflow guards")
+{
+    securefs::key_type data_key{};
+    securefs::key_type meta_key{};
+    securefs::id_type id{};
+    securefs::generate_random(data_key.data(), data_key.size());
+    securefs::generate_random(meta_key.data(), meta_key.size());
+    securefs::generate_random(id.data(), id.size());
+
+    constexpr unsigned kBlockSize = 64;
+    constexpr unsigned kIvSize = 12;
+    constexpr unsigned kHeaderSize = 32;
+
+    SUBCASE("Full HMACStream and AESGCMCryptStream kOpenExisting vs kCreateNew enforcement")
+    {
+        // 0-byte .meta on kOpenExisting throws InvalidFormatException (InvalidHMACStreamException)
+        auto empty_meta = std::make_shared<securefs::testing::MemoryStream>();
+        CHECK_THROWS_AS(
+            securefs::make_stream_hmac(
+                meta_key, id, empty_meta, true, securefs::StreamOpenMode::kOpenExisting),
+            securefs::InvalidFormatException);
+
+        // Non-empty .meta on kCreateNew throws InvalidFormatException
+        auto populated_meta = std::make_shared<securefs::testing::MemoryStream>();
+        {
+            auto hs = securefs::make_stream_hmac(
+                meta_key, id, populated_meta, true, securefs::StreamOpenMode::kCreateNew);
+            hs->write("x", 0, 1);
+            hs->flush();
+        }
+        CHECK_THROWS_AS(
+            securefs::make_stream_hmac(
+                meta_key, id, populated_meta, true, securefs::StreamOpenMode::kCreateNew),
+            securefs::InvalidFormatException);
+
+        // 32-byte headerless .meta (valid HMAC over empty payload) fails read_header on existing
+        auto data_mem = std::make_shared<securefs::testing::MemoryStream>();
+        auto headerless_meta = std::make_shared<securefs::testing::MemoryStream>();
+        {
+            auto hs = securefs::make_stream_hmac(
+                meta_key, id, headerless_meta, true, securefs::StreamOpenMode::kCreateNew);
+            hs->resize(0);
+            hs->flush();
+            REQUIRE(headerless_meta->size() == 32);
+        }
+        {
+            auto opened
+                = securefs::make_cryptstream_aes_gcm(data_mem,
+                                                     headerless_meta,
+                                                     data_key,
+                                                     meta_key,
+                                                     id,
+                                                     true,
+                                                     kBlockSize,
+                                                     kIvSize,
+                                                     securefs::StreamOpenMode::kOpenExisting,
+                                                     kHeaderSize);
+            std::array<byte, kHeaderSize> hdr{};
+            CHECK_THROWS_AS(opened.second->read_header(hdr.data(), hdr.size()),
+                            securefs::CorruptedMetaDataException);
+        }
+
+        // Zero-extending data_stream past .meta throws MessageVerificationException
+        {
+            auto d = std::make_shared<securefs::testing::MemoryStream>();
+            auto m = std::make_shared<securefs::testing::MemoryStream>();
+            auto created = securefs::make_cryptstream_aes_gcm(d,
+                                                              m,
+                                                              data_key,
+                                                              meta_key,
+                                                              id,
+                                                              true,
+                                                              kBlockSize,
+                                                              kIvSize,
+                                                              securefs::StreamOpenMode::kCreateNew,
+                                                              kHeaderSize);
+            std::array<byte, kHeaderSize> hdr{};
+            hdr.fill(0x55);
+            created.second->write_header(hdr.data(), hdr.size());
+            const std::array<byte, 16> body{};
+            created.first->write(body.data(), 0, body.size());
+            created.first->flush();
+
+            // Legitimate sparse resize updates both data and meta; reading zero-extended hole works
+            created.first->resize(kBlockSize * 3);
+            created.first->flush();
+            std::vector<byte> sparse_out(kBlockSize * 3, 0xFF);
+            CHECK(created.first->read(sparse_out.data(), 0, sparse_out.size()) == kBlockSize * 3);
+            CHECK(securefs::is_all_zeros(sparse_out.data(), sparse_out.size()));
+
+            // Adversary zero-extends backing data_stream without updating meta_stream
+            d->resize(kBlockSize * 4);
+            std::vector<byte> read_buf(kBlockSize * 4);
+            CHECK_THROWS_AS(created.first->read(read_buf.data(), 0, read_buf.size()),
+                            securefs::MessageVerificationException);
+        }
+    }
+
+    SUBCASE("PaddedStream rejects truncated existing delegate and guards offset/size overflow")
+    {
+        auto trunc_delegate = std::make_shared<securefs::testing::MemoryStream>();
+        trunc_delegate->resize(8);
+        CHECK_THROWS_AS(
+            securefs::PaddedStream(trunc_delegate, 16, securefs::StreamOpenMode::kOpenExisting),
+            securefs::CorruptedPaddedStreamException);
+        // Must not mutate the delegate when failing closed
+        CHECK(trunc_delegate->size() == 8);
+
+        auto ok_delegate = std::make_shared<securefs::testing::MemoryStream>();
+        securefs::PaddedStream ps(ok_delegate, 16, securefs::StreamOpenMode::kCreateNew);
+        CHECK(ok_delegate->size() == 16);
+
+        byte buf[8]{};
+        constexpr auto kNearMax = std::numeric_limits<securefs::offset_type>::max() - 4;
+        CHECK_THROWS_AS(ps.read(buf, kNearMax, sizeof(buf)), securefs::StreamTooLongException);
+        CHECK_THROWS_AS(ps.write(buf, kNearMax, sizeof(buf)), securefs::StreamTooLongException);
+        CHECK_THROWS_AS(ps.resize(kNearMax), securefs::StreamTooLongException);
+    }
+
+    SUBCASE("Lite AESGCMCryptStream kOpenExisting empty rejection and has_corrupted_trailing_block")
+    {
+        auto empty_mem = std::make_shared<securefs::testing::MemoryStream>();
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(empty_mem,
+                                                          data_key,
+                                                          kBlockSize,
+                                                          kIvSize,
+                                                          true,
+                                                          securefs::StreamOpenMode::kOpenExisting),
+                        securefs::LiteMessageVerificationException);
+        CHECK(empty_mem->size() == 0);
+
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(empty_mem,
+                                                          data_key,
+                                                          kBlockSize,
+                                                          kIvSize,
+                                                          false,
+                                                          securefs::StreamOpenMode::kOpenExisting),
+                        securefs::InvalidArgumentException);
+        CHECK(empty_mem->size() == 0);
+
+        // Non-empty stream on kCreateNew throws InvalidArgumentException
+        auto non_empty = std::make_shared<securefs::testing::MemoryStream>();
+        non_empty->resize(16);
+        CHECK_THROWS_AS(securefs::lite::AESGCMCryptStream(non_empty,
+                                                          data_key,
+                                                          kBlockSize,
+                                                          kIvSize,
+                                                          true,
+                                                          securefs::StreamOpenMode::kCreateNew),
+                        securefs::InvalidArgumentException);
+
+        // has_corrupted_trailing_block exact boundaries (id=16, iv+mac=28, ublock=92)
+        constexpr unsigned kMeta = kIvSize + 16;
+        constexpr unsigned kUBlock = kBlockSize + kMeta;
+        CHECK_FALSE(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            0, kBlockSize, kIvSize));
+        CHECK_FALSE(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16, kBlockSize, kIvSize));
+        CHECK(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            17, kBlockSize, kIvSize));
+        CHECK(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16 + kMeta, kBlockSize, kIvSize));
+        CHECK_FALSE(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16 + kMeta + 1, kBlockSize, kIvSize));
+        CHECK_FALSE(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16 + kUBlock, kBlockSize, kIvSize));
+        CHECK(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16 + kUBlock + 1, kBlockSize, kIvSize));
+        CHECK(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16 + kUBlock + kMeta, kBlockSize, kIvSize));
+        CHECK_FALSE(securefs::lite::AESGCMCryptStream::has_corrupted_trailing_block(
+            16 + kUBlock + kMeta + 1, kBlockSize, kIvSize));
+    }
+
+    SUBCASE("BlockBasedStream and adjust_logical_size overflow guards do not mutate stream")
+    {
+        constexpr auto kOverflowOff = std::numeric_limits<securefs::offset_type>::max() - 10;
+        std::array<byte, 100> buf{};
+
+        // Full AESGCMCryptStream
+        {
+            auto d = std::make_shared<securefs::testing::MemoryStream>();
+            auto m = std::make_shared<securefs::testing::MemoryStream>();
+            auto pair = securefs::make_cryptstream_aes_gcm(d,
+                                                           m,
+                                                           data_key,
+                                                           meta_key,
+                                                           id,
+                                                           true,
+                                                           kBlockSize,
+                                                           kIvSize,
+                                                           securefs::StreamOpenMode::kCreateNew,
+                                                           kHeaderSize);
+            pair.first->write("abc", 0, 3);
+            const auto orig_size = d->size();
+
+            CHECK_THROWS_AS(pair.first->read(buf.data(), kOverflowOff, buf.size()),
+                            securefs::StreamTooLongException);
+            CHECK_THROWS_AS(pair.first->write(buf.data(), kOverflowOff, buf.size()),
+                            securefs::StreamTooLongException);
+            CHECK(d->size() == orig_size);
+
+            CHECK_THROWS_AS(pair.first->resize(std::numeric_limits<securefs::length_type>::max()),
+                            securefs::StreamTooLongException);
+            CHECK(d->size() == orig_size);
+
+            // Writing at or straddling max_block_number * block_size with end_residue > 0 must
+            // throw StreamTooLongException without mutating underlying stream size
+            constexpr securefs::offset_type kFullMaxBlocks = 1ULL << 30;
+            const securefs::offset_type kFullMaxBytes = kFullMaxBlocks * kBlockSize;
+            CHECK_THROWS_AS(pair.first->write(buf.data(), kFullMaxBytes, 1),
+                            securefs::StreamTooLongException);
+            CHECK(d->size() == orig_size);
+            CHECK_THROWS_AS(pair.first->write(buf.data(), kFullMaxBytes - 1, 2),
+                            securefs::StreamTooLongException);
+            CHECK(d->size() == orig_size);
+        }
+
+        // Lite AESGCMCryptStream
+        {
+            auto mem = std::make_shared<securefs::testing::MemoryStream>();
+            securefs::lite::AESGCMCryptStream stream(
+                mem, data_key, kBlockSize, kIvSize, true, securefs::StreamOpenMode::kCreateNew);
+            stream.write("abc", 0, 3);
+            const auto orig_size = mem->size();
+
+            CHECK_THROWS_AS(stream.read(buf.data(), kOverflowOff, buf.size()),
+                            securefs::StreamTooLongException);
+            CHECK_THROWS_AS(stream.write(buf.data(), kOverflowOff, buf.size()),
+                            securefs::StreamTooLongException);
+            CHECK(mem->size() == orig_size);
+
+            CHECK_THROWS_AS(stream.resize(std::numeric_limits<securefs::length_type>::max()),
+                            securefs::StreamTooLongException);
+            CHECK(mem->size() == orig_size);
+
+            // Writing at or straddling MAX_BLOCKS * block_size with end_residue > 0 must
+            // throw StreamTooLongException without mutating underlying stream size
+            constexpr securefs::offset_type kLiteMaxBlocks = (1ULL << 31) - 1;
+            const securefs::offset_type kLiteMaxBytes = kLiteMaxBlocks * kBlockSize;
+            CHECK_THROWS_AS(stream.write(buf.data(), kLiteMaxBytes, 1),
+                            securefs::StreamTooLongException);
+            CHECK(mem->size() == orig_size);
+            CHECK_THROWS_AS(stream.write(buf.data(), kLiteMaxBytes - 1, 2),
+                            securefs::StreamTooLongException);
+            CHECK(mem->size() == orig_size);
         }
     }
 }

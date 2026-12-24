@@ -1,4 +1,5 @@
 #include "btree_dir.h"
+#include "commands.h"
 #include "exceptions.h"
 #include "full_format.h"
 #include "fuse_high_level_ops_base.h"
@@ -504,6 +505,74 @@ namespace
                 CHECK(ops->vread("/data.bin", buf, 17, 0, &info, &ctx) == 17);
                 REQUIRE(ops->vrelease("/data.bin", &info, &ctx) == 0);
             }
+        }
+
+        SUBCASE("Negative offset/len rejected with -EINVAL in Full FUSE ops")
+        {
+            testing::TempDir temp_dir("securefs_full_neg_off_");
+            auto root = temp_dir.os_service();
+            auto params = make_params(false);
+            auto ops = make_full_format_fuse_high_level_ops(root, params, MountOptions{});
+            auto ctx = make_ctx();
+
+            fuse_file_info info{};
+            REQUIRE(ops->vcreate("/f.bin", 0644, &info, &ctx) == 0);
+            char buf[8]{};
+            CHECK(ops->vread("/f.bin", buf, sizeof(buf), -1, &info, &ctx) == -EINVAL);
+            CHECK(ops->vwrite("/f.bin", "abc", 3, -1, &info, &ctx) == -EINVAL);
+            CHECK(ops->vftruncate("/f.bin", -1, &info, &ctx) == -EINVAL);
+            REQUIRE(ops->vrelease("/f.bin", &info, &ctx) == 0);
+            CHECK(ops->vtruncate("/f.bin", -1, &ctx) == -EINVAL);
+        }
+
+        SUBCASE("CreateCommand eagerly initializes Full root with custom config inside data_dir "
+                "and cleans up config on failure")
+        {
+            testing::TempDir temp_dir("securefs_full_create_root_");
+            const std::string data_dir = temp_dir.path() + "/repo";
+            const std::string custom_cfg = data_dir + "/custom.pb";
+
+            std::vector<std::string> args = {
+                "securefs",
+                "create",
+                "-f",
+                "full",
+                "--pass",
+                "secret123",
+                "--argon2-t",
+                "1",
+                "--argon2-m",
+                "64",
+                "--argon2-p",
+                "1",
+                "--config",
+                custom_cfg,
+                data_dir,
+            };
+            std::vector<const char*> argv;
+            for (const auto& a : args)
+                argv.push_back(a.c_str());
+
+            REQUIRE(commands_main(static_cast<int>(argv.size()), argv.data()) == 0);
+
+            auto os = std::make_shared<OSService>(data_dir);
+            const std::string root_hex = hexify(kRootId.data(), kRootId.size());
+            const std::string root_rel
+                = absl::StrCat(root_hex.substr(0, 2), "/", root_hex.substr(2));
+            fuse_stat st{};
+            CHECK(os->stat("custom.pb", &st));
+            CHECK(os->stat(root_rel, &st));
+            CHECK(os->stat(root_rel + ".meta", &st));
+
+            // If kRootId already exists (forcing initialize_empty_root to fail with EEXIST),
+            // CreateCommand cleans up the newly created config file.
+            const std::string second_cfg = data_dir + "/second.pb";
+            args[args.size() - 2] = second_cfg;
+            argv.clear();
+            for (const auto& a : args)
+                argv.push_back(a.c_str());
+            CHECK(commands_main(static_cast<int>(argv.size()), argv.data()) != 0);
+            CHECK_FALSE(os->stat("second.pb", &st));
         }
     }
 }    // namespace

@@ -184,6 +184,48 @@ Directory::DirNameComparison params_to_dir_name_comparison(const DecryptedSecure
     return Directory::DirNameComparison{&binary_compare};
 }
 
+namespace full_format
+{
+    void initialize_empty_root(std::shared_ptr<OSService> os_service,
+                               const DecryptedSecurefsParams& params)
+    {
+        auto io = make_table_io(
+            os_service,
+            StrongType<bool, tLegacy>(params.full_format_params().legacy_file_table_io()),
+            StrongType<bool, tReadOnly>(false));
+        bool created = false;
+        DEFER(if (created && has_uncaught_exceptions()) {
+            try
+            {
+                io->unlink(kRootId);
+            }
+            catch (...)
+            {
+            }
+        });
+        {
+            auto [data_stream, meta_stream] = io->create(kRootId);
+            created = true;
+            BtreeDirectory root(
+                params_to_dir_name_comparison(params),
+                std::move(data_stream),
+                std::move(meta_stream),
+                StrongType<key_type, tMasterKey>(
+                    from_byte_string(params.full_format_params().master_key())),
+                kRootId,
+                StrongType<bool, tVerify>(true),
+                StrongType<unsigned, tBlockSize>(params.size_params().block_size()),
+                StrongType<unsigned, tIvSize>(params.size_params().iv_size()),
+                StrongType<unsigned, tMaxPaddingSize>(params.size_params().max_padding_size()),
+                StrongType<bool, tStoreTimeWithinFs>(params.full_format_params().store_time()),
+                StreamOpenMode::kCreateNew);
+            FileLockGuard lg(root);
+            root.initialize_empty(0755 | S_IFDIR, OSService::getuid(), OSService::getgid());
+            root.flush();
+        }
+    }
+}    // namespace full_format
+
 std::shared_ptr<full_format::FuseHighLevelOps>
 make_full_format_fuse_high_level_ops(std::shared_ptr<OSService> os_service,
                                      const DecryptedSecurefsParams& params,

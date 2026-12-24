@@ -71,6 +71,7 @@ protected:
                             offset_type end_residue,
                             const void* input) override;
 
+    void validate_logical_size(length_type length) const override;
     void adjust_logical_size(length_type length) override;
 
 public:
@@ -103,5 +104,11 @@ public:
     static length_type calculate_real_size(length_type underlying_size,
                                            length_type block_size,
                                            length_type iv_size) noexcept;
+
+    // Returns true iff `underlying_size` has a trailing partial block of 1..(iv_size + mac_size)
+    // bytes after the 16-byte ID (unpadded physical size).
+    static bool has_corrupted_trailing_block(length_type underlying_size,
+                                             length_type block_size,
+                                             length_type iv_size) noexcept;
 };
 }    // namespace securefs::lite

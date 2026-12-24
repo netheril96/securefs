@@ -27,6 +27,7 @@ public:
     virtual FileStreamPtrPair open(const id_type& id) = 0;
     virtual FileStreamPtrPair create(const id_type& id) = 0;
     virtual void unlink(const id_type& id) noexcept = 0;
+    virtual bool is_empty_repo() const = 0;
 };
 
 std::shared_ptr<FileTableIO> make_table_io(std::shared_ptr<OSService> os_service,

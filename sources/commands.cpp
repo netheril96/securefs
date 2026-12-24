@@ -378,13 +378,24 @@ public:
                       {single_pass_holder_.password.data(), single_pass_holder_.password.size()},
                       maybe_open_key_stream(single_pass_holder_.keyfile.getValue()).get())
                   .SerializeAsString();
+        const std::string config_file_path = single_pass_holder_.config_path.getValue().empty()
+            ? absl::StrCat(single_pass_holder_.data_dir.getValue(), "/", kConfigFileName)
+            : single_pass_holder_.config_path.getValue();
         auto config_stream = OSService::get_default().open_file_stream(
-            single_pass_holder_.config_path.getValue().empty()
-                ? absl::StrCat(single_pass_holder_.data_dir.getValue(), "/", kConfigFileName)
-                : single_pass_holder_.config_path.getValue(),
-            O_WRONLY | O_EXCL | O_CREAT,
-            0644);
+            config_file_path, O_WRONLY | O_EXCL | O_CREAT, 0644);
+        DEFER(if (has_uncaught_exceptions()) {
+            config_stream.reset();
+            OSService::get_default().remove_file_nothrow(config_file_path);
+        });
         config_stream->write(encrypted_data.data(), 0, encrypted_data.size());
+        config_stream->flush();
+        config_stream.reset();
+
+        if (params.has_full_format_params())
+        {
+            full_format::initialize_empty_root(
+                std::make_shared<OSService>(single_pass_holder_.data_dir.getValue()), params);
+        }
         return 0;
     }
 
