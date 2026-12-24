@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -202,13 +203,27 @@ typename _Unique_if<T>::_Unknown_bound make_unique(size_t n)
 template <class T, class... Args>
 typename _Unique_if<T>::_Known_bound make_unique(Args&&...) = delete;
 
+namespace detail
+{
+    constexpr size_t pod_array_alignment(size_t elem_align, size_t total_bytes) noexcept
+    {
+        // Largest power of two dividing total_bytes, capped at alignof(std::max_align_t) so
+        // PODArray is never over-aligned and never adds tail padding.
+        size_t natural = total_bytes & (~total_bytes + 1);
+        size_t max_align = alignof(std::max_align_t);
+        size_t capped = natural < max_align ? natural : max_align;
+        return capped > elem_align ? capped : elem_align;
+    }
+}    // namespace detail
+
 template <class T, size_t Size>
 class PODArray
 {
 private:
-    T m_data[Size];
-
+    static_assert(Size > 0, "PODArray size must be positive");
     static_assert(std::is_pod<T>::value, "Only POD types are supported");
+
+    alignas(detail::pod_array_alignment(alignof(T), sizeof(T) * Size)) T m_data[Size];
 
 public:
     explicit PODArray() noexcept { memset(m_data, 0, sizeof(m_data)); }
@@ -325,23 +340,26 @@ inline uint64_t to_inode_number(const id_type& id)
     return ~from_little_endian<uint64_t>(id.data());
 }
 
-// Compute the big-endian unsigned integer represented by `N` bytes modulo `modulus`.
+// Compute the big-endian unsigned integer represented by `bytes` modulo `modulus`.
+// Takes PODArray<byte, N> so N is deduced at compile time (preventing pointer/size mismatches).
 // Preferred over CryptoPP::Integer::Modulo, which heap-allocates and has an MSVC-vs-clang-cl ABI
 // mismatch on Windows x64 because CryptoPP::word differs (word64 vs word32) across compilers.
 template <size_t N>
-inline uint32_t big_endian_modulo(const byte* bytes, uint32_t modulus)
+inline uint32_t big_endian_modulo(const PODArray<byte, N>& bytes, uint32_t modulus)
 {
-    static_assert(N % 4 == 0, "big_endian_modulo requires byte length to be a multiple of 4");
+    static_assert(N > 0 && N % 4 == 0,
+                  "big_endian_modulo requires byte length to be a positive multiple of 4");
     if (modulus == 0)
     {
         throw std::invalid_argument("big_endian_modulo requires modulus > 0");
     }
+    const byte* data = bytes.data();
     uint32_t rem = 0;
     for (size_t i = 0; i < N; i += 4)
     {
-        uint32_t chunk = (static_cast<uint32_t>(bytes[i]) << 24)
-            | (static_cast<uint32_t>(bytes[i + 1]) << 16)
-            | (static_cast<uint32_t>(bytes[i + 2]) << 8) | static_cast<uint32_t>(bytes[i + 3]);
+        uint32_t chunk = (static_cast<uint32_t>(data[i]) << 24)
+            | (static_cast<uint32_t>(data[i + 1]) << 16) | (static_cast<uint32_t>(data[i + 2]) << 8)
+            | static_cast<uint32_t>(data[i + 3]);
         rem = static_cast<uint32_t>(((static_cast<uint64_t>(rem) << 32) | chunk) % modulus);
     }
     return rem;

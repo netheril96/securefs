@@ -134,22 +134,21 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
     , m_stream()
 {
     warn_if_key_not_random(key_, __FILE__, __LINE__);
-    key_type data_key, meta_key;
-    byte generated_keys[KEY_LENGTH * 4] = {};
+    std::array<key_type, 4> generated_keys;
+    static_assert(sizeof(generated_keys) == 4 * KEY_LENGTH,
+                  "generated_keys must be tightly packed");
     hkdf(key_.data(),
          key_.size(),
          nullptr,
          0,
          id_.data(),
          id_.size(),
-         generated_keys,
+         generated_keys.data()->data(),
          max_padding_size > 0 ? 4 * KEY_LENGTH : 3 * KEY_LENGTH);
-    memcpy(data_key.data(), generated_keys, KEY_LENGTH);
-    memcpy(meta_key.data(), generated_keys + KEY_LENGTH, KEY_LENGTH);
     auto crypt = make_cryptstream_aes_gcm(std::static_pointer_cast<StreamBase>(data_stream),
                                           std::static_pointer_cast<StreamBase>(meta_stream),
-                                          data_key,
-                                          meta_key,
+                                          generated_keys[0],
+                                          generated_keys[1],
                                           id_,
                                           check,
                                           block_size,
@@ -163,17 +162,15 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
     read_header();
 
     const byte null_iv[12] = {};
-    m_xattr_enc.SetKeyWithIV(
-        generated_keys + 2 * KEY_LENGTH, KEY_LENGTH, null_iv, array_length(null_iv));
-    m_xattr_dec.SetKeyWithIV(
-        generated_keys + 2 * KEY_LENGTH, KEY_LENGTH, null_iv, array_length(null_iv));
-    m_xattr_name_cryptor.emplace(generated_keys + 2 * KEY_LENGTH, KEY_LENGTH);
+    m_xattr_enc.SetKeyWithIV(generated_keys[2].data(), KEY_LENGTH, null_iv, array_length(null_iv));
+    m_xattr_dec.SetKeyWithIV(generated_keys[2].data(), KEY_LENGTH, null_iv, array_length(null_iv));
+    m_xattr_name_cryptor.emplace(generated_keys[2].data(), KEY_LENGTH);
 
     if (max_padding_size > 0)
     {
-        warn_if_key_not_random(generated_keys, sizeof(generated_keys), __FILE__, __LINE__);
-        auto padding_size
-            = big_endian_modulo<KEY_LENGTH>(generated_keys + 3 * KEY_LENGTH, max_padding_size + 1);
+        warn_if_key_not_random(
+            generated_keys.data()->data(), sizeof(generated_keys), __FILE__, __LINE__);
+        auto padding_size = big_endian_modulo(generated_keys[3], max_padding_size + 1);
         m_stream = std::make_shared<PaddedStream>(std::move(m_stream), padding_size);
     }
 }

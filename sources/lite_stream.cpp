@@ -283,9 +283,8 @@ unsigned default_compute_padding(unsigned max_padding,
     {
         return 0;
     }
-    constexpr size_t kAesBlockSize = 16;
-    CryptoPP::FixedSizeAlignedSecBlock<byte, kAesBlockSize> transformed;
+    PODArray<byte, 16> transformed;
     padding_aes.ProcessData(transformed.data(), id, id_size);
-    return big_endian_modulo<kAesBlockSize>(transformed.data(), max_padding + 1);
+    return big_endian_modulo(transformed, max_padding + 1);
 }
 }    // namespace securefs::lite
