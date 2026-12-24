@@ -16,6 +16,12 @@ inline constexpr unsigned kMinBlockSize = 32;
 inline constexpr unsigned kMaxBlockSize = 16u * 1024u * 1024u;      // 16 MiB
 inline constexpr unsigned kMaxPaddingSize = 64u * 1024u * 1024u;    // 64 MiB
 
+enum class StreamOpenMode
+{
+    kOpenExisting,
+    kCreateNew,
+};
+
 /**
  * Base classes for byte streams.
  **/
@@ -95,7 +101,8 @@ public:
 std::shared_ptr<StreamBase> make_stream_hmac(const key_type& key_,
                                              const id_type& id_,
                                              std::shared_ptr<StreamBase> stream,
-                                             bool check);
+                                             bool check,
+                                             StreamOpenMode mode);
 
 class BlockBasedStream : public StreamBase
 {
@@ -149,12 +156,15 @@ make_cryptstream_aes_gcm(std::shared_ptr<StreamBase> data_stream,
                          bool check,
                          unsigned block_size,
                          unsigned iv_size,
+                         StreamOpenMode mode,
                          unsigned header_size = 32);
 
 class PaddedStream final : public StreamBase
 {
 public:
-    explicit PaddedStream(std::shared_ptr<StreamBase> delegate, unsigned padding_size);
+    explicit PaddedStream(std::shared_ptr<StreamBase> delegate,
+                          unsigned padding_size,
+                          StreamOpenMode mode);
     ~PaddedStream();
 
     length_type read(void* output, offset_type offset, length_type length) override
@@ -185,9 +195,11 @@ public:
     }
 
     unsigned padding_size() const noexcept { return m_padding_size; }
+    StreamOpenMode open_mode() const noexcept { return m_mode; }
 
 private:
     std::shared_ptr<StreamBase> m_delegate;
     unsigned m_padding_size;
+    StreamOpenMode m_mode;
 };
 }    // namespace securefs

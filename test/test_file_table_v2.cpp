@@ -130,8 +130,10 @@ namespace
             auto store_time = StrongType<bool, tStoreTimeWithinFs>(false);
             Directory::DirNameComparison cmp{binary_compare};
 
-            auto reg_factory =
-                [=](std::shared_ptr<FileStream> d, std::shared_ptr<FileStream> m, const id_type& id)
+            auto reg_factory = [=](std::shared_ptr<FileStream> d,
+                                   std::shared_ptr<FileStream> m,
+                                   const id_type& id,
+                                   StreamOpenMode mode)
             {
                 return std::make_unique<RegularFile>(std::move(d),
                                                      std::move(m),
@@ -141,10 +143,13 @@ namespace
                                                      block_size,
                                                      iv_size,
                                                      max_padding,
-                                                     store_time);
+                                                     store_time,
+                                                     mode);
             };
-            auto dir_factory =
-                [=](std::shared_ptr<FileStream> d, std::shared_ptr<FileStream> m, const id_type& id)
+            auto dir_factory = [=](std::shared_ptr<FileStream> d,
+                                   std::shared_ptr<FileStream> m,
+                                   const id_type& id,
+                                   StreamOpenMode mode)
             {
                 return std::make_unique<BtreeDirectory>(cmp,
                                                         std::move(d),
@@ -155,10 +160,13 @@ namespace
                                                         block_size,
                                                         iv_size,
                                                         max_padding,
-                                                        store_time);
+                                                        store_time,
+                                                        mode);
             };
-            auto sym_factory =
-                [=](std::shared_ptr<FileStream> d, std::shared_ptr<FileStream> m, const id_type& id)
+            auto sym_factory = [=](std::shared_ptr<FileStream> d,
+                                   std::shared_ptr<FileStream> m,
+                                   const id_type& id,
+                                   StreamOpenMode mode)
             {
                 return std::make_unique<Symlink>(std::move(d),
                                                  std::move(m),
@@ -168,7 +176,8 @@ namespace
                                                  block_size,
                                                  iv_size,
                                                  max_padding,
-                                                 store_time);
+                                                 store_time,
+                                                 mode);
             };
             return std::make_unique<FileTable>(
                 io, std::move(reg_factory), std::move(dir_factory), std::move(sym_factory));

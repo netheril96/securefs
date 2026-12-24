@@ -190,6 +190,8 @@ namespace
                                                    bool verify = true,
                                                    const id_type& id = make_test_id())
     {
+        const auto mode
+            = meta->size() == 0 ? StreamOpenMode::kCreateNew : StreamOpenMode::kOpenExisting;
         return std::make_unique<RegularFile>(data,
                                              meta,
                                              StrongType<key_type, tMasterKey>(make_test_key()),
@@ -199,6 +201,7 @@ namespace
                                              StrongType<unsigned, tIvSize>(kIvSize),
                                              StrongType<unsigned, tMaxPaddingSize>(0),
                                              StrongType<bool, tStoreTimeWithinFs>(store_time),
+                                             mode,
                                              std::move(time_now));
     }
 
@@ -207,6 +210,8 @@ namespace
                                           bool store_time,
                                           TimeNowFn time_now = {})
     {
+        const auto mode
+            = meta->size() == 0 ? StreamOpenMode::kCreateNew : StreamOpenMode::kOpenExisting;
         return std::make_unique<Symlink>(data,
                                          meta,
                                          StrongType<key_type, tMasterKey>(make_test_key()),
@@ -216,6 +221,7 @@ namespace
                                          StrongType<unsigned, tIvSize>(kIvSize),
                                          StrongType<unsigned, tMaxPaddingSize>(0),
                                          StrongType<bool, tStoreTimeWithinFs>(store_time),
+                                         mode,
                                          std::move(time_now));
     }
 
@@ -224,6 +230,8 @@ namespace
                                                      bool store_time,
                                                      TimeNowFn time_now = {})
     {
+        const auto mode
+            = meta->size() == 0 ? StreamOpenMode::kCreateNew : StreamOpenMode::kOpenExisting;
         return std::make_unique<SimpleDirectory>(Directory::DirNameComparison{binary_compare},
                                                  data,
                                                  meta,
@@ -234,6 +242,7 @@ namespace
                                                  StrongType<unsigned, tIvSize>(kIvSize),
                                                  StrongType<unsigned, tMaxPaddingSize>(0),
                                                  StrongType<bool, tStoreTimeWithinFs>(store_time),
+                                                 mode,
                                                  std::move(time_now));
     }
 
@@ -253,7 +262,8 @@ namespace
                                         StrongType<unsigned, tBlockSize>(kBlockSize),
                                         StrongType<unsigned, tIvSize>(bad_iv),
                                         StrongType<unsigned, tMaxPaddingSize>(0),
-                                        StrongType<bool, tStoreTimeWithinFs>(false)),
+                                        StrongType<bool, tStoreTimeWithinFs>(false),
+                                        StreamOpenMode::kCreateNew),
                             InvalidArgumentException);
         }
 
@@ -268,7 +278,8 @@ namespace
                                         StrongType<unsigned, tBlockSize>(bad_block),
                                         StrongType<unsigned, tIvSize>(kIvSize),
                                         StrongType<unsigned, tMaxPaddingSize>(0),
-                                        StrongType<bool, tStoreTimeWithinFs>(false)),
+                                        StrongType<bool, tStoreTimeWithinFs>(false),
+                                        StreamOpenMode::kCreateNew),
                             InvalidArgumentException);
         }
 
@@ -283,7 +294,8 @@ namespace
                                         StrongType<unsigned, tBlockSize>(kBlockSize),
                                         StrongType<unsigned, tIvSize>(kIvSize),
                                         StrongType<unsigned, tMaxPaddingSize>(bad_pad),
-                                        StrongType<bool, tStoreTimeWithinFs>(false)),
+                                        StrongType<bool, tStoreTimeWithinFs>(false),
+                                        StreamOpenMode::kCreateNew),
                             InvalidArgumentException);
         }
     }
@@ -704,7 +716,8 @@ namespace
                           StrongType<unsigned, tBlockSize>(kBlockSize),
                           StrongType<unsigned, tIvSize>(kIvSize),
                           StrongType<unsigned, tMaxPaddingSize>(0),
-                          StrongType<bool, tStoreTimeWithinFs>(false));
+                          StrongType<bool, tStoreTimeWithinFs>(false),
+                          StreamOpenMode::kCreateNew);
             FileLockGuard lg(base);
             base.initialize_empty(S_IFREG | 0644, 0, 0);
             CHECK_THROWS_AS(base.cast_as<RegularFile>(), InvalidCastException);

@@ -81,7 +81,8 @@ public:
     {
     }
 
-    std::unique_ptr<securefs::lite::AESGCMCryptStream> open(std::shared_ptr<StreamBase> base);
+    std::unique_ptr<securefs::lite::AESGCMCryptStream> open(std::shared_ptr<StreamBase> base,
+                                                            StreamOpenMode mode);
 
     length_type compute_virtual_size(length_type physical_size) const noexcept
     {
@@ -141,11 +142,13 @@ private:
     securefs::Mutex m_lock;
 
 public:
-    File(std::shared_ptr<securefs::FileStream> file_stream, StreamOpener& opener)
+    File(std::shared_ptr<securefs::FileStream> file_stream,
+         StreamOpener& opener,
+         StreamOpenMode mode)
         : m_file_stream(std::move(file_stream))
     {
         LockGuard<FileStream> lock_guard(*m_file_stream, true);
-        m_crypt_stream = opener.open(m_file_stream);
+        m_crypt_stream = opener.open(m_file_stream, mode);
     }
 
     ~File() = default;

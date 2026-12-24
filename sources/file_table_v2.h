@@ -43,7 +43,7 @@ class FileTable
 public:
     template <class T>
     using Factory = std::function<std::unique_ptr<T>(
-        std::shared_ptr<FileStream>, std::shared_ptr<FileStream>, const id_type&)>;
+        std::shared_ptr<FileStream>, std::shared_ptr<FileStream>, const id_type&, StreamOpenMode)>;
 
 public:
     FileTable(std::shared_ptr<FileTableIO> io,
@@ -77,7 +77,8 @@ private:
     std::unique_ptr<FileBase> construct(int type,
                                         std::shared_ptr<FileStream> data_stream,
                                         std::shared_ptr<FileStream> meta_stream,
-                                        const id_type& id);
+                                        const id_type& id,
+                                        StreamOpenMode mode);
     void close_internal(const id_type id);
     FilePtrHolder create_holder(FileBase* fb);
     FilePtrHolder create_holder(std::unique_ptr<FileBase>& fb);

@@ -379,7 +379,8 @@ namespace
                                 StrongType<unsigned, tIvSize>(16),
                                 StrongType<unsigned, tMaxPaddingSize>(0),
                                 StrongType<bool, tVerify>(true));
-            auto s = opener.open(std::make_shared<testing::MemoryStream>());
+            auto s = opener.open(std::make_shared<testing::MemoryStream>(),
+                                 StreamOpenMode::kCreateNew);
             REQUIRE(s != nullptr);
             CHECK(opener.can_compute_virtual_size());
         }
@@ -402,7 +403,8 @@ namespace
                                 StrongType<unsigned, tMaxPaddingSize>(32),
                                 StrongType<bool, tVerify>(true));
             CHECK_FALSE(opener.can_compute_virtual_size());
-            CHECK(opener.open(std::make_shared<testing::MemoryStream>()) != nullptr);
+            CHECK(opener.open(std::make_shared<testing::MemoryStream>(), StreamOpenMode::kCreateNew)
+                  != nullptr);
         }
 
         // Invalid iv_size, block_size, and max_padding_size throw in constructor

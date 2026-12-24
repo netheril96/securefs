@@ -122,6 +122,7 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
                    unsigned iv_size,
                    unsigned max_padding_size,
                    bool store_time,
+                   StreamOpenMode mode,
                    TimeNowFn time_now)
     : m_header()
     , m_id(id_)
@@ -157,6 +158,7 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
                                           check,
                                           block_size,
                                           iv_size,
+                                          mode,
                                           store_time ? EXTENDED_HEADER_SIZE : HEADER_SIZE);
     // The header size when time extension is enabled is enlarged by the space required by st_atime,
     // st_ctime and st_mtime
@@ -175,7 +177,7 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
         warn_if_key_not_random(
             generated_keys.data()->data(), sizeof(generated_keys), __FILE__, __LINE__);
         auto padding_size = big_endian_modulo(generated_keys[3], max_padding_size + 1);
-        m_stream = std::make_shared<PaddedStream>(std::move(m_stream), padding_size);
+        m_stream = std::make_shared<PaddedStream>(std::move(m_stream), padding_size, mode);
     }
 }
 

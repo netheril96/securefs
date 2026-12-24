@@ -182,7 +182,8 @@ namespace
                                StrongType<unsigned, tBlockSize>(8000),
                                StrongType<unsigned, tIvSize>(12),
                                StrongType<unsigned, tMaxPaddingSize>(max_padding_size),
-                               StrongType<bool, tStoreTimeWithinFs>(false));
+                               StrongType<bool, tStoreTimeWithinFs>(false),
+                               StreamOpenMode::kCreateNew);
             SimpleDirectory ref_dir(cmp,
                                     service.open_file_stream(tmp3, flags, 0644),
                                     service.open_file_stream(tmp4, flags, 0644),
@@ -192,7 +193,8 @@ namespace
                                     StrongType<unsigned, tBlockSize>(8000),
                                     StrongType<unsigned, tIvSize>(12),
                                     StrongType<unsigned, tMaxPaddingSize>(max_padding_size),
-                                    StrongType<bool, tStoreTimeWithinFs>(false));
+                                    StrongType<bool, tStoreTimeWithinFs>(false),
+                                    StreamOpenMode::kCreateNew);
             DoubleFileLockGuard dflg(dir, ref_dir);
             accumulate(test(dir, ref_dir, rounds, 0.3, 0.5, 0.1, 1));
             accumulate(test(dir, ref_dir, rounds, 0.3, 0.1, 0.5, 2));
@@ -211,7 +213,8 @@ namespace
                                StrongType<unsigned, tBlockSize>(8000),
                                StrongType<unsigned, tIvSize>(12),
                                StrongType<unsigned, tMaxPaddingSize>(max_padding_size),
-                               StrongType<bool, tStoreTimeWithinFs>(false));
+                               StrongType<bool, tStoreTimeWithinFs>(false),
+                               StreamOpenMode::kOpenExisting);
             SimpleDirectory ref_dir(cmp,
                                     service.open_file_stream(tmp3, O_RDWR, 0),
                                     service.open_file_stream(tmp4, O_RDWR, 0),
@@ -221,7 +224,8 @@ namespace
                                     StrongType<unsigned, tBlockSize>(8000),
                                     StrongType<unsigned, tIvSize>(12),
                                     StrongType<unsigned, tMaxPaddingSize>(max_padding_size),
-                                    StrongType<bool, tStoreTimeWithinFs>(false));
+                                    StrongType<bool, tStoreTimeWithinFs>(false),
+                                    StreamOpenMode::kOpenExisting);
             DoubleFileLockGuard dflg(dir, ref_dir);
             accumulate(test(dir, ref_dir, rounds, 0.3, 0.3, 0.3, 4));
             dir.flush();
@@ -254,6 +258,8 @@ namespace
     make_mem_btree(const std::shared_ptr<testing::MemoryFileStream>& data,
                    const std::shared_ptr<testing::MemoryFileStream>& meta)
     {
+        const auto mode
+            = meta->size() == 0 ? StreamOpenMode::kCreateNew : StreamOpenMode::kOpenExisting;
         return std::make_unique<BtreeDirectory>(Directory::DirNameComparison{binary_compare},
                                                 data,
                                                 meta,
@@ -263,13 +269,16 @@ namespace
                                                 StrongType<unsigned, tBlockSize>(8000),
                                                 StrongType<unsigned, tIvSize>(12),
                                                 StrongType<unsigned, tMaxPaddingSize>(0),
-                                                StrongType<bool, tStoreTimeWithinFs>(false));
+                                                StrongType<bool, tStoreTimeWithinFs>(false),
+                                                mode);
     }
 
     std::unique_ptr<RegularFile>
     make_mem_raw(const std::shared_ptr<testing::MemoryFileStream>& data,
                  const std::shared_ptr<testing::MemoryFileStream>& meta)
     {
+        const auto mode
+            = meta->size() == 0 ? StreamOpenMode::kCreateNew : StreamOpenMode::kOpenExisting;
         return std::make_unique<RegularFile>(data,
                                              meta,
                                              StrongType<key_type, tMasterKey>(make_test_key()),
@@ -278,7 +287,8 @@ namespace
                                              StrongType<unsigned, tBlockSize>(8000),
                                              StrongType<unsigned, tIvSize>(12),
                                              StrongType<unsigned, tMaxPaddingSize>(0),
-                                             StrongType<bool, tStoreTimeWithinFs>(false));
+                                             StrongType<bool, tStoreTimeWithinFs>(false),
+                                             mode);
     }
 
     length_type get_raw_stream_size(const std::shared_ptr<testing::MemoryFileStream>& data,

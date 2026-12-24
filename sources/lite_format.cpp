@@ -43,10 +43,10 @@
 namespace securefs::lite_format
 {
 std::unique_ptr<securefs::lite::AESGCMCryptStream>
-StreamOpener::open(std::shared_ptr<StreamBase> base)
+StreamOpener::open(std::shared_ptr<StreamBase> base, StreamOpenMode mode)
 {
     return std::make_unique<securefs::lite::AESGCMCryptStream>(
-        std::move(base), *this, block_size_, iv_size_, verify_);
+        std::move(base), *this, block_size_, iv_size_, verify_, mode);
 }
 
 void StreamOpener::compute_session_key(const std::array<unsigned char, 16>& id,
@@ -948,7 +948,7 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
                     auto physical_file = root_->open_file_stream(enc_path, O_RDONLY, 0);
                     physical_file->lock(true);
                     DEFER(physical_file->unlock());
-                    auto virtual_file = opener_->open(physical_file);
+                    auto virtual_file = opener_->open(physical_file, StreamOpenMode::kOpenExisting);
                     buf->st_size = virtual_file->size();
                 }
                 catch (const std::exception& e)
@@ -1375,7 +1375,12 @@ std::unique_ptr<File> FuseHighLevelOps::open(std::string_view path, int flags, u
         path,
         (flags & O_CREAT) ? LongNameComponentAction::kCreate : LongNameComponentAction::kIgnore,
         [&](std::string&& enc_path)
-        { fp = std::make_unique<File>(root_->open_file_stream(enc_path, flags, mode), *opener_); });
+        {
+            fp = std::make_unique<File>(root_->open_file_stream(enc_path, flags, mode),
+                                        *opener_,
+                                        (flags & O_CREAT) ? StreamOpenMode::kCreateNew
+                                                          : StreamOpenMode::kOpenExisting);
+        });
 
     if (flags & O_TRUNC)
     {

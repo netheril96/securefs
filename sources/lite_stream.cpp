@@ -68,6 +68,7 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
                                      unsigned block_size,
                                      unsigned iv_size,
                                      bool check,
+                                     StreamOpenMode mode,
                                      unsigned max_padding_size,
                                      CryptoPP::ECB_Mode<CryptoPP::AES>::Encryption* padding_aes)
     : AESGCMCryptStream(
@@ -75,7 +76,8 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
           as_lvalue(DefaultParamsCalculator(master_key, max_padding_size, padding_aes)),
           block_size,
           iv_size,
-          check)
+          check,
+          mode)
 {
 }
 
@@ -83,11 +85,13 @@ AESGCMCryptStream::AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
                                      ParamCalculator& calc,
                                      unsigned block_size,
                                      unsigned iv_size,
-                                     bool check)
+                                     bool check,
+                                     StreamOpenMode mode)
     : BlockBasedStream(block_size)
     , m_stream(std::move(stream))
     , m_iv_size(iv_size)
     , m_padding_size(0)
+    , m_mode(mode)
     , m_check(check)
 {
     if (m_iv_size < kMinIvSize || m_iv_size > kMaxIvSize)

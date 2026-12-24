@@ -32,6 +32,7 @@ private:
     std::shared_ptr<StreamBase> m_stream;
     absl::InlinedVector<byte, 32> m_auxiliary;
     unsigned m_iv_size, m_padding_size;
+    StreamOpenMode m_mode;
     bool m_check;
 
 public:
@@ -51,6 +52,7 @@ public:
     }
 
     unsigned get_padding_size() const noexcept { return m_padding_size; }
+    StreamOpenMode open_mode() const noexcept { return m_mode; }
 
     struct ParamCalculator : public Object
     {
@@ -74,17 +76,19 @@ protected:
 public:
     explicit AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
                                const key_type& master_key,
-                               unsigned block_size = 4096,
-                               unsigned iv_size = 12,
-                               bool check = true,
+                               unsigned block_size,
+                               unsigned iv_size,
+                               bool check,
+                               StreamOpenMode mode,
                                unsigned max_padding_size = 0,
                                CryptoPP::ECB_Mode<CryptoPP::AES>::Encryption* padding_aes
                                = nullptr);
     explicit AESGCMCryptStream(std::shared_ptr<StreamBase> stream,
                                ParamCalculator& calc,
-                               unsigned block_size = 4096,
-                               unsigned iv_size = 12,
-                               bool check = true);
+                               unsigned block_size,
+                               unsigned iv_size,
+                               bool check,
+                               StreamOpenMode mode);
 
     ~AESGCMCryptStream();
 

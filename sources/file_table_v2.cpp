@@ -31,7 +31,10 @@ void FileTable::init()
         pair = io_->create(kRootId);
         newly = true;
     }
-    root_ = directory_factory_(pair.first, pair.second, kRootId);
+    root_ = directory_factory_(pair.first,
+                               pair.second,
+                               kRootId,
+                               newly ? StreamOpenMode::kCreateNew : StreamOpenMode::kOpenExisting);
     if (newly)
     {
         LockGuard<FileBase> lg(*root_);
@@ -91,7 +94,8 @@ FilePtrHolder FileTable::open_as(const id_type& id, int type)
         return holder;
     }
     auto [data, meta] = io_->open(id);
-    auto unique_base = construct(type, std::move(data), std::move(meta), id);
+    auto unique_base
+        = construct(type, std::move(data), std::move(meta), id, StreamOpenMode::kOpenExisting);
     auto holder = create_holder(unique_base);
     s.live_map.emplace(id, std::move(unique_base));
     return holder;
@@ -111,7 +115,7 @@ FilePtrHolder FileTable::create_as(int type)
     auto& s = find_shard(id);
     LockGuard<Mutex> lg(s.mu);
     auto [data, meta] = io_->create(id);
-    auto fp = construct(type, std::move(data), std::move(meta), id);
+    auto fp = construct(type, std::move(data), std::move(meta), id, StreamOpenMode::kCreateNew);
     auto holder = create_holder(fp);
     s.live_map.emplace(id, std::move(fp));
     return holder;
@@ -119,16 +123,17 @@ FilePtrHolder FileTable::create_as(int type)
 std::unique_ptr<FileBase> FileTable::construct(int type,
                                                std::shared_ptr<FileStream> data_stream,
                                                std::shared_ptr<FileStream> meta_stream,
-                                               const id_type& id)
+                                               const id_type& id,
+                                               StreamOpenMode mode)
 {
     switch (type)
     {
     case RegularFile::class_type():
-        return regular_file_factory_(std::move(data_stream), std::move(meta_stream), id);
+        return regular_file_factory_(std::move(data_stream), std::move(meta_stream), id, mode);
     case Directory::class_type():
-        return directory_factory_(std::move(data_stream), std::move(meta_stream), id);
+        return directory_factory_(std::move(data_stream), std::move(meta_stream), id, mode);
     case Symlink::class_type():
-        return symlink_factory_(std::move(data_stream), std::move(meta_stream), id);
+        return symlink_factory_(std::move(data_stream), std::move(meta_stream), id, mode);
     default:
         throw_runtime_error("Invalid file type");
     }

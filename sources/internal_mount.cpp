@@ -44,7 +44,8 @@ namespace
 
         auto regular_file_factory = [=](std::shared_ptr<FileStream> file_stream,
                                         std::shared_ptr<FileStream> meta_stream,
-                                        const id_type& id)
+                                        const id_type& id,
+                                        StreamOpenMode mode)
         {
             return std::make_unique<RegularFile>(std::move(file_stream),
                                                  std::move(meta_stream),
@@ -54,11 +55,13 @@ namespace
                                                  block_size,
                                                  iv_size,
                                                  max_padding_size,
-                                                 store_time);
+                                                 store_time,
+                                                 mode);
         };
         auto directory_factory = [=](std::shared_ptr<FileStream> file_stream,
                                      std::shared_ptr<FileStream> meta_stream,
-                                     const id_type& id)
+                                     const id_type& id,
+                                     StreamOpenMode mode)
         {
             return std::make_unique<BtreeDirectory>(params_to_dir_name_comparison(params),
                                                     std::move(file_stream),
@@ -69,11 +72,13 @@ namespace
                                                     block_size,
                                                     iv_size,
                                                     max_padding_size,
-                                                    store_time);
+                                                    store_time,
+                                                    mode);
         };
         auto symlink_factory = [=](std::shared_ptr<FileStream> file_stream,
                                    std::shared_ptr<FileStream> meta_stream,
-                                   const id_type& id)
+                                   const id_type& id,
+                                   StreamOpenMode mode)
         {
             return std::make_unique<Symlink>(std::move(file_stream),
                                              std::move(meta_stream),
@@ -83,7 +88,8 @@ namespace
                                              block_size,
                                              iv_size,
                                              max_padding_size,
-                                             store_time);
+                                             store_time,
+                                             mode);
         };
         auto file_table_io = full_format::make_table_io(
             os_service,

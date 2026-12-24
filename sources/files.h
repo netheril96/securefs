@@ -168,6 +168,7 @@ private:
                       unsigned iv_size,
                       unsigned max_padding_size,
                       bool store_time,
+                      StreamOpenMode mode,
                       TimeNowFn time_now = {});
 
 public:
@@ -180,6 +181,7 @@ public:
                       StrongType<unsigned, tIvSize> iv_size,
                       StrongType<unsigned, tMaxPaddingSize> max_padding_size,
                       StrongType<bool, tStoreTimeWithinFs> store_time,
+                      StreamOpenMode mode,
                       TimeNowFn time_now = {})
         : FileBase(std::move(data_stream),
                    std::move(meta_stream),
@@ -190,6 +192,7 @@ public:
                    iv_size.get(),
                    max_padding_size.get(),
                    store_time.get(),
+                   mode,
                    std::move(time_now))
     {
     }

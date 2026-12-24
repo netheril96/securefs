@@ -51,6 +51,7 @@ namespace internal
         key_type m_key;
         id_type m_id;
         std::shared_ptr<StreamBase> m_stream;
+        StreamOpenMode m_mode;
         bool is_dirty;
 
         typedef CryptoPP::HMAC<CryptoPP::SHA256> hmac_calculator_type;
@@ -80,8 +81,9 @@ namespace internal
         explicit HMACStream(const key_type& key_,
                             const id_type& id_,
                             std::shared_ptr<StreamBase> stream,
-                            bool check = true)
-            : m_key(key_), m_id(id_), m_stream(std::move(stream)), is_dirty(false)
+                            bool check,
+                            StreamOpenMode mode)
+            : m_key(key_), m_id(id_), m_stream(std::move(stream)), m_mode(mode), is_dirty(false)
         {
             if (!m_stream)
                 throwVFSException(EFAULT);
@@ -154,15 +156,17 @@ namespace internal
         }
 
         bool is_sparse() const noexcept override { return m_stream->is_sparse(); }
+        StreamOpenMode open_mode() const noexcept { return m_mode; }
     };
 }    // namespace internal
 
 std::shared_ptr<StreamBase> make_stream_hmac(const key_type& key_,
                                              const id_type& id_,
                                              std::shared_ptr<StreamBase> stream,
-                                             bool check)
+                                             bool check,
+                                             StreamOpenMode mode)
 {
-    return std::make_shared<internal::HMACStream>(key_, id_, std::move(stream), check);
+    return std::make_shared<internal::HMACStream>(key_, id_, std::move(stream), check, mode);
 }
 
 namespace
@@ -324,6 +328,7 @@ namespace internal
         HMACStream m_metastream;
         id_type m_id;
         unsigned m_iv_size, m_header_size;
+        StreamOpenMode m_mode;
         bool m_check;
 
     private:
@@ -363,13 +368,15 @@ namespace internal
                                    bool check,
                                    unsigned block_size,
                                    unsigned iv_size,
+                                   StreamOpenMode mode,
                                    unsigned header_size)
             : BlockBasedStream(validate_ctor_params(block_size, iv_size))
             , m_stream(std::move(data_stream))
-            , m_metastream(meta_key, id_, std::move(meta_stream), check)
+            , m_metastream(meta_key, id_, std::move(meta_stream), check, mode)
             , m_id(id_)
             , m_iv_size(iv_size)
             , m_header_size(header_size)
+            , m_mode(mode)
             , m_check(check)
         {
             const byte null_iv[12] = {};
@@ -582,6 +589,7 @@ namespace internal
         }
 
         void flush_header() override { m_metastream.flush(); }
+        StreamOpenMode open_mode() const noexcept { return m_mode; }
     };
 }    // namespace internal
 
@@ -594,6 +602,7 @@ make_cryptstream_aes_gcm(std::shared_ptr<StreamBase> data_stream,
                          bool check,
                          unsigned block_size,
                          unsigned iv_size,
+                         StreamOpenMode mode,
                          unsigned header_size)
 {
     auto stream = std::make_shared<internal::AESGCMCryptStream>(std::move(data_stream),
@@ -604,12 +613,15 @@ make_cryptstream_aes_gcm(std::shared_ptr<StreamBase> data_stream,
                                                                 check,
                                                                 block_size,
                                                                 iv_size,
+                                                                mode,
                                                                 header_size);
     return {stream, stream};
 }
 
-PaddedStream::PaddedStream(std::shared_ptr<StreamBase> delegate, unsigned padding_size)
-    : m_delegate(std::move(delegate)), m_padding_size(padding_size)
+PaddedStream::PaddedStream(std::shared_ptr<StreamBase> delegate,
+                           unsigned padding_size,
+                           StreamOpenMode mode)
+    : m_delegate(std::move(delegate)), m_padding_size(padding_size), m_mode(mode)
 {
     if (m_delegate->size() < padding_size)
     {
