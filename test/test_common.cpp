@@ -247,6 +247,7 @@ namespace
         result.resize(strlen(result.c_str()));
         return result;
     }
+#if __has_include(<sys/xattr.h>)
     std::vector<std::string> listxattr(FuseHighLevelOpsBase& ops, const char* path)
     {
         auto size = ops.vlistxattr(path, nullptr, 0, nullptr);
@@ -273,6 +274,7 @@ namespace
         REQUIRE(ops.vgetxattr(path, name, result.data(), result.size(), 0, nullptr) > 0);
         return result;
     }
+#endif
 }    // namespace
 void test_fuse_ops(FuseHighLevelOpsBase& ops,
                    OSService& repo_root,

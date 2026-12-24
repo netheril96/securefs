@@ -124,7 +124,7 @@ struct DataDirHolder : public ArgsHolder
     }
 };
 
-static void secure_wipe(const char* buffer, size_t size)
+[[maybe_unused]] static void secure_wipe(const char* buffer, size_t size)
 {
     // On FreeBSD, this may be called. It is a no-op because we cannot write const region.
 }
@@ -664,9 +664,9 @@ private:
         return resolve_should_use_ino(
             parse_use_ino_mode(use_ino.getValue()),
             is_full_format,
+#ifdef __linux__
             [this]() -> bool
             {
-#ifdef __linux__
                 struct statfs st;
                 if (statfs(single_pass_holder_.data_dir.getValue().c_str(), &st) < 0)
                 {
@@ -676,10 +676,11 @@ private:
                                  std::end(kKnownFileSystemTypesWithStableInodes),
                                  st.f_type)
                     != std::end(kKnownFileSystemTypesWithStableInodes);
+            }
 #else
-                return false;
+            []() -> bool { return false; }
 #endif
-            });
+        );
     }
 
 private:
