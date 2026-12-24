@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cryptopp/aes.h>
-#include <cryptopp/integer.h>
 #include <cryptopp/modes.h>
 #include <cryptopp/osrng.h>
 
@@ -284,12 +283,9 @@ unsigned default_compute_padding(unsigned max_padding,
     {
         return 0;
     }
-    CryptoPP::FixedSizeAlignedSecBlock<byte, 16> transformed;
+    constexpr size_t kAesBlockSize = 16;
+    CryptoPP::FixedSizeAlignedSecBlock<byte, kAesBlockSize> transformed;
     padding_aes.ProcessData(transformed.data(), id, id_size);
-    CryptoPP::Integer integer(transformed.data(),
-                              transformed.size(),
-                              CryptoPP::Integer::UNSIGNED,
-                              CryptoPP::BIG_ENDIAN_ORDER);
-    return static_cast<unsigned>(integer.Modulo(max_padding + 1));
+    return big_endian_modulo<kAesBlockSize>(transformed.data(), max_padding + 1);
 }
 }    // namespace securefs::lite
