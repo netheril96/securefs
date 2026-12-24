@@ -38,6 +38,12 @@
 #include <sys/xattr.h>
 #endif
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
+
 #include <signal.h>
 
 extern char** environ;
@@ -786,6 +792,88 @@ public:
     }
 };
 
+std::string OSService::get_current_executable_path()
+{
+#if defined(__linux__)
+    constexpr size_t kMaxPathLen = 65536;
+    std::string buffer(4096, '\0');
+    while (true)
+    {
+        ssize_t rc = ::readlink("/proc/self/exe", buffer.data(), buffer.size());
+        if (rc < 0)
+        {
+            THROW_POSIX_EXCEPTION(errno, "readlink(/proc/self/exe)");
+        }
+        if (static_cast<size_t>(rc) < buffer.size())
+        {
+            buffer.resize(static_cast<size_t>(rc));
+            if (buffer.empty() || buffer[0] != '/')
+            {
+                throwInvalidArgumentException("Resolved executable path is not absolute");
+            }
+            return buffer;
+        }
+        if (buffer.size() >= kMaxPathLen)
+        {
+            THROW_POSIX_EXCEPTION(ENAMETOOLONG, "readlink(/proc/self/exe)");
+        }
+        buffer.resize(std::min(buffer.size() * 2, kMaxPathLen));
+    }
+#elif defined(__APPLE__)
+    uint32_t size = 4096;
+    std::string raw(size, '\0');
+    int rc = _NSGetExecutablePath(raw.data(), &size);
+    if (rc == -1)
+    {
+        raw.resize(size);
+        rc = _NSGetExecutablePath(raw.data(), &size);
+    }
+    if (rc != 0)
+    {
+        THROW_POSIX_EXCEPTION(EINVAL, "_NSGetExecutablePath");
+    }
+    char* resolved = ::realpath(raw.c_str(), nullptr);
+    if (!resolved)
+    {
+        THROW_POSIX_EXCEPTION(errno, "realpath(_NSGetExecutablePath)");
+    }
+    DEFER(::free(resolved));
+    std::string result(resolved);
+    if (result.empty() || result[0] != '/')
+    {
+        throwInvalidArgumentException("Resolved executable path is not absolute");
+    }
+    return result;
+#elif defined(__FreeBSD__)
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    size_t len = 0;
+    if (::sysctl(mib, 4, nullptr, &len, nullptr, 0) != 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "sysctl(KERN_PROC_PATHNAME)");
+    }
+    if (len == 0)
+    {
+        throwInvalidArgumentException("Empty executable path from sysctl");
+    }
+    std::string buffer(len, '\0');
+    if (::sysctl(mib, 4, buffer.data(), &len, nullptr, 0) != 0)
+    {
+        THROW_POSIX_EXCEPTION(errno, "sysctl(KERN_PROC_PATHNAME)");
+    }
+    while (!buffer.empty() && buffer.back() == '\0')
+    {
+        buffer.pop_back();
+    }
+    if (buffer.empty() || buffer[0] != '/')
+    {
+        throwInvalidArgumentException("Resolved executable path is not absolute");
+    }
+    return buffer;
+#else
+    throwVFSException(ENOSYS);
+#endif
+}
+
 std::unique_ptr<OSService::ChildProcess>
 OSService::execute_child_process_with_data(absl::Span<const std::string_view> args,
                                            std::string_view stdin_data)
@@ -793,6 +881,10 @@ OSService::execute_child_process_with_data(absl::Span<const std::string_view> ar
     if (args.empty())
     {
         throwInvalidArgumentException("Empty argument list");
+    }
+    if (args[0].empty() || args[0][0] != '/' || args[0].find('\0') != std::string_view::npos)
+    {
+        throwInvalidArgumentException("Executable path must be absolute");
     }
 
     std::vector<std::string> c_argv_storage;
@@ -879,10 +971,10 @@ OSService::execute_child_process_with_data(absl::Span<const std::string_view> ar
         }
     }
 
-    if (int ret = posix_spawnp(&pid, file_to_exec, &file_actions, &attr, argv_for_spawn, environ);
+    if (int ret = posix_spawn(&pid, file_to_exec, &file_actions, &attr, argv_for_spawn, environ);
         ret != 0)
     {
-        THROW_POSIX_EXCEPTION(ret, absl::StrCat("posix_spawnp failed for ", file_to_exec));
+        THROW_POSIX_EXCEPTION(ret, absl::StrCat("posix_spawn failed for ", file_to_exec));
     }
 
     // Parent: close read end of pipe, it's not needed by parent

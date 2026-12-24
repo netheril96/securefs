@@ -109,9 +109,7 @@ int FuseHighLevelOpsBase::static_read(
         "read",
         __LINE__,
         {{"path", {path}},
-         op->allow_sensitive_logging()
-             ? trace::WrappedFuseArg{"buf", trace::PlainRawBuffer{buf, size}}
-             : trace::WrappedFuseArg{"buf", trace::RedactedRawBuffer{buf, size}},
+         trace::WrappedFuseArg{"buf", trace::RedactedRawBuffer{buf, size}},
          {"size", {size}},
          {"offset", {offset}},
          {"info", {info}}});
@@ -268,9 +266,7 @@ int FuseHighLevelOpsBase::static_listxattr(const char* path, char* list, size_t 
         "listxattr",
         __LINE__,
         {{"path", {path}},
-         op->allow_sensitive_logging()
-             ? trace::WrappedFuseArg{"list", trace::PlainRawBuffer{list, size}}
-             : trace::WrappedFuseArg{"list", trace::RedactedRawBuffer{list, size}},
+         trace::WrappedFuseArg{"list", trace::RedactedRawBuffer{list, size}},
          {"size", {size}}});
 }
 int FuseHighLevelOpsBase::dispatch_getxattr(FuseHighLevelOpsBase* op,
@@ -312,9 +308,7 @@ int FuseHighLevelOpsBase::dispatch_getxattr(FuseHighLevelOpsBase* op,
         __LINE__,
         {{"path", {path}},
          {"name", {name}},
-         op->allow_sensitive_logging()
-             ? trace::WrappedFuseArg{"value", trace::PlainRawBuffer{value, size}}
-             : trace::WrappedFuseArg{"value", trace::RedactedRawBuffer{value, size}},
+         trace::WrappedFuseArg{"value", trace::RedactedRawBuffer{value, size}},
          {"size", {size}},
          {"position", {position}}});
 }
@@ -326,15 +320,15 @@ int FuseHighLevelOpsBase::static_getxattr(
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
     return dispatch_getxattr(op, ctx, path, name, value, size, position);
 }
-int FuseHighLevelOpsBase::static_setxattr(const char* path,
-                                          const char* name,
-                                          const char* value,
-                                          size_t size,
-                                          int flags,
-                                          uint32_t position)
+int FuseHighLevelOpsBase::dispatch_setxattr(FuseHighLevelOpsBase* op,
+                                            const fuse_context* ctx,
+                                            const char* path,
+                                            const char* name,
+                                            const char* value,
+                                            size_t size,
+                                            int flags,
+                                            uint32_t position)
 {
-    auto ctx = fuse_get_context();
-    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
     return trace::FuseTracer::traced_call(
         [=]() { return op->vsetxattr(path, name, value, size, flags, position, ctx); },
         "setxattr",
@@ -347,6 +341,17 @@ int FuseHighLevelOpsBase::static_setxattr(const char* path,
          {"size", {size}},
          {"flags", {flags}},
          {"position", {position}}});
+}
+int FuseHighLevelOpsBase::static_setxattr(const char* path,
+                                          const char* name,
+                                          const char* value,
+                                          size_t size,
+                                          int flags,
+                                          uint32_t position)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return dispatch_setxattr(op, ctx, path, name, value, size, flags, position);
 }
 int FuseHighLevelOpsBase::static_removexattr(const char* path, const char* name)
 {

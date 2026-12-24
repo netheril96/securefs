@@ -418,7 +418,7 @@ void BtreeDirectory::write_node(uint32_t num, const BtreeDirectory::Node& n)
 {
     if (num == INVALID_PAGE)
         throw CorruptedDirectoryException();
-    byte buffer[BLOCK_SIZE];
+    byte buffer[BLOCK_SIZE] = {};
     n.to_buffer(buffer, array_length(buffer));
     m_stream->write(buffer, static_cast<offset_type>(num) * BLOCK_SIZE, BLOCK_SIZE);
 }

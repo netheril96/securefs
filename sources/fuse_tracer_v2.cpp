@@ -104,6 +104,11 @@ namespace
 template <typename Sink>
 void AbslStringify(Sink& sink, const PlainRawBuffer& value)
 {
+    if (!value.data)
+    {
+        absl::Format(&sink, "<null buffer with size %zu>", value.size);
+        return;
+    }
     absl::Format(
         &sink,
         "\"%v\"",

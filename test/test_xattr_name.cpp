@@ -100,6 +100,17 @@ namespace
             CHECK_FALSE(
                 decrypt_xattr_name(key, "user." + absl::WebSafeBase64Escape(bad_ct)).has_value());
         }
+
+        SUBCASE("Validly encrypted xattr names containing embedded NUL bytes are rejected")
+        {
+            const std::string with_nul("user.foo\0bar", 12);
+            const std::string leading_nul("\0user.foo", 9);
+            const std::string trailing_nul("user.foo\0", 9);
+
+            CHECK_FALSE(decrypt_xattr_name(key, encrypt_xattr_name(key, with_nul)).has_value());
+            CHECK_FALSE(decrypt_xattr_name(key, encrypt_xattr_name(key, leading_nul)).has_value());
+            CHECK_FALSE(decrypt_xattr_name(key, encrypt_xattr_name(key, trailing_nul)).has_value());
+        }
     }
 
     TEST_CASE("wrapped_listxattr filtering, buffer boundaries, and delegate error propagation")
@@ -182,6 +193,44 @@ namespace
             CHECK(wrapped_listxattr(list_delegate, key, exact_buf.data(), exact_buf.size())
                   == needed);
             CHECK(parse_nul_list(exact_buf) == std::vector<std::string>{n1, n2});
+        }
+
+        SUBCASE("Skips validly encrypted names containing embedded NUL and returns -ERANGE when "
+                "size == name_size (missing NUL room)")
+        {
+            const std::string valid_name = "user.clean";
+            const std::string nul_name("user.evil\0injected", 18);
+            const std::string enc_valid = encrypt_xattr_name(key, valid_name);
+            const std::string enc_nul = encrypt_xattr_name(key, nul_name);
+
+            std::string raw_list;
+            raw_list.append(enc_nul);
+            raw_list.push_back('\0');
+            raw_list.append(enc_valid);
+            raw_list.push_back('\0');
+
+            auto list_delegate = [&raw_list](char* buf, size_t size) -> int
+            {
+                if (!buf || size == 0)
+                    return static_cast<int>(raw_list.size());
+                if (size < raw_list.size())
+                    return -ERANGE;
+                memcpy(buf, raw_list.data(), raw_list.size());
+                return static_cast<int>(raw_list.size());
+            };
+
+            const int expected = static_cast<int>(valid_name.size() + 1);
+            CHECK(wrapped_listxattr(list_delegate, key, nullptr, 0) == expected);
+
+            // size == name_size (exact missing 1 byte for NUL) must return -ERANGE
+            std::vector<char> no_nul_room(valid_name.size(), 'X');
+            CHECK(wrapped_listxattr(list_delegate, key, no_nul_room.data(), no_nul_room.size())
+                  == -ERANGE);
+
+            std::string out_buf(static_cast<size_t>(expected), 'Z');
+            CHECK(wrapped_listxattr(list_delegate, key, out_buf.data(), out_buf.size())
+                  == expected);
+            CHECK(parse_nul_list(out_buf) == std::vector<std::string>{valid_name});
         }
     }
 }    // namespace

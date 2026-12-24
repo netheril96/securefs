@@ -28,6 +28,14 @@ public:
                                  char* value,
                                  size_t size,
                                  uint32_t position);
+    static int dispatch_setxattr(FuseHighLevelOpsBase* op,
+                                 const fuse_context* ctx,
+                                 const char* path,
+                                 const char* name,
+                                 const char* value,
+                                 size_t size,
+                                 int flags,
+                                 uint32_t position);
 
     virtual bool allow_sensitive_logging() const { return false; }
 

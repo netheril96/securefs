@@ -782,12 +782,39 @@ namespace
             global_logger = Logger::create_file_logger(plain_log_path);
             global_logger->set_level(LoggingLevel::kLogTrace);
 
+            // Output buffer in dispatch_getxattr stays redacted even with
+            // AllowSensitiveLoggingFuseHighLevelOps (avoids logging uninitialized stack/heap)
             AllowSensitiveLoggingFuseHighLevelOps sensitive(fake);
             REQUIRE(FuseHighLevelOpsBase::dispatch_getxattr(
-                        &sensitive, nullptr, "/plain", "user.s", buf, payload_len, 0)
+                        &sensitive, nullptr, "/plain_get", "user.s", buf, payload_len, 0)
                     == 20);
-            const std::string plain_log = testing::read_all_file(*tmp_os, "dispatch_plain.log");
-            REQUIRE(plain_log.find("SECRET_XATTR_PAYLOAD") != std::string::npos);
+            const std::string get_sensitive_log
+                = testing::read_all_file(*tmp_os, "dispatch_plain.log");
+            REQUIRE(get_sensitive_log.find("<buffer at ") != std::string::npos);
+            REQUIRE(get_sensitive_log.find("SECRET_XATTR_PAYLOAD") == std::string::npos);
+
+            // Initialized input buffer in dispatch_setxattr is redacted by default and logged
+            // in plaintext under AllowSensitiveLoggingFuseHighLevelOps
+            const std::string set_redacted_log_path = tmp.path() + "/dispatch_set_redacted.log";
+            global_logger = Logger::create_file_logger(set_redacted_log_path);
+            global_logger->set_level(LoggingLevel::kLogTrace);
+            REQUIRE(FuseHighLevelOpsBase::dispatch_setxattr(
+                        fake.get(), nullptr, "/redacted_set", "user.s", buf, payload_len, 0, 0)
+                    == 128);
+            const std::string set_redacted_log
+                = testing::read_all_file(*tmp_os, "dispatch_set_redacted.log");
+            REQUIRE(set_redacted_log.find("<buffer at ") != std::string::npos);
+            REQUIRE(set_redacted_log.find("SECRET_XATTR_PAYLOAD") == std::string::npos);
+
+            const std::string set_plain_log_path = tmp.path() + "/dispatch_set_plain.log";
+            global_logger = Logger::create_file_logger(set_plain_log_path);
+            global_logger->set_level(LoggingLevel::kLogTrace);
+            REQUIRE(FuseHighLevelOpsBase::dispatch_setxattr(
+                        &sensitive, nullptr, "/plain_set", "user.s", buf, payload_len, 0, 0)
+                    == 128);
+            const std::string set_plain_log
+                = testing::read_all_file(*tmp_os, "dispatch_set_plain.log");
+            REQUIRE(set_plain_log.find("SECRET_XATTR_PAYLOAD") != std::string::npos);
         }
     }
 
@@ -938,6 +965,7 @@ namespace
                             {"svfs_null", {static_cast<const fuse_statvfs*>(nullptr)}},
                             {"filler_null", {static_cast<fuse_fill_dir_t>(nullptr)}},
                             {"plain_null", {trace::PlainRawBuffer{nullptr, 0}}},
+                            {"plain_null_nonzero", {trace::PlainRawBuffer{nullptr, 16}}},
                             {"redacted_null", {trace::RedactedRawBuffer{nullptr, 0}}},
                             {"st", {&st}},
                             {"fi", {&fi}},
@@ -950,6 +978,7 @@ namespace
             const std::string log = testing::read_all_file(*tmp_os, "null_args.log");
             REQUIRE(log.find("Function starts with arguments") != std::string::npos);
             REQUIRE(log.find("Function ends with arguments") != std::string::npos);
+            REQUIRE(log.find("<null buffer with size 16>") != std::string::npos);
             REQUIRE(log.find("st_size=128") != std::string::npos);
             REQUIRE(log.find("f_bsize=4096") != std::string::npos);
         }

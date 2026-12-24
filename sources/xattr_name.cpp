@@ -38,6 +38,10 @@ std::optional<std::string> decrypt_xattr_name(AES_SIV& aes_siv, std::string_view
                                               decoded_buffer.data());
     if (success)
     {
+        if (result.find('\0') != std::string::npos)
+        {
+            return std::nullopt;
+        }
         return result;
     }
     return std::nullopt;
@@ -87,7 +91,7 @@ int wrapped_listxattr(absl::FunctionRef<int(char*, size_t)> underlying_listxattr
     for (const auto& name : decrypted_names)
     {
         size_t name_size = name.size();
-        if (name_size > size)
+        if (name_size + 1 > size)
         {
             return -ERANGE;
         }

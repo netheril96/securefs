@@ -270,6 +270,7 @@ public:
     static std::string stringify_system_error(int errcode);
     static bool is_process_running(pid_t pid);
     static pid_t get_current_process_id();
+    static std::string get_current_executable_path();
 #ifdef _WIN32
     static std::string win_quote_argv(std::string_view arg);
 #endif

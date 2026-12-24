@@ -877,7 +877,8 @@ private:
         if (!background.getValue())
             return internal_mount(internal_mount_data);
 
-        std::array<std::string_view, 2> args = {executable_name_, "protomount"};
+        const std::string exec_path = OSService::get_current_executable_path();
+        std::array<std::string_view, 2> args = {exec_path, "protomount"};
         std::unique_ptr<OSService::ChildProcess> child;
         {
             std::string serialized = internal_mount_data.SerializeAsString();

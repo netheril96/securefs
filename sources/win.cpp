@@ -3,6 +3,7 @@
 #include "lock_enabled.h"
 #include "logger.h"
 #include "platform.h"
+#include "win_reparse.h"
 
 #include <absl/container/inlined_vector.h>
 #include <absl/strings/match.h>
@@ -12,7 +13,9 @@
 #include <absl/time/time.h>
 #include <winfsp/winfsp.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -41,6 +44,9 @@ static const DWORD MAX_SINGLE_BLOCK = std::numeric_limits<DWORD>::max();
 
 namespace securefs
 {
+static_assert(kSymlinkReparseHeaderSize
+              == offsetof(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer));
+static_assert(kSymlinkReparseTag == IO_REPARSE_TAG_SYMLINK);
 std::string prepend_symlink_prefix(std::string_view path)
 {
     std::string modified_path(path);
@@ -511,7 +517,7 @@ static void stat_file_handle(HANDLE hd, fuse_stat* st)
         st->st_mode = S_IFLNK | 0777;
 
         std::vector<char> buffer(65535);
-        DWORD returned_length;
+        DWORD returned_length = 0;
         if (DeviceIoControl(hd,
                             FSCTL_GET_REPARSE_POINT,
                             nullptr,
@@ -521,19 +527,21 @@ static void stat_file_handle(HANDLE hd, fuse_stat* st)
                             &returned_length,
                             nullptr))
         {
-            auto reparse_data = reinterpret_cast<REPARSE_DATA_BUFFER*>(buffer.data());
-            if (reparse_data->ReparseTag != IO_REPARSE_TAG_SYMLINK)
+            if (returned_length > buffer.size())
             {
                 THROW_WINDOWS_EXCEPTION(
                     ERROR_INVALID_PARAMETER,
-                    L"DeviceIoControl(FSCTL_GET_REPARSE_POINT) returned invalid reparse tag");
+                    L"DeviceIoControl(FSCTL_GET_REPARSE_POINT) returned out-of-bounds length");
             }
-            std::wstring_view target(
-                reparse_data->SymbolicLinkReparseBuffer.PathBuffer
-                    + reparse_data->SymbolicLinkReparseBuffer.SubstituteNameOffset
-                        / sizeof(wchar_t),
-                reparse_data->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(wchar_t));
-            size_t target_size = narrow_string(target).size();
+            auto target = parse_symlink_reparse_target(
+                absl::MakeConstSpan(reinterpret_cast<const byte*>(buffer.data()), returned_length));
+            if (!target.has_value())
+            {
+                THROW_WINDOWS_EXCEPTION(ERROR_INVALID_PARAMETER,
+                                        L"DeviceIoControl(FSCTL_GET_REPARSE_POINT) returned "
+                                        L"invalid symlink reparse data");
+            }
+            size_t target_size = target->size();
             st->st_size = target_size > kSecurefsSymlinkPrefix.size()
                 ? target_size - kSecurefsSymlinkPrefix.size()
                 : 0;
@@ -1053,7 +1061,7 @@ ssize_t OSService::readlink(const std::string& path, char* output, size_t size) 
     DEFER(CloseHandle(handle));
 
     std::vector<char> buffer(65535);
-    DWORD returned_length;
+    DWORD returned_length = 0;
     if (!DeviceIoControl(handle,
                          FSCTL_GET_REPARSE_POINT,
                          nullptr,
@@ -1066,17 +1074,18 @@ ssize_t OSService::readlink(const std::string& path, char* output, size_t size) 
         THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"DeviceIoControl", npath);
     }
 
-    auto reparse_data = reinterpret_cast<REPARSE_DATA_BUFFER*>(buffer.data());
-    if (reparse_data->ReparseTag != IO_REPARSE_TAG_SYMLINK)
+    if (returned_length > buffer.size())
+    {
+        throwVFSException(EINVAL);
+    }
+    auto target = parse_symlink_reparse_target(
+        absl::MakeConstSpan(reinterpret_cast<const byte*>(buffer.data()), returned_length));
+    if (!target.has_value())
     {
         throwVFSException(EINVAL);
     }
 
-    std::wstring_view target(
-        reparse_data->SymbolicLinkReparseBuffer.PathBuffer
-            + reparse_data->SymbolicLinkReparseBuffer.SubstituteNameOffset / sizeof(wchar_t),
-        reparse_data->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(wchar_t));
-    std::string stripped = remove_symlink_prefix(narrow_string(target));
+    std::string stripped = remove_symlink_prefix(*target);
     size_t copy_length = std::min(size, stripped.size());
     if (output && size > 0)
     {
@@ -1516,6 +1525,36 @@ std::optional<int> WindowsChildProcess::exit_code()
     return static_cast<int>(current_exit_code);
 }
 
+std::string OSService::get_current_executable_path()
+{
+    constexpr size_t kMaxWidePathLen = 32768;
+    std::wstring buffer(1024, L'\0');
+    while (true)
+    {
+        SetLastError(ERROR_SUCCESS);
+        DWORD rc = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (rc == 0)
+        {
+            THROW_WINDOWS_EXCEPTION(GetLastError(), L"GetModuleFileNameW");
+        }
+        if (rc < buffer.size())
+        {
+            buffer.resize(rc);
+            std::string narrow = narrow_string(buffer);
+            if (!is_strict_windows_absolute_path(narrow))
+            {
+                throwInvalidArgumentException("Resolved executable path is not absolute");
+            }
+            return narrow;
+        }
+        if (buffer.size() >= kMaxWidePathLen)
+        {
+            THROW_WINDOWS_EXCEPTION(ERROR_FILENAME_EXCED_RANGE, L"GetModuleFileNameW");
+        }
+        buffer.resize(std::min(buffer.size() * 2, kMaxWidePathLen));
+    }
+}
+
 std::unique_ptr<OSService::ChildProcess>
 OSService::execute_child_process_with_data(absl::Span<const std::string_view> args,
                                            std::string_view stdin_data)
@@ -1524,6 +1563,11 @@ OSService::execute_child_process_with_data(absl::Span<const std::string_view> ar
     {
         throwInvalidArgumentException("Empty argument list");
     }
+    if (!is_strict_windows_absolute_path(args[0]))
+    {
+        throwInvalidArgumentException("Executable path must be absolute");
+    }
+    std::wstring app_name_utf16 = widen_string(args[0]);
 
     std::string cmd_line_utf8;
     for (size_t i = 0; i < args.size(); ++i)
@@ -1576,7 +1620,7 @@ OSService::execute_child_process_with_data(absl::Span<const std::string_view> ar
     si.dwFlags |= STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
 
-    if (!CreateProcessW(nullptr,
+    if (!CreateProcessW(app_name_utf16.c_str(),
                         mutable_cmd_line.data(),
                         nullptr,
                         nullptr,

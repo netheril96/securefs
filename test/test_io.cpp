@@ -3,6 +3,7 @@
 #include "platform.h"
 #include "stat_workaround.h"
 #include "test_common.h"
+#include "win_reparse.h"
 
 #include <absl/strings/str_cat.h>
 #include <doctest/doctest.h>
@@ -182,6 +183,36 @@ namespace
         CHECK_FALSE(OSService::is_process_running(-1));
     }
 #endif
+
+    TEST_CASE("OSService::execute_child_process_with_data rejects non-absolute executable paths")
+    {
+        for (std::string_view bad_exe : {std::string_view(""),
+                                         std::string_view("sh"),
+                                         std::string_view("cmd.exe"),
+                                         std::string_view("./sh"),
+                                         std::string_view("bin/sh"),
+                                         std::string_view("C:rel.exe")})
+        {
+            CAPTURE(bad_exe);
+            std::string_view bad_args[] = {bad_exe};
+            CHECK_THROWS_AS(OSService::execute_child_process_with_data(bad_args, ""),
+                            InvalidArgumentException);
+        }
+    }
+
+    TEST_CASE("OSService::get_current_executable_path returns an existing absolute regular file")
+    {
+        const std::string exe_path = OSService::get_current_executable_path();
+        REQUIRE_FALSE(exe_path.empty());
+#ifdef _WIN32
+        CHECK(is_strict_windows_absolute_path(exe_path));
+#else
+        CHECK(exe_path[0] == '/');
+#endif
+        fuse_stat st{};
+        REQUIRE(OSService::get_default().stat(exe_path, &st));
+        CHECK((st.st_mode & S_IFMT) == S_IFREG);
+    }
 
     TEST_CASE("OSService::stringify_system_error produces non-empty distinct messages")
     {

@@ -817,6 +817,47 @@ namespace
                                 CorruptedDirectoryException);
             }
         }
+
+        SUBCASE("write_node zero-initializes unused trailing bytes in serialized B-tree page")
+        {
+            auto data = std::make_shared<testing::MemoryFileStream>();
+            auto meta = std::make_shared<testing::MemoryFileStream>();
+
+            // Dirty stack memory immediately before writing a B-tree node to verify zero-fill
+            auto dirty_stack = []()
+            {
+                volatile byte scratch[BLOCK_SIZE * 2];
+                for (size_t i = 0; i < sizeof(scratch); ++i)
+                {
+                    scratch[i] = 0xA5;
+                }
+            };
+
+            {
+                auto dir = make_mem_btree(data, meta);
+                FileLockGuard lg(*dir);
+                REQUIRE(dir->add_entry("alpha", make_test_id(42), RegularFile::class_type()));
+                dirty_stack();
+                dir->flush();
+            }
+
+            auto raw = make_mem_raw(data, meta);
+            FileLockGuard lg(*raw);
+            REQUIRE(raw->size() >= BLOCK_SIZE);
+            std::array<byte, BLOCK_SIZE> page{};
+            REQUIRE(raw->read(page.data(), 0, page.size()) == page.size());
+
+            // Serialized layout for 0 children, 1 entry:
+            // flag (4) + num_children (2) + num_entries (2) + (MAX_FILENAME_LENGTH+1 + ID_LENGTH +
+            // 4)
+            constexpr size_t kUsedBytes
+                = 4 + 2 + 2 + (Directory::MAX_FILENAME_LENGTH + 1) + ID_LENGTH + sizeof(uint32_t);
+            static_assert(kUsedBytes < BLOCK_SIZE);
+            for (size_t i = kUsedBytes; i < BLOCK_SIZE; ++i)
+            {
+                CHECK(page[i] == 0);
+            }
+        }
     }
 
 }    // namespace
