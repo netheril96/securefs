@@ -21,6 +21,7 @@
 #include <exception>
 
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -29,6 +30,10 @@
 namespace securefs::lite_format
 {
 constexpr std::string_view kLongNameTableFileName = ".long_names.db";
+inline constexpr size_t kMaxSymlinkTargetSize = 65536;
+
+std::optional<std::string> readlink_bounded(absl::FunctionRef<ssize_t(char*, size_t)> readlink_fn,
+                                            size_t max_link_size = kMaxSymlinkTargetSize);
 class StreamOpener : public lite::AESGCMCryptStream::ParamCalculator
 {
 private:

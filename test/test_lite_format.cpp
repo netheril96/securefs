@@ -1044,5 +1044,292 @@ namespace
             CHECK(ops->vrmdir("/userdir", &ctx) == 0);
         }
     }
+
+    TEST_CASE("Lite symlink short-component validation, invalid decrypted filenames, and "
+              "vreadlink truncation")
+    {
+        const key_type raw_key = make_lite_test_key(23);
+        const auto name_key = StrongType<key_type, tNameMasterKey>(raw_key);
+
+        auto encrypt_raw_component = [&](std::string_view plaintext)
+        {
+            AES_SIV siv(raw_key.data(), raw_key.size());
+            std::vector<byte> buf(plaintext.size() + AES_SIV::IV_SIZE);
+            siv.encrypt_and_authenticate(plaintext.data(),
+                                         plaintext.size(),
+                                         nullptr,
+                                         0,
+                                         buf.data() + AES_SIV::IV_SIZE,
+                                         buf.data());
+            std::string encoded;
+            base32_encode(buf.data(), buf.size(), encoded);
+            return encoded;
+        };
+
+        auto expect_invalid_filename = [](auto&& fn)
+        {
+            try
+            {
+                (void)fn();
+                FAIL("Expected VerificationException (EINVAL)");
+            }
+            catch (const VerificationException& ex)
+            {
+                CHECK(ex.error_number() == EINVAL);
+            }
+        };
+
+        SUBCASE("Short symlink components (<= kSIVSize) fail closed in Legacy and NewStyle")
+        {
+            // "AAAA" decodes to 2 bytes; 26 'A's is canonical base32 for 16 zero bytes (==
+            // kSIVSize)
+            const std::string two_bytes_b32 = "AAAA";
+            const std::string sixteen_bytes_b32(26, 'A');
+            {
+                std::string dec;
+                base32_decode(two_bytes_b32.data(), two_bytes_b32.size(), dec);
+                REQUIRE(dec.size() == 2);
+                base32_decode(sixteen_bytes_b32.data(), sixteen_bytes_b32.size(), dec);
+                REQUIRE(dec.size() == AES_SIV::IV_SIZE);
+            }
+
+            // LegacyNameTranslator
+            {
+                NameNormalizationFlags flags{};
+                flags.long_name_threshold = 0;
+                auto legacy = make_name_translator(flags, name_key);
+                const std::string valid_part = legacy->encrypt_path_for_symlink("ok");
+
+                expect_invalid_filename(
+                    [&] { return legacy->decrypt_path_from_symlink(two_bytes_b32); });
+                expect_invalid_filename(
+                    [&] { return legacy->decrypt_path_from_symlink(sixteen_bytes_b32); });
+                expect_invalid_filename(
+                    [&]
+                    {
+                        return legacy->decrypt_path_from_symlink(valid_part + "/" + two_bytes_b32);
+                    });
+                expect_invalid_filename(
+                    [&]
+                    {
+                        return legacy->decrypt_path_from_symlink(sixteen_bytes_b32 + "/"
+                                                                 + valid_part);
+                    });
+
+                // Component decoding to >= 2032 bytes fails with ENAMETOOLONG (2035 bytes = 3256
+                // base32 chars)
+                const std::string huge_b32(3256, 'A');
+                try
+                {
+                    (void)legacy->decrypt_path_from_symlink(huge_b32);
+                    FAIL("Expected VFSException(ENAMETOOLONG)");
+                }
+                catch (const VFSException& ex)
+                {
+                    CHECK(ex.error_number() == ENAMETOOLONG);
+                }
+            }
+
+            // NewStyleNameTranslator
+            {
+                NameNormalizationFlags flags{};
+                flags.long_name_threshold = 128;
+                flags.long_name_suffix = ".ll";
+                auto modern = make_name_translator(flags, name_key);
+
+                expect_invalid_filename(
+                    [&] { return modern->decrypt_path_from_symlink(two_bytes_b32); });
+                expect_invalid_filename(
+                    [&] { return modern->decrypt_path_from_symlink("/" + two_bytes_b32); });
+                expect_invalid_filename(
+                    [&] { return modern->decrypt_path_from_symlink(sixteen_bytes_b32); });
+                expect_invalid_filename(
+                    [&] { return modern->decrypt_path_from_symlink("/" + sixteen_bytes_b32); });
+                expect_invalid_filename([&] { return modern->decrypt_path_from_symlink("/"); });
+                expect_invalid_filename([&] { return modern->decrypt_path_from_symlink("///"); });
+            }
+        }
+
+        SUBCASE("Validly encrypted invalid filename components return InvalidNameTag")
+        {
+            const std::vector<std::string> invalid_names = {
+                "a/b",
+                "..",
+                ".",
+                std::string("a\0b", 3),
+                "/leading",
+                "trailing/",
+                std::string("\0", 1),
+            };
+
+            NameNormalizationFlags legacy_flags{};
+            legacy_flags.long_name_threshold = 0;
+            auto legacy = make_name_translator(legacy_flags, name_key);
+
+            NameNormalizationFlags modern_flags{};
+            modern_flags.long_name_threshold = 128;
+            modern_flags.long_name_suffix = ".ll";
+            auto modern = make_name_translator(modern_flags, name_key);
+
+            for (const auto& plain : invalid_names)
+            {
+                const std::string enc = encrypt_raw_component(plain);
+                CHECK(std::holds_alternative<InvalidNameTag>(legacy->decrypt_path_component(enc)));
+                CHECK(std::holds_alternative<InvalidNameTag>(modern->decrypt_path_component(enc)));
+            }
+
+            // Valid component still decrypts normally
+            const std::string valid_enc = encrypt_raw_component("normal_file.txt");
+            auto dec_legacy = legacy->decrypt_path_component(valid_enc);
+            REQUIRE(std::holds_alternative<std::string>(dec_legacy));
+            CHECK(std::get<std::string>(dec_legacy) == "normal_file.txt");
+            auto dec_modern = modern->decrypt_path_component(valid_enc);
+            REQUIRE(std::holds_alternative<std::string>(dec_modern));
+            CHECK(std::get<std::string>(dec_modern) == "normal_file.txt");
+
+            // End-to-end vreaddir skips planted backing files decrypting to invalid components
+            testing::TempDir temp_dir("securefs_lite_invalid_names_");
+            auto root = temp_dir.os_service();
+            DecryptedSecurefsParams params;
+            params.mutable_size_params()->set_block_size(4096);
+            params.mutable_size_params()->set_iv_size(16);
+            params.mutable_size_params()->set_max_padding_size(0);
+            std::string key_str(reinterpret_cast<const char*>(raw_key.data()), raw_key.size());
+            params.mutable_lite_format_params()->set_content_key(key_str);
+            params.mutable_lite_format_params()->set_padding_key(key_str);
+            params.mutable_lite_format_params()->set_name_key(key_str);
+            params.mutable_lite_format_params()->set_xattr_key(key_str);
+            params.mutable_lite_format_params()->set_long_name_threshold(128);
+            params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+
+            auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+            fuse_context ctx{};
+            {
+                fuse_file_info finfo{};
+                REQUIRE(ops->vcreate("/good.txt", 0644, &finfo, &ctx) == 0);
+                REQUIRE(ops->vrelease("/good.txt", &finfo, &ctx) == 0);
+            }
+            for (const auto& plain : invalid_names)
+            {
+                root->open_file_stream(encrypt_raw_component(plain), O_WRONLY | O_CREAT, 0644)
+                    ->close();
+            }
+
+            fuse_file_info dinfo{};
+            REQUIRE(ops->vopendir("/", &dinfo, &ctx) == 0);
+            std::vector<std::string> entries;
+            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            {
+                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                return 0;
+            };
+            REQUIRE(ops->vreaddir("/", &entries, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops->vreleasedir("/", &dinfo, &ctx) == 0);
+            std::sort(entries.begin(), entries.end());
+            CHECK(entries == std::vector<std::string>{".", "..", "good.txt"});
+        }
+
+        SUBCASE("readlink_bounded enforces exact kMaxSymlinkTargetSize boundary and fails closed")
+        {
+            auto make_fake_readlink = [](const std::string& target)
+            {
+                return [&target](char* out, size_t len) -> ssize_t
+                {
+                    const size_t n = std::min(target.size(), len);
+                    if (n > 0)
+                    {
+                        memcpy(out, target.data(), n);
+                    }
+                    return static_cast<ssize_t>(n);
+                };
+            };
+
+            // Lengths up to and including exact kMaxSymlinkTargetSize succeed
+            for (size_t len : {size_t{0},
+                               size_t{1},
+                               size_t{4095},
+                               size_t{4096},
+                               size_t{4097},
+                               kMaxSymlinkTargetSize - 1,
+                               kMaxSymlinkTargetSize})
+            {
+                CAPTURE(len);
+                std::string target(len, '\0');
+                for (size_t i = 0; i < len; ++i)
+                {
+                    target[i] = static_cast<char>('a' + (i % 26));
+                }
+                auto res = readlink_bounded(make_fake_readlink(target));
+                REQUIRE(res.has_value());
+                CHECK(*res == target);
+            }
+
+            // Lengths exceeding kMaxSymlinkTargetSize fail closed with std::nullopt
+            for (size_t len : {kMaxSymlinkTargetSize + 1, kMaxSymlinkTargetSize + 4096})
+            {
+                CAPTURE(len);
+                const std::string target(len, 'x');
+                CHECK_FALSE(readlink_bounded(make_fake_readlink(target)).has_value());
+            }
+
+            // Custom small cap and negative return value
+            CHECK(readlink_bounded(make_fake_readlink(""), 0) == std::optional<std::string>(""));
+            CHECK_FALSE(readlink_bounded(make_fake_readlink("a"), 0).has_value());
+            CHECK_FALSE(readlink_bounded([](char*, size_t) -> ssize_t { return -1; }).has_value());
+            CHECK_THROWS_AS(
+                readlink_bounded(make_fake_readlink("a"), std::numeric_limits<size_t>::max()),
+                InvalidArgumentException);
+        }
+
+        SUBCASE("vreadlink end-to-end with tampered short backing symlink fails closed")
+        {
+            if (!is_windows())
+            {
+                for (unsigned threshold : {0u, 128u})
+                {
+                    CAPTURE(threshold);
+                    testing::TempDir temp_dir("securefs_lite_bad_symlink_");
+                    auto root = temp_dir.os_service();
+
+                    DecryptedSecurefsParams params;
+                    params.mutable_size_params()->set_block_size(4096);
+                    params.mutable_size_params()->set_iv_size(16);
+                    params.mutable_size_params()->set_max_padding_size(0);
+                    std::string key_str(reinterpret_cast<const char*>(raw_key.data()),
+                                        raw_key.size());
+                    params.mutable_lite_format_params()->set_content_key(key_str);
+                    params.mutable_lite_format_params()->set_padding_key(key_str);
+                    params.mutable_lite_format_params()->set_name_key(key_str);
+                    params.mutable_lite_format_params()->set_xattr_key(key_str);
+                    params.mutable_lite_format_params()->set_long_name_threshold(threshold);
+                    params.mutable_lite_format_params()->set_long_name_suffix(".ll");
+
+                    auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+                    fuse_context ctx{};
+
+                    // Plant a tampered backing symlink decoding to 2 bytes ("AAAA")
+                    const std::string enc_name = encrypt_raw_component("badlink");
+                    root->symlink("AAAA", enc_name);
+                    char buf[64]{};
+                    expect_invalid_filename(
+                        [&] { return ops->vreadlink("/badlink", buf, sizeof(buf), &ctx); });
+
+                    // Plant a tampered backing symlink decoding to exact 16 bytes
+                    const std::string enc_name16 = encrypt_raw_component("badlink16");
+                    root->symlink(std::string(26, 'A'), enc_name16);
+                    expect_invalid_filename(
+                        [&] { return ops->vreadlink("/badlink16", buf, sizeof(buf), &ctx); });
+
+                    // Legitimate multi-component symlink succeeds
+                    const std::string valid_target = std::string(40, 'a') + "/"
+                        + std::string(40, 'b') + "/" + std::string(40, 'c');
+                    REQUIRE(ops->vsymlink(valid_target.c_str(), "/goodlink", &ctx) == 0);
+                    std::string out(256, '\0');
+                    REQUIRE(ops->vreadlink("/goodlink", out.data(), out.size(), &ctx) == 0);
+                    CHECK(std::string_view(out.c_str()) == valid_target);
+                }
+            }
+        }
+    }
 }    // namespace
 }    // namespace securefs::lite_format

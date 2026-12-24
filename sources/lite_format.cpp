@@ -149,6 +149,13 @@ size_t XattrCryptor::infer_encrypted_size(size_t decrypted_size)
 
 namespace
 {
+    bool is_valid_virtual_filename_component(std::string_view name) noexcept
+    {
+        return !name.empty() && name != "." && name != ".."
+            && name.find('/') == std::string_view::npos
+            && name.find('\0') == std::string_view::npos;
+    }
+
     class InvalidFilenameException : public VerificationException
     {
     private:
@@ -236,6 +243,11 @@ namespace
                                                         decoded_bytes.data());
             if (success)
             {
+                if (!is_valid_virtual_filename_component(result))
+                {
+                    WARN_LOG("Skipping invalid decrypted filename for %s", path);
+                    return InvalidNameTag{};
+                }
                 return result;
             }
             return InvalidNameTag{};
@@ -309,8 +321,8 @@ namespace
 
         static std::string legacy_decrypt_path(AES_SIV& decryptor, std::string_view path)
         {
-            byte string_buffer[2032];
-            std::string result, decoded_part;
+            constexpr size_t kMaxDecodedPartSize = 2032;
+            std::string result, decoded_part, decrypted_part;
             result.reserve(path.size() * 5 / 8 + 10);
             size_t last_nonseparator_index = 0;
 
@@ -324,18 +336,21 @@ namespace
                         size_t slice_size = i - last_nonseparator_index;
 
                         base32_decode(slice, slice_size, decoded_part);
-                        if (decoded_part.size() >= sizeof(string_buffer))
+                        if (decoded_part.size() >= kMaxDecodedPartSize)
                             throwVFSException(ENAMETOOLONG);
+                        if (decoded_part.size() <= kSIVSize)
+                            throw InvalidFilenameException(std::string(path));
 
+                        decrypted_part.resize(decoded_part.size() - kSIVSize);
                         bool success = decryptor.decrypt_and_verify(&decoded_part[kSIVSize],
-                                                                    decoded_part.size() - kSIVSize,
+                                                                    decrypted_part.size(),
                                                                     nullptr,
                                                                     0,
-                                                                    string_buffer,
+                                                                    decrypted_part.data(),
                                                                     &decoded_part[0]);
                         if (!success)
                             throw InvalidFilenameException(std::string(path));
-                        result.append((const char*)string_buffer, decoded_part.size() - kSIVSize);
+                        result.append(decrypted_part);
                     }
                     if (i < path.size())
                         result.push_back('/');
@@ -469,6 +484,11 @@ namespace
                                                         decoded_bytes.data());
             if (success)
             {
+                if (!is_valid_virtual_filename_component(result))
+                {
+                    WARN_LOG("Skipping invalid decrypted filename for %s", path);
+                    return InvalidNameTag{};
+                }
                 return result;
             }
             return InvalidNameTag{};
@@ -515,7 +535,7 @@ namespace
             base32_decode(tmp.data(), tmp.size(), decoded);
             if (decoded.size() <= kSIVSize)
             {
-                return {};
+                throw InvalidFilenameException(std::string(path));
             }
             tmp.resize(decoded.size() - kSIVSize);
             if (!get_siv().decrypt_and_verify(decoded.data() + kSIVSize,
@@ -1092,6 +1112,39 @@ int FuseHighLevelOps::vlink(const char* src, const char* dest, const fuse_contex
         { root_->link(name_trans_->encrypt_full_path(src, nullptr), enc_path); });
     return 0;
 }
+std::optional<std::string> readlink_bounded(absl::FunctionRef<ssize_t(char*, size_t)> readlink_fn,
+                                            size_t max_link_size)
+{
+    if (max_link_size == std::numeric_limits<size_t>::max())
+    {
+        throwInvalidArgumentException("Max symlink target size overflow");
+    }
+    const size_t max_buf_size = max_link_size + 1;
+    std::string buffer(std::min<size_t>(4096, max_buf_size), '\0');
+    ssize_t rc = 0;
+    while (true)
+    {
+        rc = readlink_fn(buffer.data(), buffer.size());
+        if (rc < 0)
+        {
+            return std::nullopt;
+        }
+        if (static_cast<size_t>(rc) < buffer.size() || buffer.size() >= max_buf_size)
+        {
+            break;
+        }
+        const size_t next_size
+            = buffer.size() >= max_buf_size - buffer.size() ? max_buf_size : buffer.size() * 2;
+        buffer.resize(next_size);
+    }
+    if (static_cast<size_t>(rc) >= buffer.size())
+    {
+        return std::nullopt;
+    }
+    buffer.resize(static_cast<size_t>(rc));
+    return buffer;
+}
+
 int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const fuse_context* ctx)
 {
     if (!buf || !size)
@@ -1103,23 +1156,16 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
     // Call readlink directly without a pre-stat(): non-symlinks and missing paths fail inside
     // OSService::readlink() (EINVAL / ENOENT), avoiding an extra syscall and stat() pitfalls on
     // dangling symlinks or huge regular files.
-    constexpr size_t kMaxLinkSize = 65536;
-    std::string buffer(4096, '\0');
-    ssize_t rc = 0;
-    while (true)
+    auto raw_target = readlink_bounded([&](char* out, size_t len)
+                                       { return root_->readlink(enc_path, out, len); });
+    if (!raw_target.has_value())
     {
-        rc = root_->readlink(enc_path, buffer.data(), buffer.size());
-        if (static_cast<size_t>(rc) < buffer.size() || buffer.size() >= kMaxLinkSize)
-        {
-            break;
-        }
-        buffer.resize(std::min(buffer.size() * 2, kMaxLinkSize));
+        return -ENAMETOOLONG;
     }
 
     // NoOpNameTranslator::decrypt_path_from_symlink() already returns the input unchanged, so no
     // is_no_op() branch is needed here.
-    std::string resolved = name_trans_->decrypt_path_from_symlink(
-        std::string_view(buffer.data(), static_cast<size_t>(rc)));
+    std::string resolved = name_trans_->decrypt_path_from_symlink(*raw_target);
     memset(buf, 0, size);
     memcpy(buf, resolved.data(), std::min(resolved.size(), size - 1));
     return 0;
