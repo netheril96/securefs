@@ -42,7 +42,7 @@ jobs:
         with:
           submodules: true
       - name: install
-        run: sudo apt update && sudo apt upgrade && sudo apt install -y fuse libfuse-dev python3-venv clang clang-tidy
+        run: sudo apt update && sudo apt upgrade && sudo apt install -y fuse3 libfuse3-dev python3-venv clang clang-tidy
       - name: venv
         run: |
           python3 -m venv .venv;

@@ -97,6 +97,7 @@ message MountOptions
     bool plain_text_names = 8;
     bool allow_sensitive_logging = 9;
     int64 max_idle_seconds = 10;
+    bool use_ino = 11;
 }
 
 message InternalMountData

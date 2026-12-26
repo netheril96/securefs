@@ -324,7 +324,8 @@ private:
                      std::shared_ptr<NameTranslator> name_trans,
                      std::shared_ptr<XattrCryptor> xattr,
                      const key_type& xattr_key,
-                     bool enable_xattr)
+                     bool enable_xattr,
+                     bool use_ino)
         : root_(std::move(root))
         , opener_(std::move(opener))
         , name_trans_(std::move(name_trans))
@@ -333,6 +334,7 @@ private:
               [xattr_key]()
               { return std::make_unique<AES_SIV>(xattr_key.data(), xattr_key.size()); })
         , enable_xattr_(enable_xattr)
+        , use_ino_(use_ino)
     {
     }
 
@@ -343,15 +345,19 @@ public:
                      std::shared_ptr<NameTranslator> name_trans,
                      std::shared_ptr<XattrCryptor> xattr,
                      const StrongType<key_type, tXattrMasterKey>& xattr_key,
-                     StrongType<bool, tEnableXattr> enable_xattr)
+                     StrongType<bool, tEnableXattr> enable_xattr,
+                     StrongType<bool, tUseIno> use_ino = StrongType<bool, tUseIno>(false))
         : FuseHighLevelOps(std::move(root),
                            std::move(opener),
                            std::move(name_trans),
                            std::move(xattr),
                            xattr_key.get(),
-                           enable_xattr.get())
+                           enable_xattr.get(),
+                           use_ino.get())
     {
     }
+
+    bool use_ino() const override { return use_ino_; }
 
     bool has_symlink() const override { return !is_windows(); }
     bool has_readlink() const override { return !is_windows(); }
@@ -447,6 +453,7 @@ private:
     std::shared_ptr<XattrCryptor> xattr_;
     ThreadLocal<AES_SIV> xattr_name_cryptor_;
     bool enable_xattr_;
+    bool use_ino_;
     bool read_dir_plus_ = false;
 
 private:

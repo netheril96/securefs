@@ -3,9 +3,9 @@
 #include "file_table_v2.h"
 #include "files.h"
 #include "full_format.h"
-#include "fuse2_workaround.h"
 #include "fuse_high_level_ops_base.h"
 #include "fuse_hook.h"
+#include "fuse_loop.h"
 #include "lite_format.h"
 #include "logger.h"
 #include "platform.h"
@@ -249,7 +249,8 @@ make_full_format_fuse_high_level_ops(std::shared_ptr<OSService> os_service,
         std::move(locker),
         owner_override,
         StrongType<bool, tCaseInsensitive>(params.full_format_params().case_insensitive()),
-        StrongType<bool, tEnableXattr>(mount_options.enable_xattr()));
+        StrongType<bool, tEnableXattr>(mount_options.enable_xattr()),
+        StrongType<bool, tUseIno>(mount_options.use_ino()));
 }
 std::shared_ptr<lite_format::FuseHighLevelOps>
 make_lite_format_fuse_high_level_ops(std::shared_ptr<OSService> os_service,
@@ -296,7 +297,13 @@ make_lite_format_fuse_high_level_ops(std::shared_ptr<OSService> os_service,
 
     // Construct and return FuseHighLevelOps
     return std::make_shared<lite_format::FuseHighLevelOps>(
-        os_service, opener, name_trans, xattr, xattr_master_key, enable_xattr);
+        os_service,
+        opener,
+        name_trans,
+        xattr,
+        xattr_master_key,
+        enable_xattr,
+        StrongType<bool, tUseIno>(mount_options.use_ino()));
 }
 
 std::shared_ptr<FuseHighLevelOpsBase>

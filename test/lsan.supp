@@ -1,7 +1,7 @@
 # `securefs unmount` opens the mountpoint directory (triggering OPENDIR ->
-# libfuse.so.2 allocates fuse_dirhandle and, in Lite format, DirectoryImpl)
-# and sends TRIGGER_UNMOUNT_IOCTL on that FD. `clean_exit_fuse()` immediately
-# calls fuse_session_exit + pthread_cancel before FUSE processes RELEASEDIR,
-# leaving that single libfuse2 fuse_dirhandle (and its indirect objects)
-# un-freed at process exit.
-leak:libfuse.so.2
+# libfuse3 allocates a fuse_dirhandle and, in Lite format, DirectoryImpl)
+# and sends TRIGGER_UNMOUNT_IOCTL on that FD. `clean_exit_fuse_from_worker()`
+# calls fuse_exit() before FUSE processes RELEASEDIR, leaving that single
+# libfuse3 fuse_dirhandle (and its indirect objects) un-freed at process exit.
+# Match `libfuse3.so` (covering both `libfuse3.so.3` and `libfuse3.so.4`).
+leak:libfuse3.so

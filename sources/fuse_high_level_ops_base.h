@@ -45,6 +45,16 @@ class FuseHighLevelOpsBase : public Object
 {
 public:
     static fuse_operations build_ops(const FuseHighLevelOpsBase* op);
+#ifndef _WIN32
+    static void configure_init(FuseHighLevelOpsBase* op,
+                               fuse_conn_info* conn,
+                               fuse_config* cfg,
+                               absl::FunctionRef<void(uint64_t)> enable_cap);
+#else
+    static void configure_init(FuseHighLevelOpsBase* op,
+                               fuse_conn_info* conn,
+                               absl::FunctionRef<void(uint64_t)> enable_cap);
+#endif
     static int dispatch_getxattr(FuseHighLevelOpsBase* op,
                                  const fuse_context* ctx,
                                  const char* path,
@@ -62,6 +72,7 @@ public:
                                  uint32_t position);
 
     virtual bool allow_sensitive_logging() const { return false; }
+    virtual bool use_ino() const { return false; }
 
     virtual void initialize(fuse_conn_info* info, absl::FunctionRef<void(uint64_t)> enable_cap) = 0;
 
@@ -218,12 +229,8 @@ public:
 
 private:
     static int static_statfs(const char* path, fuse_statvfs* buf);
-    static int static_getattr(const char* path, fuse_stat* st);
-    static int static_fgetattr(const char* path, fuse_stat* st, fuse_file_info* info);
     static int static_opendir(const char* path, fuse_file_info* info);
     static int static_releasedir(const char* path, fuse_file_info* info);
-    static int static_readdir(
-        const char* path, void* buf, fuse_fill_dir_t filler, fuse_off_t off, fuse_file_info* info);
     static int static_create(const char* path, fuse_mode_t mode, fuse_file_info* info);
     static int static_open(const char* path, fuse_file_info* info);
     static int static_release(const char* path, fuse_file_info* info);
@@ -232,19 +239,13 @@ private:
     static int static_write(
         const char* path, const char* buf, size_t size, fuse_off_t offset, fuse_file_info* info);
     static int static_flush(const char* path, fuse_file_info* info);
-    static int static_ftruncate(const char* path, fuse_off_t len, fuse_file_info* info);
     static int static_unlink(const char* path);
     static int static_mkdir(const char* path, fuse_mode_t mode);
     static int static_rmdir(const char* path);
-    static int static_chmod(const char* path, fuse_mode_t mode);
-    static int static_chown(const char* path, fuse_uid_t uid, fuse_gid_t gid);
     static int static_symlink(const char* to, const char* from);
     static int static_link(const char* src, const char* dest);
     static int static_readlink(const char* path, char* buf, size_t size);
-    static int static_rename(const char* from, const char* to);
     static int static_fsync(const char* path, int datasync, fuse_file_info* info);
-    static int static_truncate(const char* path, fuse_off_t len);
-    static int static_utimens(const char* path, const fuse_timespec* ts);
     static int static_listxattr(const char* path, char* list, size_t size);
     static int static_getxattr(
         const char* path, const char* name, char* value, size_t size, uint32_t position);
@@ -264,13 +265,48 @@ private:
         return static_setxattr(path, name, value, size, flags, 0);
     }
     static int static_removexattr(const char* path, const char* name);
-    static int static_getpath(const char* path, char* buf, size_t size, fuse_file_info* info);
+    static int static_ioctl(const char* path,
+                            unsigned int cmd,
+                            void* arg,
+                            struct fuse_file_info* fi,
+                            unsigned int flags,
+                            void* data);
     static int static_ioctl(const char* path,
                             int cmd,
                             void* arg,
                             struct fuse_file_info* fi,
                             unsigned int flags,
-                            void* data);
+                            void* data)
+    {
+        return static_ioctl(path, static_cast<unsigned int>(cmd), arg, fi, flags, data);
+    }
+
+#ifndef _WIN32
+    static int static_getattr(const char* path, fuse_stat* st, fuse_file_info* info);
+    static int static_readdir(const char* path,
+                              void* buf,
+                              fuse_fill_dir_t filler,
+                              fuse_off_t off,
+                              fuse_file_info* info,
+                              fuse_readdir_flags flags);
+    static int static_truncate(const char* path, fuse_off_t len, fuse_file_info* info);
+    static int static_chmod(const char* path, fuse_mode_t mode, fuse_file_info* info);
+    static int static_chown(const char* path, fuse_uid_t uid, fuse_gid_t gid, fuse_file_info* info);
+    static int static_rename(const char* from, const char* to, unsigned int flags);
+    static int static_utimens(const char* path, const fuse_timespec ts[2], fuse_file_info* info);
+#else
+    static int static_getattr(const char* path, fuse_stat* st);
+    static int static_fgetattr(const char* path, fuse_stat* st, fuse_file_info* info);
+    static int static_readdir(
+        const char* path, void* buf, fuse_fill_dir_t filler, fuse_off_t off, fuse_file_info* info);
+    static int static_truncate(const char* path, fuse_off_t len);
+    static int static_ftruncate(const char* path, fuse_off_t len, fuse_file_info* info);
+    static int static_chmod(const char* path, fuse_mode_t mode);
+    static int static_chown(const char* path, fuse_uid_t uid, fuse_gid_t gid);
+    static int static_rename(const char* from, const char* to);
+    static int static_utimens(const char* path, const fuse_timespec* ts);
+    static int static_getpath(const char* path, char* buf, size_t size, fuse_file_info* info);
+#endif
 };
 
 class DelegateFuseHighLevelOps : public FuseHighLevelOpsBase
@@ -279,6 +315,7 @@ public:
     explicit DelegateFuseHighLevelOps(std::shared_ptr<FuseHighLevelOpsBase> delegate);
 
     bool allow_sensitive_logging() const override;
+    bool use_ino() const override;
     void initialize(fuse_conn_info* info, absl::FunctionRef<void(uint64_t)> enable_cap) override;
     bool has_statfs() const override;
     int vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx) override;

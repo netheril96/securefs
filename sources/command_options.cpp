@@ -153,6 +153,7 @@ MountOptions build_mount_options(const MountOptionInputs& inputs)
     }
     mount_options.set_allow_sensitive_logging(inputs.allow_sensitive_logging);
     mount_options.set_max_idle_seconds(inputs.max_idle_seconds);
+    mount_options.set_use_ino(inputs.use_ino);
     return mount_options;
 }
 
@@ -163,8 +164,10 @@ std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
 #endif
     std::vector<std::string> fuse_args{
         inputs.executable_name,
+#ifdef _WIN32
         "-o",
         "hard_remove",
+#endif
         "-o",
         "fsname=" + inputs.fsname,
         "-o",
@@ -175,10 +178,6 @@ std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
         absl::StrFormat("attr_timeout=%d", inputs.attr_timeout),
         "-o",
         absl::StrFormat("negative_timeout=%d", inputs.attr_timeout),
-#ifndef _WIN32
-        "-o",
-        "atomic_o_trunc",
-#endif
     };
     if (inputs.single_threaded)
     {
@@ -194,11 +193,16 @@ std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
     // Handling `daemon` ourselves, as FUSE's version interferes with our initialization.
     fuse_args.emplace_back("-f");
 
+#ifdef _WIN32
+    // On Unix (libfuse3), hard_remove, atomic_o_trunc, big_writes, and use_ino are no longer
+    // accepted as -o mount flags; they are configured in fuse_config / fuse_conn_info in init().
+    // Windows stays on WinFsp's FUSE 2.8 API, where hard_remove and use_ino are still mount flags.
     if (inputs.use_ino)
     {
         fuse_args.emplace_back("-o");
         fuse_args.emplace_back("use_ino");
     }
+#endif
 
 #ifdef __APPLE__
     if (inputs.disable_apple_double)
@@ -220,9 +224,6 @@ std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
     fuse_args.emplace_back(absl::StrFormat("EaTimeout=%d", inputs.attr_timeout * 1000));
     fuse_args.emplace_back("-o");
     fuse_args.emplace_back(absl::StrFormat("VolumeInfoTimeout=%d", inputs.attr_timeout * 1000));
-#else
-    fuse_args.emplace_back("-o");
-    fuse_args.emplace_back("big_writes");
 #endif
     for (const std::string& opt : inputs.extra_fuse_options)
     {

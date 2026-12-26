@@ -84,6 +84,7 @@ namespace
         bool removexattr_enabled = true;
         bool getpath_enabled = false;
         bool ioctl_enabled = false;
+        bool use_ino_enabled = false;
 
         int ioctl_rc = -ENOSYS;
         fuse_conn_info* last_init_conn = nullptr;
@@ -97,6 +98,8 @@ namespace
         std::function<int(const char*, const char*, char*, size_t, uint32_t, const fuse_context*)>
             getxattr_handler;
         std::vector<std::string> calls;
+
+        bool use_ino() const override { return use_ino_enabled; }
 
         void initialize(fuse_conn_info* conn, absl::FunctionRef<void(uint64_t)> enable_cap) override
         {
@@ -623,6 +626,143 @@ namespace
             REQUIRE(fake->calls == std::vector<std::string>{"vgetattr"});
         }
 
+        SUBCASE("use_ino() propagates through DelegateFuseHighLevelOps wrapper stack")
+        {
+            for (bool expected : {false, true})
+            {
+                auto fake = std::make_shared<FakeFuseHighLevelOps>();
+                fake->use_ino_enabled = expected;
+                auto hooked = std::make_shared<HookedFuseHighLevelOps>(
+                    fake, std::make_shared<NoOpFuseHook>());
+                auto sensitive = std::make_shared<AllowSensitiveLoggingFuseHighLevelOps>(hooked);
+                auto wrapped_ioctl = wrap_as_unmountable_fuse(sensitive, false, []() {});
+                auto wrapped_fuset = wrap_as_unmountable_fuse(sensitive, true, []() {});
+
+                REQUIRE(hooked->use_ino() == expected);
+                REQUIRE(sensitive->use_ino() == expected);
+                REQUIRE(wrapped_ioctl->use_ino() == expected);
+                REQUIRE(wrapped_fuset->use_ino() == expected);
+            }
+        }
+
+        SUBCASE("configure_init sets FUSE 3 config/capabilities and declines WRITEBACK_CACHE")
+        {
+            FakeFuseHighLevelOps fake;
+            fake.use_ino_enabled = true;
+
+            fuse_conn_info conn{};
+            uint64_t all_caps = 0;
+#ifdef FUSE_CAP_ASYNC_READ
+            all_caps |= FUSE_CAP_ASYNC_READ;
+#endif
+#ifdef FUSE_CAP_ATOMIC_O_TRUNC
+            all_caps |= FUSE_CAP_ATOMIC_O_TRUNC;
+#endif
+#if defined(_WIN32) && defined(FUSE_CAP_BIG_WRITES)
+            all_caps |= FUSE_CAP_BIG_WRITES;
+#endif
+#ifdef FUSE_CAP_CACHE_SYMLINKS
+            all_caps |= FUSE_CAP_CACHE_SYMLINKS;
+#endif
+#ifdef FUSE_CAP_IOCTL_DIR
+            all_caps |= FUSE_CAP_IOCTL_DIR;
+#endif
+#if !defined(_WIN32) && defined(FUSE_CAP_PARALLEL_DIROPS)
+            all_caps |= FUSE_CAP_PARALLEL_DIROPS;
+#endif
+#ifdef FUSE_CAP_WRITEBACK_CACHE
+            all_caps |= FUSE_CAP_WRITEBACK_CACHE;
+#endif
+            conn.capable = static_cast<unsigned int>(all_caps);
+#if !defined(_WIN32) && defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            conn.capable_ext = all_caps;
+#endif
+
+            uint64_t enabled = 0;
+#ifndef _WIN32
+            fuse_config cfg{};
+            FuseHighLevelOpsBase::configure_init(
+                &fake, &conn, &cfg, [&](uint64_t cap) { enabled |= cap; });
+            REQUIRE(cfg.hard_remove == 1);
+            REQUIRE(cfg.nullpath_ok == 1);
+            REQUIRE(cfg.use_ino == 1);
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            REQUIRE(cfg.no_rofd_flush == 1);
+            REQUIRE(conn.no_interrupt == 1);
+#endif
+#else
+            FuseHighLevelOpsBase::configure_init(
+                &fake, &conn, [&](uint64_t cap) { enabled |= cap; });
+#endif
+
+#ifdef FUSE_CAP_ASYNC_READ
+            REQUIRE((enabled & FUSE_CAP_ASYNC_READ) != 0);
+#endif
+#ifdef FUSE_CAP_ATOMIC_O_TRUNC
+            REQUIRE((enabled & FUSE_CAP_ATOMIC_O_TRUNC) != 0);
+#endif
+#if defined(_WIN32) && defined(FUSE_CAP_BIG_WRITES)
+            REQUIRE((enabled & FUSE_CAP_BIG_WRITES) != 0);
+#endif
+#ifdef FUSE_CAP_CACHE_SYMLINKS
+            REQUIRE((enabled & FUSE_CAP_CACHE_SYMLINKS) != 0);
+#endif
+#ifdef FUSE_CAP_IOCTL_DIR
+            REQUIRE((enabled & FUSE_CAP_IOCTL_DIR) != 0);
+#endif
+#if !defined(_WIN32) && defined(FUSE_CAP_PARALLEL_DIROPS)
+            REQUIRE((enabled & FUSE_CAP_PARALLEL_DIROPS) != 0);
+#endif
+#ifdef FUSE_CAP_WRITEBACK_CACHE
+            REQUIRE((enabled & FUSE_CAP_WRITEBACK_CACHE) == 0);
+#endif
+            // FakeFuseHighLevelOps::initialize() was invoked and enabled 1ull << 33.
+            REQUIRE((enabled & (1ull << 33)) != 0);
+            REQUIRE(fake.last_init_conn == &conn);
+
+            // When kernel advertises zero capabilities, configure_init must not enable any
+            // unadvertised FUSE capability (only FakeFuseHighLevelOps::initialize's custom bit).
+            fuse_conn_info empty_conn{};
+            empty_conn.capable = 0;
+#if !defined(_WIN32) && defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            empty_conn.capable_ext = 0;
+#endif
+            uint64_t empty_enabled = 0;
+#ifndef _WIN32
+            fuse_config cfg_empty{};
+            FuseHighLevelOpsBase::configure_init(
+                &fake, &empty_conn, &cfg_empty, [&](uint64_t cap) { empty_enabled |= cap; });
+#else
+            FuseHighLevelOpsBase::configure_init(
+                &fake, &empty_conn, [&](uint64_t cap) { empty_enabled |= cap; });
+#endif
+            REQUIRE(empty_enabled == (1ull << 33));
+
+#ifndef _WIN32
+            fake.use_ino_enabled = false;
+            fuse_config cfg_no_ino{};
+            FuseHighLevelOpsBase::configure_init(&fake, &conn, &cfg_no_ino, [](uint64_t) {});
+            REQUIRE(cfg_no_ino.use_ino == 0);
+
+            // Exercise the cfg == nullptr guard path safely.
+            fuse_conn_info null_cfg_conn{};
+            null_cfg_conn.capable = conn.capable;
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            null_cfg_conn.capable_ext = conn.capable_ext;
+#endif
+            uint64_t null_cfg_enabled = 0;
+            FuseHighLevelOpsBase::configure_init(
+                &fake, &null_cfg_conn, nullptr, [&](uint64_t cap) { null_cfg_enabled |= cap; });
+#ifdef FUSE_CAP_ASYNC_READ
+            REQUIRE((null_cfg_enabled & FUSE_CAP_ASYNC_READ) != 0);
+#endif
+            REQUIRE((null_cfg_enabled & (1ull << 33)) != 0);
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            REQUIRE(null_cfg_conn.no_interrupt == 1);
+#endif
+#endif
+        }
+
         SUBCASE("build_ops reflects has_* capability flags")
         {
             FakeFuseHighLevelOps enabled;
@@ -630,13 +770,17 @@ namespace
             enabled.ioctl_enabled = true;
             fuse_operations ops_on = FuseHighLevelOpsBase::build_ops(&enabled);
 
+#ifdef _WIN32
             REQUIRE(ops_on.flag_nopath);
             REQUIRE(ops_on.flag_nullpath_ok);
+#endif
             REQUIRE(ops_on.init != nullptr);
             REQUIRE(ops_on.destroy != nullptr);
             REQUIRE(ops_on.statfs != nullptr);
             REQUIRE(ops_on.getattr != nullptr);
+#ifdef _WIN32
             REQUIRE(ops_on.fgetattr != nullptr);
+#endif
             REQUIRE(ops_on.opendir != nullptr);
             REQUIRE(ops_on.releasedir != nullptr);
             REQUIRE(ops_on.readdir != nullptr);
@@ -647,7 +791,9 @@ namespace
             REQUIRE(ops_on.write != nullptr);
             REQUIRE(ops_on.flush != nullptr);
             REQUIRE(ops_on.truncate != nullptr);
+#ifdef _WIN32
             REQUIRE(ops_on.ftruncate != nullptr);
+#endif
             REQUIRE(ops_on.unlink != nullptr);
             REQUIRE(ops_on.mkdir != nullptr);
             REQUIRE(ops_on.rmdir != nullptr);
@@ -702,7 +848,9 @@ namespace
             fuse_operations ops_off = FuseHighLevelOpsBase::build_ops(&disabled);
             REQUIRE(ops_off.statfs == nullptr);
             REQUIRE(ops_off.getattr == nullptr);
+#ifdef _WIN32
             REQUIRE(ops_off.fgetattr == nullptr);
+#endif
             REQUIRE(ops_off.opendir == nullptr);
             REQUIRE(ops_off.releasedir == nullptr);
             REQUIRE(ops_off.readdir == nullptr);
@@ -713,7 +861,9 @@ namespace
             REQUIRE(ops_off.write == nullptr);
             REQUIRE(ops_off.flush == nullptr);
             REQUIRE(ops_off.truncate == nullptr);
+#ifdef _WIN32
             REQUIRE(ops_off.ftruncate == nullptr);
+#endif
             REQUIRE(ops_off.unlink == nullptr);
             REQUIRE(ops_off.mkdir == nullptr);
             REQUIRE(ops_off.rmdir == nullptr);
@@ -981,6 +1131,14 @@ namespace
             svfs.f_bsize = 4096;
             fuse_timespec ts{};
             ts.tv_sec = 1700000000;
+#ifdef UTIME_OMIT
+            fuse_timespec ts_omit{};
+            ts_omit.tv_nsec = UTIME_OMIT;
+#endif
+#ifdef UTIME_NOW
+            fuse_timespec ts_now{};
+            ts_now.tv_nsec = UTIME_NOW;
+#endif
 
             REQUIRE(trace::FuseTracer::traced_call(
                         []() -> int { return 0; },
@@ -1000,6 +1158,12 @@ namespace
                             {"st", {&st}},
                             {"fi", {&fi}},
                             {"ts", {&ts}},
+#ifdef UTIME_OMIT
+                            {"ts_omit", {&ts_omit}},
+#endif
+#ifdef UTIME_NOW
+                            {"ts_now", {&ts_now}},
+#endif
                             {"svfs", {&svfs}},
                             {"rd_none", {ReaddirFlags::kNone}},
                             {"rd_plus", {ReaddirFlags::kPlus}},
@@ -1018,6 +1182,12 @@ namespace
             REQUIRE(log.find("<null buffer with size 16>") != std::string::npos);
             REQUIRE(log.find("st_size=128") != std::string::npos);
             REQUIRE(log.find("f_bsize=4096") != std::string::npos);
+#ifdef UTIME_OMIT
+            REQUIRE(log.find("ts_omit=UTIME_OMIT") != std::string::npos);
+#endif
+#ifdef UTIME_NOW
+            REQUIRE(log.find("ts_now=UTIME_NOW") != std::string::npos);
+#endif
             REQUIRE(log.find("rd_none=ReaddirFlags::kNone") != std::string::npos);
             REQUIRE(log.find("rd_plus=ReaddirFlags::kPlus") != std::string::npos);
             REQUIRE(log.find("rd_other=ReaddirFlags(0x2)") != std::string::npos);

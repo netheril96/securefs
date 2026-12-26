@@ -49,6 +49,7 @@ struct MountOptionInputs
     NormalizationMode normalization = NormalizationMode::kNone;
     bool allow_sensitive_logging = false;
     int64_t max_idle_seconds = 0;
+    bool use_ino = false;
 };
 
 MountOptions build_mount_options(const MountOptionInputs& inputs);

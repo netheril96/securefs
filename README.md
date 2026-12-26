@@ -33,11 +33,11 @@ There are already many encrypting filesystem in widespread use. Some notable one
 
 On Windows, we need to separately install [WinFsp](https://winfsp.dev/) and [VC++ redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#visual-studio-2015-2017-2019-and-2022).
 
-On Linux, we need to install `libfuse-dev`/`fuse-devel` package.
+On Linux, we need to install `fuse3` and `libfuse3-dev`/`fuse3-devel` package.
 
-On FreeBSD, we need to run `pkg install fusefs-libs`.
+On FreeBSD, we need to run `pkg install fusefs-libs3`.
 
-On macOS, we need to install [MacFUSE](https://osxfuse.github.io/).
+On macOS, we need to install [macFUSE](https://osxfuse.github.io/) (5.x / FUSE 3) or [FUSE-T](https://www.fuse-t.org/).
 
 ### Binary packages
 

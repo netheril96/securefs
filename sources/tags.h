@@ -50,6 +50,9 @@ struct tCaseInsensitive
 struct tEnableXattr
 {
 };
+struct tUseIno
+{
+};
 struct tInner
 {
 };

@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install
-        run: sudo apt update && sudo apt upgrade && sudo apt install fuse libfuse-dev clang-15 python3-venv
+        run: sudo apt update && sudo apt upgrade && sudo apt install -y fuse3 libfuse3-dev clang-15 python3-venv
       - name: venv
         run: |
           python3 -m venv .venv;
@@ -104,26 +104,30 @@ jobs:
 
 
   build-mac:
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
       SECUREFS_TEST_FORCE_XATTR: 1
     strategy:
       matrix:
         include:
-          - arch: amd64
+          - os: macos-15-intel
+            arch: amd64
             is_fuse_t: false
             triplet: x64-osx
             cmake_osx_arch: x86_64
-          - arch: arm64
+          - os: macos-26
+            arch: arm64
             is_fuse_t: false
             triplet: arm64-osx
             cmake_osx_arch: arm64
-          - arch: amd64
+          - os: macos-15-intel
+            arch: amd64
             is_fuse_t: true
             triplet: x64-osx
             cmake_osx_arch: x86_64
-          - arch: arm64
+          - os: macos-26
+            arch: arm64
             is_fuse_t: true
             triplet: arm64-osx
             cmake_osx_arch: arm64
@@ -157,11 +161,11 @@ jobs:
       - name: build
         run: |
           source .venv/bin/activate
-          python build.py --lto --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build \
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/Library/Application Support/fuse-t/pkgconfig:${PKG_CONFIG_PATH}"
+          python build.py --lto --enable_unit_test --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build \
             --build_type Release --test_timeout 1500 \
             --cmake_defines CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_osx_arch }} \
-                ${{ matrix.is_fuse_t && 'SECUREFS_USE_FUSET=ON' || '' }} \
-            ${{ matrix.arch == 'arm64' && '--enable_unit_test' || '' }}
+                ${{ matrix.is_fuse_t && 'SECUREFS_USE_FUSET=ON' || '' }}
       - name: upload
         uses: actions/upload-artifact@v4
         with:
@@ -248,7 +252,7 @@ jobs:
           shell: bash
           run: |
             sudo pkg upgrade -y
-            sudo pkg install -y cmake git python311 zip curl pkgconf ninja fusefs-libs patchelf
+            sudo pkg install -y cmake git python311 zip curl pkgconf ninja fusefs-libs3 patchelf
             if ! sudo kldstat -m fusefs > /dev/null 2>&1; then
                sudo kldload fusefs
             fi

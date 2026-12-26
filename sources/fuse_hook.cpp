@@ -1,6 +1,6 @@
 #include "fuse_hook.h"
 
-#include "fuse2_workaround.h"
+#include "fuse_loop.h"
 #include "logger.h"
 
 #include <absl/time/clock.h>

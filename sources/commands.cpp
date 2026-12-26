@@ -5,9 +5,9 @@
 #include "exceptions.h"
 #include "files.h"
 #include "full_format.h"
-#include "fuse2_workaround.h"
 #include "fuse_high_level_ops_base.h"
 #include "fuse_hook.h"
+#include "fuse_loop.h"
 #include "git-version.h"
 #include "internal_mount.h"
 #include "lite_format.h"
@@ -779,6 +779,9 @@ private:
         CryptoPP::SecureWipeBuffer(single_pass_holder_.password.data(),
                                    single_pass_holder_.password.size());
 
+        const bool resolved_use_ino
+            = should_use_ino(internal_mount_data.decrypted_params().has_full_format_params());
+
         // Populate mount_options from TCL Args
         {
             MountOptionInputs option_inputs;
@@ -803,6 +806,7 @@ private:
             option_inputs.normalization = parse_normalization_mode(normalization.getValue());
             option_inputs.allow_sensitive_logging = allow_sensitive_logging.getValue();
             option_inputs.max_idle_seconds = max_idle_seconds.getValue();
+            option_inputs.use_ino = resolved_use_ino;
             *internal_mount_data.mutable_mount_options() = build_mount_options(option_inputs);
         }
 
@@ -812,8 +816,7 @@ private:
         fuse_args_inputs.fssubtype = fssubtype.getValue();
         fuse_args_inputs.attr_timeout = attr_timeout.getValue();
         fuse_args_inputs.single_threaded = single_threaded.getValue();
-        fuse_args_inputs.use_ino
-            = should_use_ino(internal_mount_data.decrypted_params().has_full_format_params());
+        fuse_args_inputs.use_ino = resolved_use_ino;
 #ifdef __APPLE__
         const char* copyfile_disable = ::getenv("COPYFILE_DISABLE");
         if (copyfile_disable)
