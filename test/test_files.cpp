@@ -1045,5 +1045,200 @@ namespace
             CHECK(b == 500);
         }
     }
+
+    TEST_CASE("TripleFileLockGuard aliasing and multi-threaded concurrency")
+    {
+        auto f1 = make_regular_file(
+            std::make_shared<FakeFileStream>(), std::make_shared<FakeFileStream>(), false);
+        auto f2 = make_regular_file(
+            std::make_shared<FakeFileStream>(), std::make_shared<FakeFileStream>(), false);
+        auto f3 = make_regular_file(
+            std::make_shared<FakeFileStream>(), std::make_shared<FakeFileStream>(), false);
+        {
+            TripleFileLockGuard lg(*f1, *f2, *f3);
+            f1->initialize_empty(S_IFREG | 0644, 0, 0);
+            f2->initialize_empty(S_IFREG | 0644, 0, 0);
+            f3->initialize_empty(S_IFREG | 0644, 0, 0);
+        }
+
+        SUBCASE("Aliasing permutations do not self-deadlock")
+        {
+            {
+                TripleFileLockGuard lg(*f1, *f1, *f1);
+                CHECK(f1->get_mode() == (S_IFREG | 0644));
+            }
+            {
+                TripleFileLockGuard lg(*f1, *f1, *f2);
+                CHECK(f1->get_mode() == (S_IFREG | 0644));
+                CHECK(f2->get_mode() == (S_IFREG | 0644));
+            }
+            {
+                TripleFileLockGuard lg(*f1, *f2, *f1);
+                CHECK(f1->get_mode() == (S_IFREG | 0644));
+                CHECK(f2->get_mode() == (S_IFREG | 0644));
+            }
+            {
+                TripleFileLockGuard lg(*f2, *f1, *f1);
+                CHECK(f1->get_mode() == (S_IFREG | 0644));
+                CHECK(f2->get_mode() == (S_IFREG | 0644));
+            }
+            {
+                TripleFileLockGuard lg(*f2, *f2, *f1);
+                CHECK(f1->get_mode() == (S_IFREG | 0644));
+                CHECK(f2->get_mode() == (S_IFREG | 0644));
+            }
+        }
+
+        SUBCASE("TripleFileLockGuard in all 6 opposing orders is deadlock-free and exclusive")
+        {
+            constexpr int kIters = 200;
+            int a = 0;
+            int b = 0;
+            int c = 0;
+            std::atomic<int> active{0};
+            std::atomic<int> overlap{0};
+
+            auto run_triple = [&](FileBase& x, FileBase& y, FileBase& z)
+            {
+                for (int i = 0; i < kIters; ++i)
+                {
+                    TripleFileLockGuard lg(x, y, z);
+                    if (active.fetch_add(1) != 0)
+                    {
+                        overlap.fetch_add(1);
+                    }
+                    ++a;
+                    ++b;
+                    ++c;
+                    active.fetch_sub(1);
+                }
+            };
+
+            std::vector<std::thread> threads;
+            threads.emplace_back(run_triple, std::ref(*f1), std::ref(*f2), std::ref(*f3));
+            threads.emplace_back(run_triple, std::ref(*f1), std::ref(*f3), std::ref(*f2));
+            threads.emplace_back(run_triple, std::ref(*f2), std::ref(*f1), std::ref(*f3));
+            threads.emplace_back(run_triple, std::ref(*f2), std::ref(*f3), std::ref(*f1));
+            threads.emplace_back(run_triple, std::ref(*f3), std::ref(*f1), std::ref(*f2));
+            threads.emplace_back(run_triple, std::ref(*f3), std::ref(*f2), std::ref(*f1));
+            for (auto& th : threads)
+                th.join();
+
+            CHECK(overlap.load() == 0);
+            CHECK(a == 6 * kIters);
+            CHECK(b == 6 * kIters);
+            CHECK(c == 6 * kIters);
+        }
+
+        SUBCASE("TripleFileLockGuard and DoubleFileLockGuard interleave without deadlock")
+        {
+            constexpr int kIters = 200;
+            int c1 = 0;
+            int c2 = 0;
+            int c3 = 0;
+            std::atomic<int> active1{0};
+            std::atomic<int> active2{0};
+            std::atomic<int> active3{0};
+            std::atomic<int> overlap{0};
+
+            std::thread t_triple1(
+                [&]
+                {
+                    for (int i = 0; i < kIters; ++i)
+                    {
+                        TripleFileLockGuard lg(*f1, *f2, *f3);
+                        if (active1.fetch_add(1) != 0 || active2.fetch_add(1) != 0
+                            || active3.fetch_add(1) != 0)
+                        {
+                            overlap.fetch_add(1);
+                        }
+                        ++c1;
+                        ++c2;
+                        ++c3;
+                        active3.fetch_sub(1);
+                        active2.fetch_sub(1);
+                        active1.fetch_sub(1);
+                    }
+                });
+            std::thread t_triple2(
+                [&]
+                {
+                    for (int i = 0; i < kIters; ++i)
+                    {
+                        TripleFileLockGuard lg(*f3, *f2, *f1);
+                        if (active1.fetch_add(1) != 0 || active2.fetch_add(1) != 0
+                            || active3.fetch_add(1) != 0)
+                        {
+                            overlap.fetch_add(1);
+                        }
+                        ++c1;
+                        ++c2;
+                        ++c3;
+                        active3.fetch_sub(1);
+                        active2.fetch_sub(1);
+                        active1.fetch_sub(1);
+                    }
+                });
+            std::thread t_double12(
+                [&]
+                {
+                    for (int i = 0; i < kIters; ++i)
+                    {
+                        DoubleFileLockGuard lg(*f2, *f1);
+                        if (active1.fetch_add(1) != 0 || active2.fetch_add(1) != 0)
+                        {
+                            overlap.fetch_add(1);
+                        }
+                        ++c1;
+                        ++c2;
+                        active2.fetch_sub(1);
+                        active1.fetch_sub(1);
+                    }
+                });
+            std::thread t_double23(
+                [&]
+                {
+                    for (int i = 0; i < kIters; ++i)
+                    {
+                        DoubleFileLockGuard lg(*f3, *f2);
+                        if (active2.fetch_add(1) != 0 || active3.fetch_add(1) != 0)
+                        {
+                            overlap.fetch_add(1);
+                        }
+                        ++c2;
+                        ++c3;
+                        active3.fetch_sub(1);
+                        active2.fetch_sub(1);
+                    }
+                });
+            std::thread t_double31(
+                [&]
+                {
+                    for (int i = 0; i < kIters; ++i)
+                    {
+                        DoubleFileLockGuard lg(*f1, *f3);
+                        if (active1.fetch_add(1) != 0 || active3.fetch_add(1) != 0)
+                        {
+                            overlap.fetch_add(1);
+                        }
+                        ++c1;
+                        ++c3;
+                        active3.fetch_sub(1);
+                        active1.fetch_sub(1);
+                    }
+                });
+
+            t_triple1.join();
+            t_triple2.join();
+            t_double12.join();
+            t_double23.join();
+            t_double31.join();
+
+            CHECK(overlap.load() == 0);
+            CHECK(c1 == 4 * kIters);
+            CHECK(c2 == 4 * kIters);
+            CHECK(c3 == 4 * kIters);
+        }
+    }
 }    // namespace
 }    // namespace securefs

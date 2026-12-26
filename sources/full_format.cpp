@@ -363,35 +363,133 @@ int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_conte
 {
     auto [base_from, last_from] = open_base(from);
     auto [base_to, last_to] = open_base(to);
-
-    id_type from_id, to_id;
-    int from_type, to_type;
-    bool has_to_item = false;
-
+    if (last_from.empty() || last_to.empty())
     {
-        DoubleFileLockGuard lg(*base_from, *base_to);
+        return -EBUSY;
+    }
 
-        if (!base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type))
+    for (;;)
+    {
+        id_type from_id, to_id;
+        int from_type, to_type;
+        bool need_open_target_dir = false;
+
+        {
+            DoubleFileLockGuard lg(*base_from, *base_to);
+
+            auto from_stored
+                = base_from->cast_as<Directory>()->get_entry(last_from, from_id, from_type);
+            if (!from_stored.has_value())
+            {
+                return -ENOENT;
+            }
+            if (base_from.get() == base_to.get() && last_from == last_to)
+            {
+                return 0;
+            }
+            std::string from_name(*from_stored);
+            auto to_stored = base_to->cast_as<Directory>()->get_entry(last_to, to_id, to_type);
+            if (!to_stored.has_value())
+            {
+                base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
+                base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
+                return 0;
+            }
+            if (from_id == to_id)
+            {
+                if (base_from.get() == base_to.get() && *to_stored == from_name)
+                {
+                    // Case-insensitive rename of the same entry (e.g. "Foo" -> "foo"): update the
+                    // stored entry name without unlinking the underlying object.
+                    if (*to_stored != last_to)
+                    {
+                        base_from->cast_as<Directory>()->remove_entry(
+                            last_from, from_id, from_type);
+                        base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
+                    }
+                    return 0;
+                }
+                // Two distinct hardlinks referring to the same file: POSIX rename(2) no-op.
+                return 0;
+            }
+            if (from_type == Directory::class_type() && to_type != Directory::class_type())
+            {
+                return -ENOTDIR;
+            }
+            if (from_type != Directory::class_type() && to_type == Directory::class_type())
+            {
+                return -EISDIR;
+            }
+            if (to_type != Directory::class_type())
+            {
+                base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
+                base_to->cast_as<Directory>()->remove_entry(last_to, to_id, to_type);
+                base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
+            }
+            else
+            {
+                need_open_target_dir = true;
+            }
+        }
+
+        if (!need_open_target_dir)
+        {
+            auto holder = ft_->open_as(to_id, to_type);
+            FileLockGuard lg(*holder);
+            holder->unlink();
+            return 0;
+        }
+
+        // Overwriting an existing directory: open it without holding directory locks to avoid
+        // lock-order inversion with FileTable shard mutexes, then acquire all three locks in
+        // canonical address order and re-verify before checking empty() and mutating.
+        FilePtrHolder to_holder(nullptr, FileTableCloser(ft_.get()));
+        try
+        {
+            to_holder = ft_->open_as(to_id, to_type);
+        }
+        catch (const ExceptionBase& e)
+        {
+            if (e.error_number() == ENOENT)
+            {
+                FileLockGuard lg(*base_to);
+                id_type cur_id;
+                int cur_type;
+                auto cur_stored
+                    = base_to->cast_as<Directory>()->get_entry(last_to, cur_id, cur_type);
+                if (!cur_stored.has_value() || cur_id != to_id || cur_type != to_type)
+                {
+                    continue;
+                }
+            }
+            throw;
+        }
+
+        TripleFileLockGuard lg(*base_from, *base_to, *to_holder);
+        id_type from_id2, to_id2;
+        int from_type2, to_type2;
+        auto from_stored2
+            = base_from->cast_as<Directory>()->get_entry(last_from, from_id2, from_type2);
+        if (!from_stored2.has_value())
         {
             return -ENOENT;
         }
-        has_to_item = base_to->cast_as<Directory>()->remove_entry(last_to, to_id, to_type);
-        if (has_to_item && from_id == to_id)
+        auto to_stored2 = base_to->cast_as<Directory>()->get_entry(last_to, to_id2, to_type2);
+        if (!to_stored2.has_value() || to_id2 != to_id || to_type2 != to_type || from_id2 != from_id
+            || from_type2 != from_type)
         {
-            // Cannot rename a hardlink onto itself
-            base_from->cast_as<Directory>()->add_entry(last_from, from_id, from_type);
-            base_to->cast_as<Directory>()->add_entry(last_to, to_id, to_type);
-            return 0;
+            continue;
         }
+        if (!to_holder->cast_as<Directory>()->empty())
+        {
+            return -ENOTEMPTY;
+        }
+        base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
+        base_to->cast_as<Directory>()->remove_entry(last_to, to_id, to_type);
         base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
+        to_holder->unlink();
+        return 0;
     }
-    if (has_to_item)
-    {
-        auto holder = ft_->open_as(to_id, to_type);
-        FileLockGuard lg(*holder);
-        holder->unlink();
-    }
-    return 0;
 };
 int FuseHighLevelOps::vfsync(const char* path,
                              int datasync,

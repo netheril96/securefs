@@ -16,11 +16,14 @@
 #include <absl/strings/strip.h>
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace securefs::full_format
@@ -263,6 +266,560 @@ namespace
         REQUIRE(ops->vunlink("/nonempty/child.txt", &ctx) == 0);
         CHECK(ops->vrmdir("/nonempty", &ctx) == 0);
         CHECK(ops->vgetattr("/nonempty", &st, &ctx) == -ENOENT);
+    }
+
+    TEST_CASE("Full format vrename enforces directory emptiness, type matching, and locking")
+    {
+        SUBCASE("Directory onto non-empty vs empty directory (same parent)")
+        {
+            testing::TempDir temp_dir("securefs_vrename_dir_");
+            auto root = temp_dir.os_service();
+            auto ops = make_full_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            auto ctx = make_ctx();
+
+            REQUIRE(ops->vmkdir("/src", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/src/a.txt", "from-src", ctx);
+            REQUIRE(ops->vmkdir("/dst_nonempty", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/dst_nonempty/b.txt", "keep-dst", ctx);
+            REQUIRE(ops->vmkdir("/dst_empty", 0755, &ctx) == 0);
+
+            // Overwriting a non-empty directory returns -ENOTEMPTY and preserves both trees
+            CHECK(ops->vrename("/src", "/dst_nonempty", &ctx) == -ENOTEMPTY);
+            fuse_stat st{};
+            CHECK(ops->vgetattr("/src", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/src/a.txt", 8, ctx) == "from-src");
+            CHECK(ops->vgetattr("/dst_nonempty", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/dst_nonempty/b.txt", 8, ctx) == "keep-dst");
+
+            // Overwriting an empty directory succeeds and replaces it with source
+            fuse_stat src_st{};
+            REQUIRE(ops->vgetattr("/src", &src_st, &ctx) == 0);
+            CHECK(ops->vrename("/src", "/dst_empty", &ctx) == 0);
+            CHECK(ops->vgetattr("/src", &st, &ctx) == -ENOENT);
+            REQUIRE(ops->vgetattr("/dst_empty", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+            CHECK(st.st_ino == src_st.st_ino);
+            CHECK(read_entire_file(*ops, "/dst_empty/a.txt", 8, ctx) == "from-src");
+        }
+
+        SUBCASE("Directory onto non-empty vs empty directory (cross-directory)")
+        {
+            testing::TempDir temp_dir("securefs_vrename_xdir_");
+            auto root = temp_dir.os_service();
+            auto ops = make_full_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            auto ctx = make_ctx();
+
+            REQUIRE(ops->vmkdir("/p1", 0755, &ctx) == 0);
+            REQUIRE(ops->vmkdir("/p2", 0755, &ctx) == 0);
+            REQUIRE(ops->vmkdir("/p1/src", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/p1/src/x.txt", "moved", ctx);
+            REQUIRE(ops->vmkdir("/p2/nonempty", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/p2/nonempty/y.txt", "stay", ctx);
+            REQUIRE(ops->vmkdir("/p2/empty", 0755, &ctx) == 0);
+
+            CHECK(ops->vrename("/p1/src", "/p2/nonempty", &ctx) == -ENOTEMPTY);
+            fuse_stat st{};
+            CHECK(ops->vgetattr("/p1/src/x.txt", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/p1/src/x.txt", 5, ctx) == "moved");
+            CHECK(ops->vgetattr("/p2/nonempty/y.txt", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/p2/nonempty/y.txt", 4, ctx) == "stay");
+
+            CHECK(ops->vrename("/p1/src", "/p2/empty", &ctx) == 0);
+            CHECK(ops->vgetattr("/p1/src", &st, &ctx) == -ENOENT);
+            CHECK(read_entire_file(*ops, "/p2/empty/x.txt", 5, ctx) == "moved");
+        }
+
+        SUBCASE("File/symlink vs directory type mismatch returns -EISDIR / -ENOTDIR")
+        {
+            testing::TempDir temp_dir("securefs_vrename_type_");
+            auto root = temp_dir.os_service();
+            auto ops = make_full_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            auto ctx = make_ctx();
+
+            REQUIRE(ops->vmkdir("/dir", 0755, &ctx) == 0);
+            REQUIRE(ops->vmkdir("/nonempty_dir", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/nonempty_dir/item", "inside", ctx);
+            create_and_write_file(*ops, "/file", "payload", ctx);
+            REQUIRE(ops->vsymlink("rel_target", "/link", &ctx) == 0);
+
+            // Non-directory onto empty or non-empty directory -> -EISDIR
+            CHECK(ops->vrename("/file", "/dir", &ctx) == -EISDIR);
+            CHECK(ops->vrename("/file", "/nonempty_dir", &ctx) == -EISDIR);
+            CHECK(ops->vrename("/link", "/dir", &ctx) == -EISDIR);
+            CHECK(ops->vrename("/link", "/nonempty_dir", &ctx) == -EISDIR);
+
+            // Empty or non-empty directory onto regular file or symlink -> -ENOTDIR
+            CHECK(ops->vrename("/dir", "/file", &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/nonempty_dir", "/file", &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/dir", "/link", &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/nonempty_dir", "/link", &ctx) == -ENOTDIR);
+
+            // Everything remains completely intact
+            fuse_stat st{};
+            REQUIRE(ops->vgetattr("/dir", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+            REQUIRE(ops->vgetattr("/nonempty_dir/item", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/nonempty_dir/item", 6, ctx) == "inside");
+            CHECK(read_entire_file(*ops, "/file", 7, ctx) == "payload");
+            REQUIRE(ops->vgetattr("/link", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFLNK);
+
+            // Symlink overwriting regular file (both non-directories) succeeds
+            CHECK(ops->vrename("/link", "/file", &ctx) == 0);
+            CHECK(ops->vgetattr("/link", &st, &ctx) == -ENOENT);
+            REQUIRE(ops->vgetattr("/file", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFLNK);
+
+            // Regular file overwriting symlink (both non-directories) succeeds
+            create_and_write_file(*ops, "/replacement", "reg-wins", ctx);
+            CHECK(ops->vrename("/replacement", "/file", &ctx) == 0);
+            CHECK(ops->vgetattr("/replacement", &st, &ctx) == -ENOENT);
+            REQUIRE(ops->vgetattr("/file", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFREG);
+            CHECK(read_entire_file(*ops, "/file", 8, ctx) == "reg-wins");
+
+            // Renaming to or from root directory "/" returns -EBUSY without corrupting root
+            CHECK(ops->vrename("/dir", "/", &ctx) == -EBUSY);
+            CHECK(ops->vrename("/", "/dir", &ctx) == -EBUSY);
+            CHECK(ops->vrename("/", "/", &ctx) == -EBUSY);
+            REQUIRE(ops->vgetattr("/dir", &st, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+        }
+
+        SUBCASE("Child onto its own parent returns -ENOTEMPTY/-EISDIR without deadlock")
+        {
+            testing::TempDir temp_dir("securefs_vrename_parent_");
+            auto root = temp_dir.os_service();
+            auto ops = make_full_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            auto ctx = make_ctx();
+
+            REQUIRE(ops->vmkdir("/dir", 0755, &ctx) == 0);
+            REQUIRE(ops->vmkdir("/dir/sub", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/dir/sub/f.txt", "nested", ctx);
+            create_and_write_file(*ops, "/dir/leaf.txt", "leaf", ctx);
+
+            // base_from == to_holder (/dir): must deduplicate locks and return -ENOTEMPTY
+            CHECK(ops->vrename("/dir/sub", "/dir", &ctx) == -ENOTEMPTY);
+            fuse_stat st{};
+            CHECK(ops->vgetattr("/dir", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/dir/sub", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/dir/sub/f.txt", 6, ctx) == "nested");
+
+            // Regular file onto its own parent directory returns -EISDIR
+            CHECK(ops->vrename("/dir/leaf.txt", "/dir", &ctx) == -EISDIR);
+            CHECK(read_entire_file(*ops, "/dir/leaf.txt", 4, ctx) == "leaf");
+        }
+
+        SUBCASE("Hardlink onto itself and exact same path are no-ops; missing path returns -ENOENT")
+        {
+            testing::TempDir temp_dir("securefs_vrename_self_");
+            auto root = temp_dir.os_service();
+            auto ops = make_full_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            auto ctx = make_ctx();
+
+            REQUIRE(ops->vmkdir("/d1", 0755, &ctx) == 0);
+            REQUIRE(ops->vmkdir("/d2", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/d1/a", "shared", ctx);
+            REQUIRE(ops->vlink("/d1/a", "/d1/b", &ctx) == 0);
+            REQUIRE(ops->vlink("/d1/a", "/d2/a", &ctx) == 0);
+
+            // Same-directory hardlink onto itself: no-op keeping both entries
+            CHECK(ops->vrename("/d1/a", "/d1/b", &ctx) == 0);
+            // Cross-directory hardlink onto itself: no-op keeping both entries
+            CHECK(ops->vrename("/d1/a", "/d2/a", &ctx) == 0);
+            // Exact same path: no-op
+            CHECK(ops->vrename("/d1/a", "/d1/a", &ctx) == 0);
+            CHECK(ops->vrename("/d1", "/d1", &ctx) == 0);
+            // Missing source onto itself: -ENOENT
+            CHECK(ops->vrename("/missing", "/missing", &ctx) == -ENOENT);
+
+            fuse_stat st{};
+            REQUIRE(ops->vgetattr("/d1/a", &st, &ctx) == 0);
+            CHECK(st.st_nlink == 3);
+            CHECK(ops->vgetattr("/d1/b", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/d2/a", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/d1/a", 6, ctx) == "shared");
+            CHECK(read_entire_file(*ops, "/d1/b", 6, ctx) == "shared");
+            CHECK(read_entire_file(*ops, "/d2/a", 6, ctx) == "shared");
+        }
+
+        SUBCASE("Case-insensitive rename updates stored casing and enforces directory rules")
+        {
+            testing::TempDir temp_dir("securefs_vrename_ci_");
+            auto root = temp_dir.os_service();
+            auto ops
+                = make_full_format_fuse_high_level_ops(root, make_params(true), MountOptions{});
+            auto ctx = make_ctx();
+
+            auto canonical_path = [&](const char* path)
+            {
+                char buf[256]{};
+                REQUIRE(ops->vgetpath(path, buf, sizeof(buf), nullptr, &ctx) == 0);
+                return std::string(buf);
+            };
+
+            // File case-only rename: "foo" -> "Foo" (stored is "Foo", no-op branch),
+            // "FOO" -> "foo" (from differs from both stored and target), and "foo" -> "Foo"
+            create_and_write_file(*ops, "/Foo", "file-val", ctx);
+            REQUIRE(canonical_path("/foo") == "/Foo");
+            CHECK(ops->vrename("/foo", "/Foo", &ctx) == 0);
+            CHECK(canonical_path("/foo") == "/Foo");
+            CHECK(ops->vrename("/FOO", "/foo", &ctx) == 0);
+            CHECK(canonical_path("/FOO") == "/foo");
+            CHECK(read_entire_file(*ops, "/foo", 8, ctx) == "file-val");
+            CHECK(ops->vrename("/foo", "/Foo", &ctx) == 0);
+            CHECK(canonical_path("/foo") == "/Foo");
+            CHECK(ops->vrename("/Foo", "/foo", &ctx) == 0);
+            CHECK(canonical_path("/FOO") == "/foo");
+            CHECK(read_entire_file(*ops, "/foo", 8, ctx) == "file-val");
+
+            // Non-empty directory case-only rename: "DirCase" -> "dircase"
+            REQUIRE(ops->vmkdir("/DirCase", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/DirCase/child", "inside", ctx);
+            REQUIRE(canonical_path("/dircase") == "/DirCase");
+            CHECK(ops->vrename("/DirCase", "/dircase", &ctx) == 0);
+            CHECK(canonical_path("/DIRCASE") == "/dircase");
+            CHECK(read_entire_file(*ops, "/dircase/child", 6, ctx) == "inside");
+
+            // File overwriting different case-matched file: "SrcFile" -> "BAR" overwriting "bar"
+            create_and_write_file(*ops, "/SrcFile", "new-bar", ctx);
+            create_and_write_file(*ops, "/bar", "old-bar-longer", ctx);
+            CHECK(ops->vrename("/SrcFile", "/BAR", &ctx) == 0);
+            fuse_stat st{};
+            CHECK(ops->vgetattr("/SrcFile", &st, &ctx) == -ENOENT);
+            CHECK(canonical_path("/bar") == "/BAR");
+            CHECK(read_entire_file(*ops, "/BAR", 7, ctx) == "new-bar");
+
+            // Case-insensitive hardlink onto itself preserves both entries
+            create_and_write_file(*ops, "/LinkA", "hl-data", ctx);
+            REQUIRE(ops->vlink("/LinkA", "/LinkB", &ctx) == 0);
+            CHECK(ops->vrename("/linka", "/linkb", &ctx) == 0);
+            CHECK(canonical_path("/linka") == "/LinkA");
+            CHECK(canonical_path("/linkb") == "/LinkB");
+            REQUIRE(ops->vgetattr("/LinkA", &st, &ctx) == 0);
+            CHECK(st.st_nlink == 2);
+
+            // Case-insensitive directory onto non-empty and empty target directory
+            REQUIRE(ops->vmkdir("/MoveDir", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/MoveDir/m.txt", "mv", ctx);
+            REQUIRE(ops->vmkdir("/targetbusy", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/targetbusy/t.txt", "busy", ctx);
+            REQUIRE(ops->vmkdir("/targetfree", 0755, &ctx) == 0);
+
+            CHECK(ops->vrename("/movedir", "/TARGETBUSY", &ctx) == -ENOTEMPTY);
+            CHECK(canonical_path("/targetbusy") == "/targetbusy");
+            CHECK(read_entire_file(*ops, "/MoveDir/m.txt", 2, ctx) == "mv");
+            CHECK(read_entire_file(*ops, "/targetbusy/t.txt", 4, ctx) == "busy");
+
+            CHECK(ops->vrename("/movedir", "/TARGETFREE", &ctx) == 0);
+            CHECK(ops->vgetattr("/MoveDir", &st, &ctx) == -ENOENT);
+            CHECK(canonical_path("/targetfree") == "/TARGETFREE");
+            CHECK(read_entire_file(*ops, "/TARGETFREE/m.txt", 2, ctx) == "mv");
+        }
+
+        SUBCASE("Unicode-normalization-agnostic same-entry NFC-to-NFD rename updates stored name")
+        {
+            testing::TempDir temp_dir("securefs_vrename_uninorm_");
+            auto root = temp_dir.os_service();
+            auto params = make_params(false);
+            params.mutable_full_format_params()->set_unicode_normalization_agnostic(true);
+            auto ops = make_full_format_fuse_high_level_ops(root, params, MountOptions{});
+            auto ctx = make_ctx();
+
+            auto canonical_path = [&](const char* path)
+            {
+                char buf[256]{};
+                REQUIRE(ops->vgetpath(path, buf, sizeof(buf), nullptr, &ctx) == 0);
+                return std::string(buf);
+            };
+
+            const std::string nfc_file = "/caf\xC3\xA9";
+            const std::string nfd_file = "/cafe\xCC\x81";
+            create_and_write_file(*ops, nfc_file.c_str(), "espresso", ctx);
+            REQUIRE(canonical_path(nfd_file.c_str()) == nfc_file);
+            CHECK(ops->vrename(nfc_file.c_str(), nfd_file.c_str(), &ctx) == 0);
+            CHECK(canonical_path(nfc_file.c_str()) == nfd_file);
+            CHECK(read_entire_file(*ops, nfd_file.c_str(), 8, ctx) == "espresso");
+
+            const std::string nfc_dir = "/r\xC3\xA9sum\xC3\xA9";
+            const std::string nfd_dir = "/re\xCC\x81sume\xCC\x81";
+            REQUIRE(ops->vmkdir(nfc_dir.c_str(), 0755, &ctx) == 0);
+            create_and_write_file(*ops, (nfc_dir + "/doc.txt").c_str(), "cv", ctx);
+            REQUIRE(canonical_path(nfd_dir.c_str()) == nfc_dir);
+            CHECK(ops->vrename(nfc_dir.c_str(), nfd_dir.c_str(), &ctx) == 0);
+            CHECK(canonical_path(nfc_dir.c_str()) == nfd_dir);
+            CHECK(read_entire_file(*ops, (nfd_dir + "/doc.txt").c_str(), 2, ctx) == "cv");
+        }
+
+        SUBCASE("Dangling target directory backing file fails fast with ENOENT instead of looping")
+        {
+            testing::TempDir temp_dir("securefs_vrename_dangling_");
+            auto root = temp_dir.os_service();
+            auto params = make_params();
+            auto ctx = make_ctx();
+
+            {
+                auto ops = make_full_format_fuse_high_level_ops(root, params, MountOptions{});
+                REQUIRE(ops->vmkdir("/dangling_target", 0755, &ctx) == 0);
+            }
+
+            // Delete all backing files belonging to /dangling_target while keeping the root
+            // directory intact, leaving a dangling directory entry in root.
+            const std::string root_hex = hexify(kRootId.data(), kRootId.size());
+            const std::string root_rel
+                = absl::StrCat(root_hex.substr(0, 2), "/", root_hex.substr(2));
+            const std::string root_meta_rel = root_rel + ".meta";
+            std::vector<std::string> dangling_files;
+            root->recursive_traverse(".",
+                                     [&](const std::string& dir, const std::string& name, int type)
+                                     {
+                                         if (type != S_IFREG)
+                                             return;
+                                         std::string_view clean_dir = absl::StripPrefix(dir, "./");
+                                         std::string rel = clean_dir.empty() || clean_dir == "."
+                                             ? name
+                                             : absl::StrCat(clean_dir, "/", name);
+                                         if (rel != root_rel && rel != root_meta_rel)
+                                             dangling_files.push_back(std::move(rel));
+                                     });
+            REQUIRE_FALSE(dangling_files.empty());
+            for (const auto& f : dangling_files)
+            {
+                root->remove_file(f);
+            }
+
+            auto ops = make_full_format_fuse_high_level_ops(root, params, MountOptions{});
+            REQUIRE(ops->vmkdir("/src", 0755, &ctx) == 0);
+            create_and_write_file(*ops, "/src/keep.txt", "safe", ctx);
+
+            try
+            {
+                (void)ops->vrename("/src", "/dangling_target", &ctx);
+                FAIL("Expected ExceptionBase(ENOENT) on dangling target directory");
+            }
+            catch (const ExceptionBase& ex)
+            {
+                CHECK(ex.error_number() == ENOENT);
+            }
+            fuse_stat st{};
+            CHECK(ops->vgetattr("/src", &st, &ctx) == 0);
+            CHECK(read_entire_file(*ops, "/src/keep.txt", 4, ctx) == "safe");
+        }
+
+        SUBCASE("Concurrent vrename with vrmdir/vmkdir/vcreate on overlapping target directories")
+        {
+            testing::TempDir temp_dir("securefs_vrename_race_");
+            auto root = temp_dir.os_service();
+            auto ops = make_full_format_fuse_high_level_ops(root, make_params(), MountOptions{});
+            auto ctx = make_ctx();
+
+            REQUIRE(ops->vmkdir("/p1", 0755, &ctx) == 0);
+            REQUIRE(ops->vmkdir("/p2", 0755, &ctx) == 0);
+
+            constexpr int kIterations = 80;
+            std::atomic<bool> done{false};
+            std::mutex err_mu;
+            std::string first_error;
+            auto record_error = [&](const std::string& msg)
+            {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (first_error.empty())
+                {
+                    first_error = msg;
+                }
+            };
+
+            auto is_expected_race_errno
+                = [](int err) { return err == ENOENT || err == EEXIST || err == ENOTDIR; };
+
+            std::thread dir_churner(
+                [&]
+                {
+                    while (!done.load(std::memory_order_relaxed))
+                    {
+                        try
+                        {
+                            (void)ops->vmkdir("/p2/target", 0755, &ctx);
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            if (!is_expected_race_errno(e.error_number()))
+                                record_error(absl::StrCat("dir_churner vmkdir: ", e.what()));
+                        }
+                        try
+                        {
+                            fuse_file_info info{};
+                            if (ops->vcreate("/p2/target/blocker", 0644, &info, &ctx) == 0)
+                            {
+                                (void)ops->vrelease("/p2/target/blocker", &info, &ctx);
+                            }
+                        }
+                        catch (const InvalidCastException&)
+                        {
+                            // /p2/target was concurrently replaced by a regular file.
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            if (!is_expected_race_errno(e.error_number()))
+                                record_error(absl::StrCat("dir_churner vcreate: ", e.what()));
+                        }
+                        try
+                        {
+                            (void)ops->vunlink("/p2/target/blocker", &ctx);
+                        }
+                        catch (const InvalidCastException&)
+                        {
+                            // /p2/target was concurrently replaced by a regular file.
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            if (!is_expected_race_errno(e.error_number()))
+                                record_error(absl::StrCat("dir_churner vunlink: ", e.what()));
+                        }
+                        try
+                        {
+                            int rc = ops->vrmdir("/p2/target", &ctx);
+                            if (rc != 0 && rc != -ENOENT && rc != -ENOTEMPTY && rc != -ENOTDIR)
+                                record_error(absl::StrCat("dir_churner vrmdir rc=", rc));
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            if (!is_expected_race_errno(e.error_number()))
+                                record_error(absl::StrCat("dir_churner vrmdir: ", e.what()));
+                        }
+                    }
+                });
+
+            std::thread drainer_and_file_churner(
+                [&]
+                {
+                    int step = 0;
+                    while (!done.load(std::memory_order_relaxed))
+                    {
+                        ++step;
+                        try
+                        {
+                            int rc = ops->vrename("/p2/target", "/p2/drained", &ctx);
+                            if (rc != 0 && rc != -ENOENT && rc != -ENOTEMPTY && rc != -EISDIR
+                                && rc != -ENOTDIR)
+                            {
+                                record_error(absl::StrCat("drainer vrename rc=", rc));
+                            }
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            record_error(absl::StrCat("drainer vrename ex: ", e.what()));
+                        }
+
+                        // Clean up /p2/drained whether it is a directory or regular file
+                        try
+                        {
+                            (void)ops->vunlink("/p2/drained/child.txt", &ctx);
+                        }
+                        catch (const InvalidCastException&)
+                        {
+                            // /p2/drained is a regular file rather than a directory.
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            if (!is_expected_race_errno(e.error_number()))
+                                record_error(absl::StrCat("drainer unlink child: ", e.what()));
+                        }
+                        try
+                        {
+                            (void)ops->vunlink("/p2/drained/blocker", &ctx);
+                        }
+                        catch (const InvalidCastException&)
+                        {
+                            // /p2/drained is a regular file rather than a directory.
+                        }
+                        catch (const ExceptionBase& e)
+                        {
+                            if (!is_expected_race_errno(e.error_number()))
+                                record_error(absl::StrCat("drainer unlink blocker: ", e.what()));
+                        }
+                        int rrc = ops->vrmdir("/p2/drained", &ctx);
+                        if (rrc == -ENOTDIR)
+                        {
+                            (void)ops->vunlink("/p2/drained", &ctx);
+                        }
+
+                        if ((step & 3) == 0)
+                        {
+                            try
+                            {
+                                fuse_file_info info{};
+                                if (ops->vcreate("/p2/target", 0644, &info, &ctx) == 0)
+                                {
+                                    (void)ops->vrelease("/p2/target", &info, &ctx);
+                                }
+                            }
+                            catch (const ExceptionBase& e)
+                            {
+                                if (!is_expected_race_errno(e.error_number()))
+                                    record_error(absl::StrCat("file_churner vcreate: ", e.what()));
+                            }
+                            (void)ops->vunlink("/p2/target", &ctx);
+                        }
+                    }
+                });
+
+            int moved_count = 0;
+            for (int i = 0; i < kIterations; ++i)
+            {
+                std::string src = absl::StrCat("/p1/src_", i);
+                std::string child = src + "/child.txt";
+                REQUIRE(ops->vmkdir(src.c_str(), 0755, &ctx) == 0);
+                create_and_write_file(*ops, child.c_str(), "data", ctx);
+
+                int rc = ops->vrename(src.c_str(), "/p2/target", &ctx);
+                if (rc == 0)
+                {
+                    ++moved_count;
+                    fuse_stat st{};
+                    CHECK(ops->vgetattr(src.c_str(), &st, &ctx) == -ENOENT);
+                }
+                else
+                {
+                    CHECK((rc == -ENOTEMPTY || rc == -ENOTDIR));
+                    fuse_stat st{};
+                    CHECK(ops->vgetattr(src.c_str(), &st, &ctx) == 0);
+                    CHECK(read_entire_file(*ops, child.c_str(), 4, ctx) == "data");
+                    REQUIRE(ops->vunlink(child.c_str(), &ctx) == 0);
+                    REQUIRE(ops->vrmdir(src.c_str(), &ctx) == 0);
+                }
+            }
+
+            done.store(true, std::memory_order_relaxed);
+            dir_churner.join();
+            drainer_and_file_churner.join();
+
+            INFO("First background error: " << first_error);
+            CHECK(first_error.empty());
+            CHECK(moved_count >= 0);
+
+            // Clean up any leftover target/drained state and verify tree integrity (/p1 and /p2
+            // both become cleanly removable with zero orphaned entries)
+            for (const char* p : {"/p2/target", "/p2/drained"})
+            {
+                fuse_stat st{};
+                if (ops->vgetattr(p, &st, &ctx) == 0)
+                {
+                    if ((st.st_mode & S_IFMT) == S_IFDIR)
+                    {
+                        (void)ops->vunlink(absl::StrCat(p, "/child.txt").c_str(), &ctx);
+                        (void)ops->vunlink(absl::StrCat(p, "/blocker").c_str(), &ctx);
+                        CHECK(ops->vrmdir(p, &ctx) == 0);
+                    }
+                    else
+                    {
+                        CHECK(ops->vunlink(p, &ctx) == 0);
+                    }
+                }
+            }
+            CHECK(ops->vrmdir("/p1", &ctx) == 0);
+            CHECK(ops->vrmdir("/p2", &ctx) == 0);
+        }
     }
 
     TEST_CASE("Full format vgetpath canonicalizes case-insensitive paths and checks buffer bounds")

@@ -15,6 +15,8 @@
 #include <cryptopp/osrng.h>
 #include <cryptopp/rng.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -645,5 +647,35 @@ public:
         }
     }
     ~DoubleFileLockGuard() ABSL_UNLOCK_FUNCTION() {}
+};
+
+class ABSL_SCOPED_LOCKABLE TripleFileLockGuard
+{
+private:
+    std::array<std::unique_lock<FileBase>, 3> m_locks;
+
+public:
+    explicit TripleFileLockGuard(FileBase& f1, FileBase& f2, FileBase& f3)
+        ABSL_EXCLUSIVE_LOCK_FUNCTION(f1) ABSL_EXCLUSIVE_LOCK_FUNCTION(f1.cast_as<RegularFile>())
+            ABSL_EXCLUSIVE_LOCK_FUNCTION(f1.cast_as<Directory>())
+                ABSL_EXCLUSIVE_LOCK_FUNCTION(f1.cast_as<Symlink>()) ABSL_EXCLUSIVE_LOCK_FUNCTION(f2)
+                    ABSL_EXCLUSIVE_LOCK_FUNCTION(f2.cast_as<RegularFile>())
+                        ABSL_EXCLUSIVE_LOCK_FUNCTION(f2.cast_as<Directory>())
+                            ABSL_EXCLUSIVE_LOCK_FUNCTION(f2.cast_as<Symlink>())
+                                ABSL_EXCLUSIVE_LOCK_FUNCTION(f3)
+                                    ABSL_EXCLUSIVE_LOCK_FUNCTION(f3.cast_as<RegularFile>())
+                                        ABSL_EXCLUSIVE_LOCK_FUNCTION(f3.cast_as<Directory>())
+                                            ABSL_EXCLUSIVE_LOCK_FUNCTION(f3.cast_as<Symlink>())
+    {
+        std::array<FileBase*, 3> ptrs{&f1, &f2, &f3};
+        std::sort(ptrs.begin(), ptrs.end(), std::less<FileBase*>{});
+        auto end = std::unique(ptrs.begin(), ptrs.end());
+        size_t i = 0;
+        for (auto it = ptrs.begin(); it != end; ++it, ++i)
+        {
+            m_locks[i] = std::unique_lock<FileBase>{**it};
+        }
+    }
+    ~TripleFileLockGuard() ABSL_UNLOCK_FUNCTION() {}
 };
 }    // namespace securefs
