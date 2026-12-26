@@ -142,6 +142,7 @@ public:
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
         = 0;
     virtual void rewind() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual void fsync() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
 };
 
 class ABSL_LOCKABLE File final : public Base
@@ -435,6 +436,10 @@ public:
     vrename(const char* from, const char* to, RenameFlags flags, const fuse_context* ctx) override;
     int
     vfsync(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx) override;
+    int vfsyncdir(const char* path,
+                  int datasync,
+                  fuse_file_info* info,
+                  const fuse_context* ctx) override;
     int vtruncate(const char* path,
                   fuse_off_t len,
                   fuse_file_info* info,

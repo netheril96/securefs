@@ -15,6 +15,12 @@
 #include <sys/ioctl.h>
 #endif
 
+#if defined(__linux__)
+#include <linux/fs.h>
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
+
 namespace securefs
 {
 int FuseHighLevelOpsBase::static_statfs(const char* path, fuse_statvfs* buf)
@@ -317,22 +323,75 @@ int FuseHighLevelOpsBase::static_readlink(const char* path, char* buf, size_t si
          {"size", {size}}});
 }
 #ifndef _WIN32
+std::optional<RenameFlags>
+FuseHighLevelOpsBase::translate_os_rename_flags(unsigned int flags) noexcept
+{
+    if (flags == 0)
+    {
+        return RenameFlags::kNone;
+    }
+#if defined(__linux__) && defined(RENAME_NOREPLACE) && defined(RENAME_EXCHANGE)
+    // RENAME_WHITEOUT is deliberately declined: overlayfs whiteout character devices (0,0) are
+    // unsupported because securefs does not support special device nodes. Combined flags such as
+    // RENAME_NOREPLACE | RENAME_EXCHANGE are mutually exclusive and also rejected with -EINVAL.
+    if (flags == RENAME_NOREPLACE)
+    {
+        return RenameFlags::kNoReplace;
+    }
+    if (flags == RENAME_EXCHANGE)
+    {
+        return RenameFlags::kExchange;
+    }
+    return std::nullopt;
+#elif defined(__APPLE__) && defined(RENAME_EXCL) && defined(RENAME_SWAP)
+    // RENAME_SECLUDE is deliberately declined: securefs has no APFS/HFS+ unlinked-entry seclusion
+    // semantics. Combined flags (RENAME_EXCL | RENAME_SWAP) are also rejected with -EINVAL.
+    if (flags == RENAME_EXCL)
+    {
+        return RenameFlags::kNoReplace;
+    }
+    if (flags == RENAME_SWAP)
+    {
+        return RenameFlags::kExchange;
+    }
+    return std::nullopt;
+#else
+    return std::nullopt;
+#endif
+}
+
+int FuseHighLevelOpsBase::dispatch_rename(FuseHighLevelOpsBase* op,
+                                          const fuse_context* ctx,
+                                          const char* from,
+                                          const char* to,
+                                          unsigned int flags)
+{
+    auto translated = translate_os_rename_flags(flags);
+    if (!translated.has_value())
+    {
+        return -EINVAL;
+    }
+    return op->vrename(from, to, *translated, ctx);
+}
+
 int FuseHighLevelOpsBase::static_rename(const char* from, const char* to, unsigned int flags)
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    auto translated = translate_os_rename_flags(flags);
+    if (!translated.has_value())
+    {
+        return trace::FuseTracer::traced_call(
+            []() { return -EINVAL; },
+            "rename",
+            __LINE__,
+            {{"from", {from}}, {"to", {to}}, {"raw_flags", {flags}}});
+    }
     return trace::FuseTracer::traced_call(
-        [=]()
-        {
-            if (flags != 0)
-            {
-                return -EINVAL;
-            }
-            return op->vrename(from, to, RenameFlags::kNone, ctx);
-        },
+        [=]() { return op->vrename(from, to, *translated, ctx); },
         "rename",
         __LINE__,
-        {{"from", {from}}, {"to", {to}}, {"flags", {flags}}});
+        {{"from", {from}}, {"to", {to}}, {"flags", {*translated}}});
 }
 #else
 int FuseHighLevelOpsBase::static_rename(const char* from, const char* to)
@@ -353,6 +412,16 @@ int FuseHighLevelOpsBase::static_fsync(const char* path, int datasync, fuse_file
     return trace::FuseTracer::traced_call(
         [=]() { return op->vfsync(path, datasync, info, ctx); },
         "fsync",
+        __LINE__,
+        {{"path", {path}}, {"datasync", {datasync}}, {"info", {info}}});
+}
+int FuseHighLevelOpsBase::static_fsyncdir(const char* path, int datasync, fuse_file_info* info)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call(
+        [=]() { return op->vfsyncdir(path, datasync, info, ctx); },
+        "fsyncdir",
         __LINE__,
         {{"path", {path}}, {"datasync", {datasync}}, {"info", {info}}});
 }
@@ -614,6 +683,14 @@ void FuseHighLevelOpsBase::configure_init(FuseHighLevelOpsBase* op,
 #ifdef FUSE_CAP_PARALLEL_DIROPS
     enable_if_capable(conn, FUSE_CAP_PARALLEL_DIROPS, enable_cap);
 #endif
+#ifdef __APPLE__
+#ifdef FUSE_CAP_RENAME_EXCL
+    enable_if_capable(conn, FUSE_CAP_RENAME_EXCL, enable_cap);
+#endif
+#ifdef FUSE_CAP_RENAME_SWAP
+    enable_if_capable(conn, FUSE_CAP_RENAME_SWAP, enable_cap);
+#endif
+#endif
 #ifdef FUSE_CAP_READDIRPLUS
     if (!op->supports_readdir_plus())
     {
@@ -788,6 +865,7 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
 #endif
     opt.rename = op->has_rename() ? &FuseHighLevelOpsBase::static_rename : nullptr;
     opt.fsync = op->has_fsync() ? &FuseHighLevelOpsBase::static_fsync : nullptr;
+    opt.fsyncdir = op->has_fsyncdir() ? &FuseHighLevelOpsBase::static_fsyncdir : nullptr;
     opt.utimens = op->has_utimens() ? &FuseHighLevelOpsBase::static_utimens : nullptr;
     opt.listxattr = op->has_listxattr() ? &FuseHighLevelOpsBase::static_listxattr : nullptr;
     opt.getxattr = op->has_getxattr()
@@ -1008,6 +1086,15 @@ int DelegateFuseHighLevelOps::vfsync(const char* path,
                                      const fuse_context* ctx)
 {
     return delegate_->vfsync(path, datasync, info, ctx);
+}
+
+bool DelegateFuseHighLevelOps::has_fsyncdir() const { return delegate_->has_fsyncdir(); }
+int DelegateFuseHighLevelOps::vfsyncdir(const char* path,
+                                        int datasync,
+                                        fuse_file_info* info,
+                                        const fuse_context* ctx)
+{
+    return delegate_->vfsyncdir(path, datasync, info, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_truncate() const { return delegate_->has_truncate(); }

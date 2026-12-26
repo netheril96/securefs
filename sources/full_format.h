@@ -147,6 +147,10 @@ public:
     vrename(const char* from, const char* to, RenameFlags flags, const fuse_context* ctx) override;
     int
     vfsync(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx) override;
+    int vfsyncdir(const char* path,
+                  int datasync,
+                  fuse_file_info* info,
+                  const fuse_context* ctx) override;
     int vtruncate(const char* path,
                   fuse_off_t len,
                   fuse_file_info* info,
@@ -191,6 +195,10 @@ private:
     bool case_insensitive_;
     bool enable_xattr_;
     bool use_ino_;
+    // Serializes cross-directory renames so ancestor-cycle checks and directory-tree updates
+    // remain atomic. Strict lock order: cross_dir_rename_mu_ -> FileTable shard mutexes ->
+    // FileBase::m_lock.
+    absl::Mutex cross_dir_rename_mu_;
 
 private:
     struct OpenBaseResult
@@ -202,13 +210,16 @@ private:
     std::optional<FilePtrHolder> generic_open(id_type parent_id,
                                               FilePtrHolder holder,
                                               absl::Span<const std::string_view> path,
-                                              int recursion_depth = 0);
+                                              int recursion_depth = 0,
+                                              std::vector<id_type>* visited_ancestors = nullptr);
     std::optional<FilePtrHolder> resolve_symlink(id_type parent_id,
                                                  FilePtrHolder parent,
                                                  std::string_view target,
-                                                 int recursion_depth = 0);
+                                                 int recursion_depth = 0,
+                                                 std::vector<id_type>* visited_ancestors = nullptr);
 
-    OpenBaseResult open_base(absl::string_view path);
+    OpenBaseResult open_base(absl::string_view path,
+                             std::vector<id_type>* visited_ancestors = nullptr);
     FilePtrHolder create(absl::string_view path, unsigned mode, int type, int uid, int gid);
     std::optional<FilePtrHolder> open_all(absl::string_view path,
                                           bool resolve_last_symlink = false);

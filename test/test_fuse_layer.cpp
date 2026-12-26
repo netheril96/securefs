@@ -22,6 +22,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <linux/fs.h>
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
+
 namespace securefs
 {
 namespace
@@ -76,6 +82,7 @@ namespace
         bool readlink_enabled = true;
         bool rename_enabled = true;
         bool fsync_enabled = true;
+        bool fsyncdir_enabled = true;
         bool truncate_enabled = true;
         bool utimens_enabled = true;
         bool listxattr_enabled = true;
@@ -274,6 +281,13 @@ namespace
             return 123;
         }
 
+        bool has_fsyncdir() const override { return fsyncdir_enabled; }
+        int vfsyncdir(const char*, int, fuse_file_info*, const fuse_context*) override
+        {
+            calls.emplace_back("vfsyncdir");
+            return 131;
+        }
+
         bool has_truncate() const override { return truncate_enabled; }
         int vtruncate(const char*, fuse_off_t, fuse_file_info* info, const fuse_context*) override
         {
@@ -438,6 +452,7 @@ namespace
             REQUIRE(hooked.vrename("/a", "/b", RenameFlags::kExchange, nullptr) == 122);
             REQUIRE(fake->last_rename_flags == RenameFlags::kExchange);
             REQUIRE(hooked.vfsync("/a", 1, &fi, nullptr) == 123);
+            REQUIRE(hooked.vfsyncdir("/d", 0, &fi, nullptr) == 131);
             REQUIRE(hooked.vtruncate("/a", 0, nullptr, nullptr) == 124);
             REQUIRE(fake->last_truncate_info == nullptr);
             REQUIRE(hooked.vutimens("/a", ts, &fi, nullptr) == 125);
@@ -449,8 +464,8 @@ namespace
             REQUIRE(hooked.vgetpath("/a", buf, sizeof(buf), &fi, nullptr) == 130);
             REQUIRE(hooked.vioctl("/a", 0, nullptr, &fi, 0, nullptr, nullptr) == -ENOSYS);
 
-            REQUIRE(hook->count() == 31);
-            REQUIRE(fake->calls.size() == 32);
+            REQUIRE(hook->count() == 32);
+            REQUIRE(fake->calls.size() == 33);
         }
     }
 
@@ -699,6 +714,12 @@ namespace
 #if !defined(_WIN32) && defined(FUSE_CAP_PARALLEL_DIROPS)
             all_caps |= FUSE_CAP_PARALLEL_DIROPS;
 #endif
+#if defined(__APPLE__) && defined(FUSE_CAP_RENAME_EXCL)
+            all_caps |= FUSE_CAP_RENAME_EXCL;
+#endif
+#if defined(__APPLE__) && defined(FUSE_CAP_RENAME_SWAP)
+            all_caps |= FUSE_CAP_RENAME_SWAP;
+#endif
 #ifdef FUSE_CAP_WRITEBACK_CACHE
             all_caps |= FUSE_CAP_WRITEBACK_CACHE;
 #endif
@@ -753,6 +774,12 @@ namespace
 #endif
 #if !defined(_WIN32) && defined(FUSE_CAP_PARALLEL_DIROPS)
             REQUIRE((enabled & FUSE_CAP_PARALLEL_DIROPS) != 0);
+#endif
+#if defined(__APPLE__) && defined(FUSE_CAP_RENAME_EXCL)
+            REQUIRE((enabled & FUSE_CAP_RENAME_EXCL) != 0);
+#endif
+#if defined(__APPLE__) && defined(FUSE_CAP_RENAME_SWAP)
+            REQUIRE((enabled & FUSE_CAP_RENAME_SWAP) != 0);
 #endif
 #ifdef FUSE_CAP_WRITEBACK_CACHE
             REQUIRE((enabled & FUSE_CAP_WRITEBACK_CACHE) == 0);
@@ -864,6 +891,7 @@ namespace
 #endif
             REQUIRE(ops_on.rename != nullptr);
             REQUIRE(ops_on.fsync != nullptr);
+            REQUIRE(ops_on.fsyncdir != nullptr);
             REQUIRE(ops_on.utimens != nullptr);
             REQUIRE(ops_on.listxattr != nullptr);
             REQUIRE(ops_on.getxattr != nullptr);
@@ -894,6 +922,7 @@ namespace
             disabled.link_enabled = false;
             disabled.rename_enabled = false;
             disabled.fsync_enabled = false;
+            disabled.fsyncdir_enabled = false;
             disabled.utimens_enabled = false;
             disabled.listxattr_enabled = false;
             disabled.getxattr_enabled = false;
@@ -934,6 +963,7 @@ namespace
 #endif
             REQUIRE(ops_off.rename == nullptr);
             REQUIRE(ops_off.fsync == nullptr);
+            REQUIRE(ops_off.fsyncdir == nullptr);
             REQUIRE(ops_off.utimens == nullptr);
             REQUIRE(ops_off.listxattr == nullptr);
             REQUIRE(ops_off.getxattr == nullptr);
@@ -941,6 +971,76 @@ namespace
             REQUIRE(ops_off.removexattr == nullptr);
             REQUIRE(ops_off.ioctl == nullptr);
         }
+
+#ifndef _WIN32
+        SUBCASE("translate_os_rename_flags and dispatch_rename translate valid flags and reject "
+                "invalid/combined flags")
+        {
+            FakeFuseHighLevelOps fake;
+            REQUIRE(FuseHighLevelOpsBase::translate_os_rename_flags(0) == RenameFlags::kNone);
+            REQUIRE(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", 0) == 122);
+            REQUIRE(fake.last_rename_flags == RenameFlags::kNone);
+            REQUIRE(fake.calls.size() == 1);
+
+#if defined(__linux__) && defined(RENAME_NOREPLACE) && defined(RENAME_EXCHANGE)
+            REQUIRE(FuseHighLevelOpsBase::translate_os_rename_flags(RENAME_NOREPLACE)
+                    == RenameFlags::kNoReplace);
+            REQUIRE(FuseHighLevelOpsBase::translate_os_rename_flags(RENAME_EXCHANGE)
+                    == RenameFlags::kExchange);
+            REQUIRE(
+                FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", RENAME_NOREPLACE)
+                == 122);
+            REQUIRE(fake.last_rename_flags == RenameFlags::kNoReplace);
+            REQUIRE(
+                FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", RENAME_EXCHANGE)
+                == 122);
+            REQUIRE(fake.last_rename_flags == RenameFlags::kExchange);
+            const size_t calls_before_invalid = fake.calls.size();
+
+            // Combined and declined flags must return -EINVAL without invoking vrename
+            CHECK_FALSE(
+                FuseHighLevelOpsBase::translate_os_rename_flags(RENAME_NOREPLACE | RENAME_EXCHANGE)
+                    .has_value());
+            CHECK(FuseHighLevelOpsBase::dispatch_rename(
+                      &fake, nullptr, "/a", "/b", RENAME_NOREPLACE | RENAME_EXCHANGE)
+                  == -EINVAL);
+#ifdef RENAME_WHITEOUT
+            CHECK_FALSE(
+                FuseHighLevelOpsBase::translate_os_rename_flags(RENAME_WHITEOUT).has_value());
+            CHECK(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", RENAME_WHITEOUT)
+                  == -EINVAL);
+#endif
+            CHECK(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", 0x100u)
+                  == -EINVAL);
+            CHECK(fake.calls.size() == calls_before_invalid);
+#elif defined(__APPLE__) && defined(RENAME_EXCL) && defined(RENAME_SWAP)
+            REQUIRE(FuseHighLevelOpsBase::translate_os_rename_flags(RENAME_EXCL)
+                    == RenameFlags::kNoReplace);
+            REQUIRE(FuseHighLevelOpsBase::translate_os_rename_flags(RENAME_SWAP)
+                    == RenameFlags::kExchange);
+            REQUIRE(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", RENAME_EXCL)
+                    == 122);
+            REQUIRE(fake.last_rename_flags == RenameFlags::kNoReplace);
+            REQUIRE(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", RENAME_SWAP)
+                    == 122);
+            REQUIRE(fake.last_rename_flags == RenameFlags::kExchange);
+            const size_t calls_before_invalid = fake.calls.size();
+            CHECK(FuseHighLevelOpsBase::dispatch_rename(
+                      &fake, nullptr, "/a", "/b", RENAME_EXCL | RENAME_SWAP)
+                  == -EINVAL);
+#ifdef RENAME_SECLUDE
+            CHECK(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", RENAME_SECLUDE)
+                  == -EINVAL);
+#endif
+            CHECK(fake.calls.size() == calls_before_invalid);
+#else
+            const size_t calls_before_invalid = fake.calls.size();
+            CHECK_FALSE(FuseHighLevelOpsBase::translate_os_rename_flags(1u).has_value());
+            CHECK(FuseHighLevelOpsBase::dispatch_rename(&fake, nullptr, "/a", "/b", 1u) == -EINVAL);
+            CHECK(fake.calls.size() == calls_before_invalid);
+#endif
+        }
+#endif
 
         SUBCASE("dispatch_getxattr swallows ENOATTR/ENODATA, maps errors, and redacts sensitive "
                 "values")

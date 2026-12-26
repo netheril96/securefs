@@ -1119,6 +1119,27 @@ void OSService::rename(const std::string& a, const std::string& b) const
         THROW_WINDOWS_EXCEPTION_WITH_TWO_PATHS(GetLastError(), L"MoveFileExW", wa, wb);
 }
 
+bool OSService::supports_rename_noreplace() noexcept { return true; }
+
+void OSService::rename_noreplace(const std::string& a, const std::string& b) const
+{
+    auto wa = norm_path(a);
+    auto wb = norm_path(b);
+    if (wa == wb)
+    {
+        fuse_stat st{};
+        throwVFSException(stat(a, &st) ? EEXIST : ENOENT);
+    }
+    if (!MoveFileExW(wa.c_str(), wb.c_str(), 0))
+        THROW_WINDOWS_EXCEPTION_WITH_TWO_PATHS(GetLastError(), L"MoveFileExW", wa, wb);
+}
+
+void OSService::rename_exchange(const std::string&, const std::string&) const
+{
+    // Windows has no atomic file/directory exchange primitive; never emulate non-atomically.
+    throwVFSException(EINVAL);
+}
+
 int64_t OSService::raise_fd_limit() noexcept
 {
     // The handle limit on Windows is high enough that no adjustments are necessary

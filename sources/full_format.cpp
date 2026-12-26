@@ -10,10 +10,12 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_split.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #if __has_include(<sys/xattr.h>)
 #include <sys/xattr.h>
@@ -391,15 +393,168 @@ int FuseHighLevelOps::vrename(const char* from,
                               RenameFlags flags,
                               const fuse_context* ctx)
 {
-    if (flags != RenameFlags::kNone)
+    if (flags != RenameFlags::kNone && flags != RenameFlags::kNoReplace
+        && flags != RenameFlags::kExchange)
     {
         return -EINVAL;
     }
-    auto [base_from, last_from] = open_base(from);
-    auto [base_to, last_to] = open_base(to);
+
+    auto parent_dir_prefix = [](std::string_view path) noexcept -> std::string_view
+    {
+        while (path.size() > 1 && path.back() == '/')
+        {
+            path.remove_suffix(1);
+        }
+        const size_t slash = path.rfind('/');
+        if (slash == std::string_view::npos)
+        {
+            return {};
+        }
+        return path.substr(0, slash);
+    };
+
+    // Serialize cross-directory renames before opening parent directories (strict lock order:
+    // cross_dir_rename_mu_ -> FileTable shard mutexes -> FileBase::m_lock) so concurrent opposite
+    // directory moves (e.g. "/a" -> "/b/x" vs "/b" -> "/a/y") cannot race ancestor checks and
+    // create a disconnected directory cycle. Same-directory renames bypass this mutex.
+    std::optional<absl::MutexLock> cross_dir_lock;
+    if (parent_dir_prefix(from) != parent_dir_prefix(to))
+    {
+        cross_dir_lock.emplace(cross_dir_rename_mu_);
+    }
+
+    std::vector<id_type> ancestors_from;
+    std::vector<id_type> ancestors_to;
+    auto [base_from, last_from] = open_base(from, &ancestors_from);
+    auto [base_to, last_to] = open_base(to, &ancestors_to);
+    if (!cross_dir_lock.has_value() && base_from.get() != base_to.get())
+    {
+        // Parent prefixes matched textually (e.g. via symlinks or ".."), yet resolved to distinct
+        // directories. Release handles before acquiring cross_dir_rename_mu_ to preserve lock
+        // order, then re-open with fresh ancestor chains.
+        base_from.reset();
+        base_to.reset();
+        cross_dir_lock.emplace(cross_dir_rename_mu_);
+        auto res_from = open_base(from, &ancestors_from);
+        auto res_to = open_base(to, &ancestors_to);
+        base_from = std::move(res_from.file);
+        last_from = res_from.last_component;
+        base_to = std::move(res_to.file);
+        last_to = res_to.last_component;
+    }
     if (last_from.empty() || last_to.empty())
     {
         return -EBUSY;
+    }
+    if (last_from.size() > Directory::MAX_FILENAME_LENGTH
+        || last_to.size() > Directory::MAX_FILENAME_LENGTH)
+    {
+        return -ENAMETOOLONG;
+    }
+
+    auto contains_id = [](const std::vector<id_type>& ids, const id_type& needle)
+    { return std::find(ids.begin(), ids.end(), needle) != ids.end(); };
+
+    auto update_dir_parent_id = [this](const id_type& dir_id, const id_type& new_parent_id)
+    {
+        try
+        {
+            auto dir = ft_->open_as(dir_id, Directory::class_type());
+            dir->set_parent_id(new_parent_id);
+        }
+        catch (const ExceptionBase& e)
+        {
+            if (e.error_number() != ENOENT)
+            {
+                throw;
+            }
+        }
+    };
+
+    if (flags == RenameFlags::kNoReplace)
+    {
+        id_type from_id, to_id;
+        int from_type, to_type;
+        {
+            DoubleFileLockGuard lg(*base_from, *base_to);
+            auto from_stored
+                = base_from->cast_as<Directory>()->get_entry(last_from, from_id, from_type);
+            if (!from_stored.has_value())
+            {
+                return -ENOENT;
+            }
+            if (base_to->cast_as<Directory>()->get_entry(last_to, to_id, to_type).has_value())
+            {
+                return -EEXIST;
+            }
+            if (base_from.get() != base_to.get() && from_type == Directory::class_type()
+                && contains_id(ancestors_to, from_id))
+            {
+                return -EINVAL;
+            }
+            base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
+            base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
+        }
+        if (base_from.get() != base_to.get() && from_type == Directory::class_type())
+        {
+            update_dir_parent_id(from_id, base_to->get_id());
+        }
+        return 0;
+    }
+
+    if (flags == RenameFlags::kExchange)
+    {
+        id_type from_id, to_id;
+        int from_type, to_type;
+        {
+            DoubleFileLockGuard lg(*base_from, *base_to);
+            auto from_stored
+                = base_from->cast_as<Directory>()->get_entry(last_from, from_id, from_type);
+            if (!from_stored.has_value())
+            {
+                return -ENOENT;
+            }
+            std::string from_name(*from_stored);
+            auto to_stored = base_to->cast_as<Directory>()->get_entry(last_to, to_id, to_type);
+            if (!to_stored.has_value())
+            {
+                return -ENOENT;
+            }
+            std::string to_name(*to_stored);
+            if (from_id == to_id)
+            {
+                // Same entry (including case-insensitive "/Foo" <-> "/foo") or two hardlinks to
+                // the same inode: atomic no-op preserving both entries intact.
+                return 0;
+            }
+            if (base_from.get() != base_to.get())
+            {
+                if (from_type == Directory::class_type() && contains_id(ancestors_to, from_id))
+                {
+                    return -EINVAL;
+                }
+                if (to_type == Directory::class_type() && contains_id(ancestors_from, to_id))
+                {
+                    return -EINVAL;
+                }
+            }
+            base_from->cast_as<Directory>()->remove_entry(from_name, from_id, from_type);
+            base_to->cast_as<Directory>()->remove_entry(to_name, to_id, to_type);
+            base_from->cast_as<Directory>()->add_entry(from_name, to_id, to_type);
+            base_to->cast_as<Directory>()->add_entry(to_name, from_id, from_type);
+        }
+        if (base_from.get() != base_to.get())
+        {
+            if (from_type == Directory::class_type())
+            {
+                update_dir_parent_id(from_id, base_to->get_id());
+            }
+            if (to_type == Directory::class_type())
+            {
+                update_dir_parent_id(to_id, base_from->get_id());
+            }
+        }
+        return 0;
     }
 
     for (;;)
@@ -407,6 +562,7 @@ int FuseHighLevelOps::vrename(const char* from,
         id_type from_id, to_id;
         int from_type, to_type;
         bool need_open_target_dir = false;
+        bool moved_without_overwrite = false;
 
         {
             DoubleFileLockGuard lg(*base_from, *base_to);
@@ -425,11 +581,16 @@ int FuseHighLevelOps::vrename(const char* from,
             auto to_stored = base_to->cast_as<Directory>()->get_entry(last_to, to_id, to_type);
             if (!to_stored.has_value())
             {
+                if (base_from.get() != base_to.get() && from_type == Directory::class_type()
+                    && contains_id(ancestors_to, from_id))
+                {
+                    return -EINVAL;
+                }
                 base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
                 base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
-                return 0;
+                moved_without_overwrite = true;
             }
-            if (from_id == to_id)
+            else if (from_id == to_id)
             {
                 if (base_from.get() == base_to.get() && *to_stored == from_name)
                 {
@@ -446,15 +607,20 @@ int FuseHighLevelOps::vrename(const char* from,
                 // Two distinct hardlinks referring to the same file: POSIX rename(2) no-op.
                 return 0;
             }
-            if (from_type == Directory::class_type() && to_type != Directory::class_type())
+            else if (from_type == Directory::class_type() && to_type != Directory::class_type())
             {
                 return -ENOTDIR;
             }
-            if (from_type != Directory::class_type() && to_type == Directory::class_type())
+            else if (from_type != Directory::class_type() && to_type == Directory::class_type())
             {
                 return -EISDIR;
             }
-            if (to_type != Directory::class_type())
+            else if (base_from.get() != base_to.get() && from_type == Directory::class_type()
+                     && contains_id(ancestors_to, from_id))
+            {
+                return -EINVAL;
+            }
+            else if (to_type != Directory::class_type())
             {
                 base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
                 base_to->cast_as<Directory>()->remove_entry(last_to, to_id, to_type);
@@ -464,6 +630,15 @@ int FuseHighLevelOps::vrename(const char* from,
             {
                 need_open_target_dir = true;
             }
+        }
+
+        if (moved_without_overwrite)
+        {
+            if (base_from.get() != base_to.get() && from_type == Directory::class_type())
+            {
+                update_dir_parent_id(from_id, base_to->get_id());
+            }
+            return 0;
         }
 
         if (!need_open_target_dir)
@@ -499,29 +674,35 @@ int FuseHighLevelOps::vrename(const char* from,
             throw;
         }
 
-        TripleFileLockGuard lg(*base_from, *base_to, *to_holder);
-        id_type from_id2, to_id2;
-        int from_type2, to_type2;
-        auto from_stored2
-            = base_from->cast_as<Directory>()->get_entry(last_from, from_id2, from_type2);
-        if (!from_stored2.has_value())
         {
-            return -ENOENT;
+            TripleFileLockGuard lg(*base_from, *base_to, *to_holder);
+            id_type from_id2, to_id2;
+            int from_type2, to_type2;
+            auto from_stored2
+                = base_from->cast_as<Directory>()->get_entry(last_from, from_id2, from_type2);
+            if (!from_stored2.has_value())
+            {
+                return -ENOENT;
+            }
+            auto to_stored2 = base_to->cast_as<Directory>()->get_entry(last_to, to_id2, to_type2);
+            if (!to_stored2.has_value() || to_id2 != to_id || to_type2 != to_type
+                || from_id2 != from_id || from_type2 != from_type)
+            {
+                continue;
+            }
+            if (!to_holder->cast_as<Directory>()->empty())
+            {
+                return -ENOTEMPTY;
+            }
+            base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
+            base_to->cast_as<Directory>()->remove_entry(last_to, to_id, to_type);
+            base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
+            to_holder->unlink();
         }
-        auto to_stored2 = base_to->cast_as<Directory>()->get_entry(last_to, to_id2, to_type2);
-        if (!to_stored2.has_value() || to_id2 != to_id || to_type2 != to_type || from_id2 != from_id
-            || from_type2 != from_type)
+        if (base_from.get() != base_to.get() && from_type == Directory::class_type())
         {
-            continue;
+            update_dir_parent_id(from_id, base_to->get_id());
         }
-        if (!to_holder->cast_as<Directory>()->empty())
-        {
-            return -ENOTEMPTY;
-        }
-        base_from->cast_as<Directory>()->remove_entry(last_from, from_id, from_type);
-        base_to->cast_as<Directory>()->remove_entry(last_to, to_id, to_type);
-        base_to->cast_as<Directory>()->add_entry(last_to, from_id, from_type);
-        to_holder->unlink();
         return 0;
     }
 };
@@ -532,6 +713,24 @@ int FuseHighLevelOps::vfsync(const char* path,
 {
     auto fp = get_file(info);
     FileLockGuard lg(*fp);
+    fp->fsync();
+    return 0;
+};
+int FuseHighLevelOps::vfsyncdir(const char* path,
+                                int datasync,
+                                fuse_file_info* info,
+                                const fuse_context* ctx)
+{
+    (void)path;
+    (void)datasync;
+    (void)ctx;
+    auto fp = get_file(info);
+    if (fp->type() != Directory::class_type())
+    {
+        return -ENOTDIR;
+    }
+    FileLockGuard lg(*fp);
+    fp->flush();
     fp->fsync();
     return 0;
 };
@@ -716,10 +915,12 @@ int FuseHighLevelOps::vgetpath(
 // Shared by generic_open() and open_all() to handle two absl::StrSplit(..., SkipEmpty) edge cases:
 // empty symlink targets (which would otherwise resolve to `parent` instead of ENOENT) and
 // leading-'/' absolute targets (which SkipEmpty strips and must restart from kRootId).
-std::optional<FilePtrHolder> FuseHighLevelOps::resolve_symlink(id_type parent_id,
-                                                               FilePtrHolder parent,
-                                                               std::string_view target,
-                                                               int recursion_depth)
+std::optional<FilePtrHolder>
+FuseHighLevelOps::resolve_symlink(id_type parent_id,
+                                  FilePtrHolder parent,
+                                  std::string_view target,
+                                  int recursion_depth,
+                                  std::vector<id_type>* visited_ancestors)
 {
     if (target.empty())
     {
@@ -729,17 +930,27 @@ std::optional<FilePtrHolder> FuseHighLevelOps::resolve_symlink(id_type parent_id
         = absl::StrSplit(target, '/', absl::SkipEmpty());
     if (target[0] == '/')
     {
-        return generic_open(
-            kRootId, ft_->open_as(kRootId, Directory::class_type()), new_splits, recursion_depth);
+        if (visited_ancestors != nullptr)
+        {
+            visited_ancestors->clear();
+            visited_ancestors->push_back(kRootId);
+        }
+        return generic_open(kRootId,
+                            ft_->open_as(kRootId, Directory::class_type()),
+                            new_splits,
+                            recursion_depth,
+                            visited_ancestors);
     }
-    return generic_open(parent_id, std::move(parent), new_splits, recursion_depth);
+    return generic_open(
+        parent_id, std::move(parent), new_splits, recursion_depth, visited_ancestors);
 }
 
 std::optional<FilePtrHolder>
 FuseHighLevelOps::generic_open(id_type parent_id,
                                FilePtrHolder parent,
                                absl::Span<const std::string_view> splits,
-                               int recursion_depth)
+                               int recursion_depth,
+                               std::vector<id_type>* visited_ancestors)
 {
     if (recursion_depth >= 16)
     {
@@ -755,6 +966,10 @@ FuseHighLevelOps::generic_open(id_type parent_id,
         {
             parent_id = parent->get_parent_id();
             parent = ft_->open_as(parent_id, Directory::class_type());
+            if (visited_ancestors != nullptr && visited_ancestors->size() > 1)
+            {
+                visited_ancestors->pop_back();
+            }
             continue;
         }
         id_type id;
@@ -776,13 +991,17 @@ FuseHighLevelOps::generic_open(id_type parent_id,
                 FileLockGuard lg(*child);
                 target = child->cast_as<Symlink>()->get();
             }
-            auto resolved
-                = resolve_symlink(parent_id, std::move(parent), target, recursion_depth + 1);
+            auto resolved = resolve_symlink(
+                parent_id, std::move(parent), target, recursion_depth + 1, visited_ancestors);
             if (!resolved)
             {
                 return {};
             }
             child = std::move(*resolved);
+        }
+        else if (visited_ancestors != nullptr)
+        {
+            visited_ancestors->push_back(child->get_id());
         }
         parent_id = child->get_id();
         parent = std::move(child);
@@ -790,8 +1009,14 @@ FuseHighLevelOps::generic_open(id_type parent_id,
     return parent;
 }
 
-FuseHighLevelOps::OpenBaseResult FuseHighLevelOps::open_base(absl::string_view path)
+FuseHighLevelOps::OpenBaseResult
+FuseHighLevelOps::open_base(absl::string_view path, std::vector<id_type>* visited_ancestors)
 {
+    if (visited_ancestors != nullptr)
+    {
+        visited_ancestors->clear();
+        visited_ancestors->push_back(kRootId);
+    }
     absl::InlinedVector<std::string_view, 7> splits = absl::StrSplit(path, '/', absl::SkipEmpty());
     auto root = ft_->open_as(kRootId, Directory::class_type());
     if (splits.empty())
@@ -802,8 +1027,11 @@ FuseHighLevelOps::OpenBaseResult FuseHighLevelOps::open_base(absl::string_view p
     {
         return {std::move(root), splits[0]};
     }
-    auto generic_open_result = generic_open(
-        kRootId, std::move(root), absl::MakeConstSpan(splits.data(), splits.size() - 1));
+    auto generic_open_result = generic_open(kRootId,
+                                            std::move(root),
+                                            absl::MakeConstSpan(splits.data(), splits.size() - 1),
+                                            0,
+                                            visited_ancestors);
     if (!generic_open_result)
     {
         throwVFSException(ENOENT);

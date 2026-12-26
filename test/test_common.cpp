@@ -804,8 +804,8 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         CHECK(ops.vchmod(nullptr, 0644, nullptr, &ctx) == -EINVAL);
         CHECK(ops.vchown(nullptr, 0, 0, nullptr, &ctx) == -EINVAL);
         CHECK(ops.vutimens(nullptr, nullptr, nullptr, &ctx) == -EINVAL);
-        CHECK(ops.vrename("/a", "/b", RenameFlags::kNoReplace, &ctx) == -EINVAL);
-        CHECK(ops.vrename("/a", "/b", RenameFlags::kExchange, &ctx) == -EINVAL);
+        CHECK(ops.vrename("/a", "/b", static_cast<RenameFlags>(3), &ctx) == -EINVAL);
+        CHECK(ops.vrename("/a", "/b", static_cast<RenameFlags>(4), &ctx) == -EINVAL);
     }
 
     // Negative cases: vunlink, vrmdir, vcreate, vmkdir, vlink

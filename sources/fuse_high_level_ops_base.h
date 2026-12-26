@@ -51,6 +51,12 @@ public:
                                fuse_config* cfg,
                                absl::FunctionRef<void(uint64_t)> enable_cap,
                                absl::FunctionRef<void(uint64_t)> disable_cap);
+    static std::optional<RenameFlags> translate_os_rename_flags(unsigned int flags) noexcept;
+    static int dispatch_rename(FuseHighLevelOpsBase* op,
+                               const fuse_context* ctx,
+                               const char* from,
+                               const char* to,
+                               unsigned int flags);
 #else
     static void configure_init(FuseHighLevelOpsBase* op,
                                fuse_conn_info* conn,
@@ -174,6 +180,11 @@ public:
     vfsync(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx)
         = 0;
 
+    virtual bool has_fsyncdir() const { return true; }
+    virtual int
+    vfsyncdir(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx)
+        = 0;
+
     virtual bool has_truncate() const { return true; }
     virtual int
     vtruncate(const char* path, fuse_off_t len, fuse_file_info* info, const fuse_context* ctx)
@@ -248,6 +259,7 @@ private:
     static int static_link(const char* src, const char* dest);
     static int static_readlink(const char* path, char* buf, size_t size);
     static int static_fsync(const char* path, int datasync, fuse_file_info* info);
+    static int static_fsyncdir(const char* path, int datasync, fuse_file_info* info);
     static int static_listxattr(const char* path, char* list, size_t size);
     static int static_getxattr(
         const char* path, const char* name, char* value, size_t size, uint32_t position);
@@ -392,6 +404,11 @@ public:
     bool has_fsync() const override;
     int
     vfsync(const char* path, int datasync, fuse_file_info* info, const fuse_context* ctx) override;
+    bool has_fsyncdir() const override;
+    int vfsyncdir(const char* path,
+                  int datasync,
+                  fuse_file_info* info,
+                  const fuse_context* ctx) override;
     bool has_truncate() const override;
     int vtruncate(const char* path,
                   fuse_off_t len,

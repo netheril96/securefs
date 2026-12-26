@@ -141,6 +141,7 @@ public:
     virtual void chmod(fuse_mode_t mode) = 0;
     virtual void chown(fuse_uid_t uid, fuse_gid_t gid) = 0;
     virtual void utimens(const fuse_timespec ts[2]) = 0;
+    virtual void fsync() {}
 };
 
 #ifdef _WIN32
@@ -209,6 +210,9 @@ public:
     void remove_directory(const std::string& path) const;
 
     void rename(const std::string& a, const std::string& b) const;
+    static bool supports_rename_noreplace() noexcept;
+    void rename_noreplace(const std::string& a, const std::string& b) const;
+    void rename_exchange(const std::string& a, const std::string& b) const;
     void lock() const;
     void ensure_directory(const std::string& path, unsigned mode) const;
     void mkdir(const std::string& path, unsigned mode) const;
