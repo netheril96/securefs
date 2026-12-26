@@ -23,6 +23,20 @@ namespace
     template <typename Sink>
     void AbslStringify(Sink& sink, Wrapped<const fuse_timespec*> value)
     {
+#ifdef UTIME_OMIT
+        if (value.value->tv_nsec == UTIME_OMIT)
+        {
+            absl::Format(&sink, "UTIME_OMIT");
+            return;
+        }
+#endif
+#ifdef UTIME_NOW
+        if (value.value->tv_nsec == UTIME_NOW)
+        {
+            absl::Format(&sink, "UTIME_NOW");
+            return;
+        }
+#endif
         auto time = absl::TimeFromTimespec(
             {value.value->tv_sec, static_cast<long>(value.value->tv_nsec)});
         absl::Format(&sink, "%s", absl::FormatTime(absl::RFC3339_full, time, absl::UTCTimeZone()));

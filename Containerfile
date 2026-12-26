@@ -6,6 +6,8 @@ RUN apk add --no-cache \
     git \
     cmake \
     ninja-build \
+    meson \
+    fuse3 \
     libtool \
     python3 \
     py3-pip \
@@ -19,26 +21,28 @@ RUN apk add --no-cache \
     pkgconf \
     bash
 
-# Build static libfuse 2.9.9 with LTO
-ARG LIBFUSE_VERSION=2.9.9
+# Ensure ninja is available in PATH before building libfuse3 with meson
+ENV PATH="/usr/lib/ninja-build/bin:$PATH"
+RUN ln -sf /usr/lib/ninja-build/bin/ninja /usr/bin/ninja
+
+# Build static libfuse 3.17.4 with LTO
+ARG LIBFUSE_VERSION=3.17.4
 RUN curl -fsSL "https://github.com/libfuse/libfuse/releases/download/fuse-${LIBFUSE_VERSION}/fuse-${LIBFUSE_VERSION}.tar.gz" -o /tmp/fuse.tar.gz && \
     tar -xzf /tmp/fuse.tar.gz -C /tmp && \
     cd "/tmp/fuse-${LIBFUSE_VERSION}" && \
-    ./configure --prefix=/usr --enable-static --disable-shared CFLAGS="-O3 -flto -fno-fat-lto-objects" && \
-    make -j"$(nproc)" && \
-    make install && \
+    meson setup build --prefix=/usr --libdir=lib --default-library=static \
+        -Dutils=false -Dexamples=false -Dtests=false \
+        -Dc_args="-O3 -flto -fno-fat-lto-objects" && \
+    ninja -C build install && \
     rm -rf /tmp/fuse*
 
 # musl / mimalloc compatibility workaround
 RUN echo | tee /usr/include/linux/prctl.h
 
-# Ensure ninja is available in PATH
-ENV PATH="/usr/lib/ninja-build/bin:$PATH"
 ENV VCPKG_FORCE_SYSTEM_BINARIES=1
 ENV VCPKG_DEFAULT_BINARY_CACHE=/root/.cache/vcpkg
 
-RUN ln -sf /usr/lib/ninja-build/bin/ninja /usr/bin/ninja && \
-    mkdir -p /root/.cache/vcpkg
+RUN mkdir -p /root/.cache/vcpkg
 
 # Install Python xattr for integration test support
 RUN pip install --break-system-packages xattr
@@ -73,7 +77,7 @@ RUN python3 /src/build.py \
 # Stage 2: runtime
 FROM alpine:3.20 AS runtime
 
-RUN apk add --no-cache fuse
+RUN apk add --no-cache fuse3
 
 COPY --from=builder /usr/local/bin/securefs /usr/local/bin/securefs
 

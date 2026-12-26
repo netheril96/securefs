@@ -132,6 +132,7 @@ namespace
             REQUIRE_FALSE(opts.unicode_normalize_nfc());
             REQUIRE_FALSE(opts.allow_sensitive_logging());
             REQUIRE(opts.max_idle_seconds() == 0);
+            REQUIRE_FALSE(opts.use_ino());
         }
 
         SUBCASE("normalization modes")
@@ -170,6 +171,7 @@ namespace
             inputs.normalization = NormalizationMode::kCasefoldNfc;
             inputs.allow_sensitive_logging = true;
             inputs.max_idle_seconds = 300;
+            inputs.use_ino = true;
 
             MountOptions opts = build_mount_options(inputs);
             REQUIRE(opts.disable_verification());
@@ -183,6 +185,7 @@ namespace
             REQUIRE_FALSE(opts.unicode_normalize_nfc());
             REQUIRE(opts.allow_sensitive_logging());
             REQUIRE(opts.max_idle_seconds() == 300);
+            REQUIRE(opts.use_ino());
         }
     }
 
@@ -204,7 +207,6 @@ namespace
 
         const std::vector<std::string> args = build_fuse_args(inputs);
         REQUIRE(args.front() == "securefs");
-        REQUIRE(contains_option_pair(args, "-o", "hard_remove"));
         REQUIRE(contains_option_pair(args, "-o", "fsname=myfs"));
         REQUIRE(contains_option_pair(args, "-o", "subtype=mysub"));
         REQUIRE(contains_option_pair(args, "-o", "entry_timeout=12"));
@@ -212,17 +214,22 @@ namespace
         REQUIRE(contains_option_pair(args, "-o", "negative_timeout=12"));
         REQUIRE(contains_arg(args, "-s"));
         REQUIRE(contains_arg(args, "-f"));
-        REQUIRE(contains_option_pair(args, "-o", "use_ino"));
         REQUIRE(contains_option_pair(args, "-o", "allow_other"));
         REQUIRE(contains_option_pair(args, "-o", "ro"));
         REQUIRE(args.back() == "/mnt/point with spaces");
 
 #ifndef _WIN32
-        REQUIRE(contains_option_pair(args, "-o", "atomic_o_trunc"));
+        // Removed FUSE 2 mount flags must not be emitted on Unix (libfuse3 rejects them).
+        REQUIRE_FALSE(contains_option_pair(args, "-o", "hard_remove"));
+        REQUIRE_FALSE(contains_option_pair(args, "-o", "atomic_o_trunc"));
+        REQUIRE_FALSE(contains_option_pair(args, "-o", "big_writes"));
+        REQUIRE_FALSE(contains_option_pair(args, "-o", "use_ino"));
 #endif
 #ifdef __APPLE__
         REQUIRE(contains_option_pair(args, "-o", "noappledouble"));
 #elif defined(_WIN32)
+        REQUIRE(contains_option_pair(args, "-o", "hard_remove"));
+        REQUIRE(contains_option_pair(args, "-o", "use_ino"));
         REQUIRE(contains_arg(args, "-ouid=-1,gid=-1,umask=0"));
         REQUIRE(contains_option_pair(args, "-o", "FileInfoTimeout=12000"));
         REQUIRE(contains_option_pair(args, "-o", "DirInfoTimeout=12000"));
@@ -239,8 +246,6 @@ namespace
         REQUIRE(contains_option_pair(net_args, "-o", "ThreadCount=4"));
         REQUIRE(contains_arg(net_args, "--VolumePrefix=\\server\\share"));
         REQUIRE_FALSE(contains_arg(net_args, "\\\\server\\share"));
-#else
-        REQUIRE(contains_option_pair(args, "-o", "big_writes"));
 #endif
 
         SUBCASE("attr_timeout rejects negative and overflow-inducing values")

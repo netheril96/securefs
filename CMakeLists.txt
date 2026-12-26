@@ -187,19 +187,27 @@ endif()
 if(UNIX)
     find_package(PkgConfig REQUIRED)
 
-    if(SECUREFS_USE_FUSET)
-        pkg_check_modules(FUSE fuse-t REQUIRED)
+    # Do NOT pass a >= 3.0 version floor: FUSE-T's fuse3.pc reports 1.2.x while
+    # implementing the libfuse3 API.
+    pkg_check_modules(FUSE fuse3 REQUIRED)
+
+    if(FUSE_VERSION VERSION_GREATER_EQUAL "3.12")
+        set(SECUREFS_FUSE_USE_VERSION 312)
     else()
-        pkg_check_modules(FUSE fuse REQUIRED)
+        set(SECUREFS_FUSE_USE_VERSION 35)
     endif()
 
     target_include_directories(securefs-static SYSTEM AFTER
                                PUBLIC ${FUSE_INCLUDE_DIRS})
     target_link_libraries(securefs-static PUBLIC ${FUSE_LDFLAGS})
     target_compile_options(securefs-static PUBLIC ${FUSE_CFLAGS})
-    target_compile_definitions(securefs-static PUBLIC -D_FILE_OFFSET_BITS=64
-                                                      -DFUSE_USE_VERSION=29)
+    target_compile_definitions(
+        securefs-static PUBLIC -D_FILE_OFFSET_BITS=64
+                               -DFUSE_USE_VERSION=${SECUREFS_FUSE_USE_VERSION})
 else()
+    # Windows remains on WinFsp's public FUSE 2.8 API (inc/fuse) because
+    # WinFsp's struct fuse3_operations omits `getpath`, which Full-format
+    # case-insensitive repositories require for canonical case resolution.
     target_compile_definitions(
         securefs-static PUBLIC -DNOMINMAX=1 -D_CRT_SECURE_NO_WARNINGS=1
                                -D__STDC__=1 -DSTRSAFE_NO_DEPRECATE=1)

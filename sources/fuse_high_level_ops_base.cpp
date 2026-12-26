@@ -1,6 +1,6 @@
 #include "fuse_high_level_ops_base.h"
 #include "exceptions.h"
-#include "fuse2_workaround.h"
+#include "fuse_loop.h"
 #include "fuse_tracer_v2.h"
 #include "is_fuse_t.h"
 #include "logger.h"
@@ -26,6 +26,17 @@ int FuseHighLevelOpsBase::static_statfs(const char* path, fuse_statvfs* buf)
                                           __LINE__,
                                           {{"path", {path}}, {"buf", {buf}}});
 }
+#ifndef _WIN32
+int FuseHighLevelOpsBase::static_getattr(const char* path, fuse_stat* st, fuse_file_info* info)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call([=]() { return op->vgetattr(path, st, info, ctx); },
+                                          "getattr",
+                                          __LINE__,
+                                          {{"path", {path}}, {"st", {st}}, {"info", {info}}});
+}
+#else
 int FuseHighLevelOpsBase::static_getattr(const char* path, fuse_stat* st)
 {
     auto ctx = fuse_get_context();
@@ -44,6 +55,7 @@ int FuseHighLevelOpsBase::static_fgetattr(const char* path, fuse_stat* st, fuse_
                                           __LINE__,
                                           {{"path", {path}}, {"st", {st}}, {"info", {info}}});
 }
+#endif
 int FuseHighLevelOpsBase::static_opendir(const char* path, fuse_file_info* info)
 {
     auto ctx = fuse_get_context();
@@ -62,6 +74,49 @@ int FuseHighLevelOpsBase::static_releasedir(const char* path, fuse_file_info* in
                                           __LINE__,
                                           {{"path", {path}}, {"info", {info}}});
 }
+#ifndef _WIN32
+int FuseHighLevelOpsBase::static_readdir(const char* path,
+                                         void* buf,
+                                         fuse_fill_dir_t filler,
+                                         fuse_off_t off,
+                                         fuse_file_info* info,
+                                         fuse_readdir_flags flags)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    const ReaddirFlags rd_flags = (static_cast<unsigned int>(flags) & FUSE_READDIR_PLUS) != 0
+        ? ReaddirFlags::kPlus
+        : ReaddirFlags::kNone;
+    return trace::FuseTracer::traced_call(
+        [=]()
+        {
+            return op->vreaddir(
+                path,
+                [buf, filler](const char* name,
+                              const fuse_stat* st,
+                              fuse_off_t entry_off,
+                              FillDirFlags fill_dir_flags)
+                {
+                    const auto fflags = (fill_dir_flags == FillDirFlags::kPlus)
+                        ? FUSE_FILL_DIR_PLUS
+                        : static_cast<fuse_fill_dir_flags>(0);
+                    return filler(buf, name, st, entry_off, fflags);
+                },
+                off,
+                info,
+                rd_flags,
+                ctx);
+        },
+        "readdir",
+        __LINE__,
+        {{"path", {path}},
+         {"buf", {buf}},
+         {"filler", {filler}},
+         {"off", {off}},
+         {"info", {info}},
+         {"flags", {rd_flags}}});
+}
+#else
 int FuseHighLevelOpsBase::static_readdir(
     const char* path, void* buf, fuse_fill_dir_t filler, fuse_off_t off, fuse_file_info* info)
 {
@@ -84,6 +139,7 @@ int FuseHighLevelOpsBase::static_readdir(
         __LINE__,
         {{"path", {path}}, {"buf", {buf}}, {"filler", {filler}}, {"off", {off}}, {"info", {info}}});
 }
+#endif
 int FuseHighLevelOpsBase::static_create(const char* path, fuse_mode_t mode, fuse_file_info* info)
 {
     auto ctx = fuse_get_context();
@@ -152,6 +208,7 @@ int FuseHighLevelOpsBase::static_flush(const char* path, fuse_file_info* info)
                                           __LINE__,
                                           {{"path", {path}}, {"info", {info}}});
 }
+#ifdef _WIN32
 int FuseHighLevelOpsBase::static_ftruncate(const char* path, fuse_off_t len, fuse_file_info* info)
 {
     auto ctx = fuse_get_context();
@@ -161,6 +218,7 @@ int FuseHighLevelOpsBase::static_ftruncate(const char* path, fuse_off_t len, fus
                                           __LINE__,
                                           {{"path", {path}}, {"len", {len}}, {"info", {info}}});
 }
+#endif
 int FuseHighLevelOpsBase::static_unlink(const char* path)
 {
     auto ctx = fuse_get_context();
@@ -184,6 +242,30 @@ int FuseHighLevelOpsBase::static_rmdir(const char* path)
     return trace::FuseTracer::traced_call(
         [=]() { return op->vrmdir(path, ctx); }, "rmdir", __LINE__, {{"path", {path}}});
 }
+#ifndef _WIN32
+int FuseHighLevelOpsBase::static_chmod(const char* path, fuse_mode_t mode, fuse_file_info* info)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call([=]() { return op->vchmod(path, mode, info, ctx); },
+                                          "chmod",
+                                          __LINE__,
+                                          {{"path", {path}}, {"mode", {mode}}, {"info", {info}}});
+}
+int FuseHighLevelOpsBase::static_chown(const char* path,
+                                       fuse_uid_t uid,
+                                       fuse_gid_t gid,
+                                       fuse_file_info* info)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call(
+        [=]() { return op->vchown(path, uid, gid, info, ctx); },
+        "chown",
+        __LINE__,
+        {{"path", {path}}, {"uid", {uid}}, {"gid", {gid}}, {"info", {info}}});
+}
+#else
 int FuseHighLevelOpsBase::static_chmod(const char* path, fuse_mode_t mode)
 {
     auto ctx = fuse_get_context();
@@ -203,6 +285,7 @@ int FuseHighLevelOpsBase::static_chown(const char* path, fuse_uid_t uid, fuse_gi
                                           __LINE__,
                                           {{"path", {path}}, {"uid", {uid}}, {"gid", {gid}}});
 }
+#endif
 int FuseHighLevelOpsBase::static_symlink(const char* to, const char* from)
 {
     auto ctx = fuse_get_context();
@@ -233,6 +316,25 @@ int FuseHighLevelOpsBase::static_readlink(const char* path, char* buf, size_t si
          trace::WrappedFuseArg{"buf", trace::RedactedRawBuffer{buf, size}},
          {"size", {size}}});
 }
+#ifndef _WIN32
+int FuseHighLevelOpsBase::static_rename(const char* from, const char* to, unsigned int flags)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call(
+        [=]()
+        {
+            if (flags != 0)
+            {
+                return -EINVAL;
+            }
+            return op->vrename(from, to, RenameFlags::kNone, ctx);
+        },
+        "rename",
+        __LINE__,
+        {{"from", {from}}, {"to", {to}}, {"flags", {flags}}});
+}
+#else
 int FuseHighLevelOpsBase::static_rename(const char* from, const char* to)
 {
     auto ctx = fuse_get_context();
@@ -243,6 +345,7 @@ int FuseHighLevelOpsBase::static_rename(const char* from, const char* to)
         __LINE__,
         {{"from", {from}}, {"to", {to}}});
 }
+#endif
 int FuseHighLevelOpsBase::static_fsync(const char* path, int datasync, fuse_file_info* info)
 {
     auto ctx = fuse_get_context();
@@ -253,6 +356,31 @@ int FuseHighLevelOpsBase::static_fsync(const char* path, int datasync, fuse_file
         __LINE__,
         {{"path", {path}}, {"datasync", {datasync}}, {"info", {info}}});
 }
+#ifndef _WIN32
+int FuseHighLevelOpsBase::static_truncate(const char* path, fuse_off_t len, fuse_file_info* info)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call([=]() { return op->vtruncate(path, len, info, ctx); },
+                                          "truncate",
+                                          __LINE__,
+                                          {{"path", {path}}, {"len", {len}}, {"info", {info}}});
+}
+int FuseHighLevelOpsBase::static_utimens(const char* path,
+                                         const fuse_timespec ts[2],
+                                         fuse_file_info* info)
+{
+    auto ctx = fuse_get_context();
+    auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    return trace::FuseTracer::traced_call([=]() { return op->vutimens(path, ts, info, ctx); },
+                                          "utimens",
+                                          __LINE__,
+                                          {{"path", {path}},
+                                           {"atime", {ts ? &ts[0] : nullptr}},
+                                           {"mtime", {ts ? &ts[1] : nullptr}},
+                                           {"info", {info}}});
+}
+#else
 int FuseHighLevelOpsBase::static_truncate(const char* path, fuse_off_t len)
 {
     auto ctx = fuse_get_context();
@@ -266,11 +394,13 @@ int FuseHighLevelOpsBase::static_utimens(const char* path, const fuse_timespec* 
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vutimens(path, ts, nullptr, ctx); },
-                                          "utimens",
-                                          __LINE__,
-                                          {{"path", {path}}, {"ts", {ts}}});
+    return trace::FuseTracer::traced_call(
+        [=]() { return op->vutimens(path, ts, nullptr, ctx); },
+        "utimens",
+        __LINE__,
+        {{"path", {path}}, {"atime", {ts ? &ts[0] : nullptr}}, {"mtime", {ts ? &ts[1] : nullptr}}});
 }
+#endif
 int FuseHighLevelOpsBase::static_listxattr(const char* path, char* list, size_t size)
 {
     auto ctx = fuse_get_context();
@@ -377,6 +507,7 @@ int FuseHighLevelOpsBase::static_removexattr(const char* path, const char* name)
                                           {{"path", {path}}, {"name", {name}}});
 }
 
+#ifdef _WIN32
 int FuseHighLevelOpsBase::static_getpath(const char* path,
                                          char* buf,
                                          size_t size,
@@ -393,19 +524,23 @@ int FuseHighLevelOpsBase::static_getpath(const char* path,
                                            {"size", {size}},
                                            {"info", {info}}});
 }
+#endif
 
-int FuseHighLevelOpsBase::static_ioctl(
-    const char* path, int cmd, void* arg, fuse_file_info* fi, unsigned int flags, void* data)
+int FuseHighLevelOpsBase::static_ioctl(const char* path,
+                                       unsigned int cmd,
+                                       void* arg,
+                                       fuse_file_info* fi,
+                                       unsigned int flags,
+                                       void* data)
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    const auto ucmd = static_cast<unsigned int>(cmd);
     return trace::FuseTracer::traced_call(
-        [=]() { return op->vioctl(path, ucmd, arg, fi, flags, data, ctx); },
+        [=]() { return op->vioctl(path, cmd, arg, fi, flags, data, ctx); },
         "ioctl",
         __LINE__,
         {{"path", {path}},
-         {"cmd", {ucmd}},
+         {"cmd", {cmd}},
          {"arg", {static_cast<const void*>(arg)}},
          {"fi", {fi}},
          {"flags", {flags}},
@@ -418,45 +553,134 @@ namespace
                            uint64_t cap,
                            absl::FunctionRef<void(uint64_t)> enable_cap)
     {
+#if !defined(_WIN32) && defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+        if ((info->capable_ext & cap) != 0 || (static_cast<uint64_t>(info->capable) & cap) != 0)
+        {
+            enable_cap(cap);
+        }
+#else
         if ((static_cast<uint64_t>(info->capable) & cap) != 0)
         {
             enable_cap(cap);
         }
+#endif
     }
 }    // namespace
+
+#ifndef _WIN32
+void FuseHighLevelOpsBase::configure_init(FuseHighLevelOpsBase* op,
+                                          fuse_conn_info* conn,
+                                          fuse_config* cfg,
+                                          absl::FunctionRef<void(uint64_t)> enable_cap)
+{
+    if (cfg != nullptr)
+    {
+        cfg->hard_remove = 1;
+        cfg->nullpath_ok = 1;
+        cfg->use_ino = op->use_ino() ? 1 : 0;
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+        // Read-only file descriptors never dirty encrypted state, so skip FLUSH on close.
+        cfg->no_rofd_flush = 1;
+#endif
+        // Deliberately left disabled by default in fuse_config:
+        // - kernel_cache / auto_cache: backing directories may be synced externally (Dropbox,
+        //   Syncthing, rclone) without kernel invalidation notifications; users may opt in via
+        //   --fuse-options.
+        // - direct_io / parallel_direct_writes: direct_io disables the kernel page cache, and
+        //   parallel_direct_writes yields no throughput gain because both Full and Lite serialize
+        //   writes per file behind FileLockGuard / LockGuard<File>.
+    }
+
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+    // securefs never inspects fuse_interrupted(), so avoid kernel FUSE_INTERRUPT tracking overhead.
+    conn->no_interrupt = 1;
+#endif
+
+#ifdef FUSE_CAP_ASYNC_READ
+    enable_if_capable(conn, FUSE_CAP_ASYNC_READ, enable_cap);
+#endif
+#ifdef FUSE_CAP_ATOMIC_O_TRUNC
+    enable_if_capable(conn, FUSE_CAP_ATOMIC_O_TRUNC, enable_cap);
+#endif
+#ifdef FUSE_CAP_CACHE_SYMLINKS
+    enable_if_capable(conn, FUSE_CAP_CACHE_SYMLINKS, enable_cap);
+#endif
+#ifdef FUSE_CAP_IOCTL_DIR
+    enable_if_capable(conn, FUSE_CAP_IOCTL_DIR, enable_cap);
+#endif
+#ifdef FUSE_CAP_PARALLEL_DIROPS
+    enable_if_capable(conn, FUSE_CAP_PARALLEL_DIROPS, enable_cap);
+#endif
+
+    // Deliberately declined FUSE 3 capabilities (do NOT enable by default):
+    // - FUSE_CAP_WRITEBACK_CACHE: (1) requires exclusive ownership of backing storage,
+    //   contradicting cloud-sync workflows; (2) causes hardlink data incoherence in high-level
+    //   libfuse3 across independent lookups/remounts; (3) conflicts with Full store_time=true
+    //   RegularFile::write() wall-clock mtime updates during async writeback; (4) defers write
+    //   and read-modify-write verification errors (ENOSPC/EIO/LiteMessageVerificationException)
+    //   out of write(2).
+    // - FUSE_CAP_SPLICE_WRITE / FUSE_CAP_SPLICE_MOVE / FUSE_CAP_SPLICE_READ: all payload bytes
+    //   must be AES-GCM encrypted/decrypted in userspace; zero-copy kernel pipe splicing cannot
+    //   be used.
+    // - FUSE_CAP_PASSTHROUGH: bypasses userspace encryption completely.
+    // - FUSE_CAP_NO_OPEN_SUPPORT / FUSE_CAP_NO_OPENDIR_SUPPORT: both Full (FileTable refcounted
+    //   handles) and Lite (File session-key streams and DirectoryImpl DIR*/SQLite) require
+    //   stateful open/release lifecycles.
+    // - FUSE_CAP_EXPLICIT_INVAL_DATA: external sync tools modify backing files without kernel
+    //   invalidation notifications.
+    // - FUSE_CAP_POSIX_LOCKS / FUSE_CAP_FLOCK_LOCKS: kernel VFS handles local locks directly;
+    //   forwarding locks to backing files would conflict with internal FileStream::lock().
+    // - FUSE_CAP_POSIX_ACL / FUSE_CAP_SECURITY_CTX / FUSE_CAP_ALLOW_IDMAP: ACLs and security
+    //   contexts are not stored in Full .meta headers or Lite user.* xattrs.
+    // - FUSE_CAP_HANDLE_KILLPRIV / FUSE_CAP_HANDLE_KILLPRIV_V2 / FUSE_CAP_DONT_MASK: unprivileged
+    //   user filesystem; kernel-managed chmod/truncate privilege-bit clearing and umask are safer.
+    // - FUSE_CAP_EXPORT_SUPPORT: high-level FUSE paths lack persistent inode->path reverse lookup
+    //   (especially in Lite) required for NFS export.
+    // - FUSE_CAP_DIRECT_IO_ALLOW_MMAP: direct_io is not enabled by default.
+    // - FUSE_CAP_OVER_IO_URING / FUSE_CAP_IO_URING_BUFPOOL: experimental Linux 6.14+ / libfuse
+    //   3.17+ transport; not unilaterally forced by filesystems and unavailable on macOS/FreeBSD.
+
+    op->initialize(conn, enable_cap);
+}
+#else
+void FuseHighLevelOpsBase::configure_init(FuseHighLevelOpsBase* op,
+                                          fuse_conn_info* conn,
+                                          absl::FunctionRef<void(uint64_t)> enable_cap)
+{
+#ifdef FUSE_CAP_ASYNC_READ
+    enable_if_capable(conn, FUSE_CAP_ASYNC_READ, enable_cap);
+#endif
+#ifdef FUSE_CAP_ATOMIC_O_TRUNC
+    enable_if_capable(conn, FUSE_CAP_ATOMIC_O_TRUNC, enable_cap);
+#endif
+#ifdef FUSE_CAP_BIG_WRITES
+    enable_if_capable(conn, FUSE_CAP_BIG_WRITES, enable_cap);
+#endif
+#ifdef FUSE_CAP_CACHE_SYMLINKS
+    enable_if_capable(conn, FUSE_CAP_CACHE_SYMLINKS, enable_cap);
+#endif
+#ifdef FUSE_CAP_IOCTL_DIR
+    enable_if_capable(conn, FUSE_CAP_IOCTL_DIR, enable_cap);
+#endif
+    op->initialize(conn, enable_cap);
+}
+#endif
 
 fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
 {
     fuse_operations opt{};
 
+#ifdef _WIN32
     opt.flag_nopath = true;
     opt.flag_nullpath_ok = true;
 
     opt.init = [](fuse_conn_info* info) -> void*
     {
         auto enable_cap = [info](uint64_t cap) { info->want |= static_cast<unsigned int>(cap); };
-#ifdef FUSE_CAP_ASYNC_READ
-        enable_if_capable(info, FUSE_CAP_ASYNC_READ, enable_cap);
-#endif
-#ifdef FUSE_CAP_ATOMIC_O_TRUNC
-        enable_if_capable(info, FUSE_CAP_ATOMIC_O_TRUNC, enable_cap);
-#endif
-#ifdef FUSE_CAP_BIG_WRITES
-        enable_if_capable(info, FUSE_CAP_BIG_WRITES, enable_cap);
-#endif
-#ifdef FUSE_CAP_CACHE_SYMLINKS
-        enable_if_capable(info, FUSE_CAP_CACHE_SYMLINKS, enable_cap);
-#endif
-#ifdef FUSE_CAP_WRITEBACK_CACHE
-        enable_if_capable(info, FUSE_CAP_WRITEBACK_CACHE, enable_cap);
-#endif
-#ifdef FUSE_CAP_IOCTL_DIR
-        enable_if_capable(info, FUSE_CAP_IOCTL_DIR, enable_cap);
-#endif
         auto op = static_cast<FuseHighLevelOpsBase*>(fuse_get_context()->private_data);
         try
         {
-            op->initialize(info, enable_cap);
+            configure_init(op, info, enable_cap);
             INFO_LOG("Fuse operations initialized");
             TRACE_LOG("Initalize with fuse op class %s", typeid(*op).name());
         }
@@ -470,6 +694,35 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
         }
         return op;
     };
+#else
+    opt.init = [](fuse_conn_info* info, fuse_config* cfg) -> void*
+    {
+        auto enable_cap = [info](uint64_t cap)
+        {
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            fuse_set_feature_flag(info, cap);
+#else
+            info->want |= static_cast<unsigned int>(cap);
+#endif
+        };
+        auto op = static_cast<FuseHighLevelOpsBase*>(fuse_get_context()->private_data);
+        try
+        {
+            configure_init(op, info, cfg, enable_cap);
+            INFO_LOG("Fuse operations initialized");
+            TRACE_LOG("Initalize with fuse op class %s", typeid(*op).name());
+        }
+        catch (const std::exception& e)
+        {
+            ERROR_LOG("Fuse init failed with exception: %s", e.what());
+        }
+        catch (...)
+        {
+            ERROR_LOG("Fuse init failed with unknown exception");
+        }
+        return op;
+    };
+#endif
     opt.destroy = [](void* data)
     {
         try
@@ -482,7 +735,9 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
     };
     opt.statfs = op->has_statfs() ? &FuseHighLevelOpsBase::static_statfs : nullptr;
     opt.getattr = op->has_getattr() ? &FuseHighLevelOpsBase::static_getattr : nullptr;
+#ifdef _WIN32
     opt.fgetattr = op->has_getattr() ? &FuseHighLevelOpsBase::static_fgetattr : nullptr;
+#endif
     opt.opendir = op->has_opendir() ? &FuseHighLevelOpsBase::static_opendir : nullptr;
     opt.releasedir = op->has_releasedir() ? &FuseHighLevelOpsBase::static_releasedir : nullptr;
     opt.readdir = op->has_readdir() ? &FuseHighLevelOpsBase::static_readdir : nullptr;
@@ -493,7 +748,9 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
     opt.write = op->has_write() ? &FuseHighLevelOpsBase::static_write : nullptr;
     opt.flush = op->has_flush() ? &FuseHighLevelOpsBase::static_flush : nullptr;
     opt.truncate = op->has_truncate() ? &FuseHighLevelOpsBase::static_truncate : nullptr;
+#ifdef _WIN32
     opt.ftruncate = op->has_truncate() ? &FuseHighLevelOpsBase::static_ftruncate : nullptr;
+#endif
     opt.unlink = op->has_unlink() ? &FuseHighLevelOpsBase::static_unlink : nullptr;
     opt.mkdir = op->has_mkdir() ? &FuseHighLevelOpsBase::static_mkdir : nullptr;
     opt.rmdir = op->has_rmdir() ? &FuseHighLevelOpsBase::static_rmdir : nullptr;
@@ -516,7 +773,25 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
         ? static_cast<decltype(opt.setxattr)>(&FuseHighLevelOpsBase::static_setxattr)
         : nullptr;
     opt.removexattr = op->has_removexattr() ? &FuseHighLevelOpsBase::static_removexattr : nullptr;
-    opt.ioctl = op->has_ioctl() ? &FuseHighLevelOpsBase::static_ioctl : nullptr;
+    opt.ioctl = op->has_ioctl()
+        ? static_cast<decltype(opt.ioctl)>(&FuseHighLevelOpsBase::static_ioctl)
+        : nullptr;
+
+    // Deliberately unimplemented FUSE 3 callbacks (left nullptr):
+    // - read_buf / write_buf: all payload data must be encrypted/decrypted in userspace; kernel
+    //   pipe splicing cannot be used.
+    // - lock / flock: kernel VFS handles local locks; forwarding would conflict with securefs's
+    //   internal FileStream::lock().
+    // - copy_file_range: per-file unique keys and per-block offset-bound IV/AAD prevent block-level
+    //   ciphertext copy/reflink; kernel read+write fallback is equivalent.
+    // - lseek (SEEK_HOLE/SEEK_DATA): headers, random padding, and per-block IV/MAC prevent direct
+    //   backing-offset hole mapping; default data-only semantics are always safe.
+    // - fallocate: raw backing-file preallocation/hole-punching would desynchronize ciphertext,
+    //   padding, and .meta AEAD sizes.
+    // - poll (pipes/sockets only), bmap / syncfs (fuseblk only), access (kernel handles via
+    //   getattr), mknod (special devices unsupported), statx (getattr covers all tracked fields;
+    //   Linux / libfuse >= 3.17 only).
+
     return opt;
 }
 
@@ -530,6 +805,8 @@ bool DelegateFuseHighLevelOps::allow_sensitive_logging() const
 {
     return delegate_->allow_sensitive_logging();
 }
+
+bool DelegateFuseHighLevelOps::use_ino() const { return delegate_->use_ino(); }
 
 void DelegateFuseHighLevelOps::initialize(fuse_conn_info* info,
                                           absl::FunctionRef<void(uint64_t)> enable_cap)
@@ -916,7 +1193,7 @@ wrap_as_unmountable_fuse(std::shared_ptr<FuseHighLevelOpsBase> ops,
                          std::function<void()> on_shutdown)
 {
     auto resolved_shutdown
-        = on_shutdown ? std::move(on_shutdown) : std::function<void()>(clean_exit_fuse);
+        = on_shutdown ? std::move(on_shutdown) : std::function<void()>(clean_exit_fuse_from_worker);
     const bool resolved_fuse_t = use_fuse_t.has_value() ? *use_fuse_t : is_fuse_t();
     if (resolved_fuse_t)
     {

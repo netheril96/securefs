@@ -3,6 +3,7 @@
 import atexit
 import contextlib
 import ctypes
+import ctypes.util
 import errno
 import faulthandler
 import functools
@@ -2331,7 +2332,7 @@ class MountOptionsContractTestCase(unittest.TestCase):
         else:
             self.assertIsInstance(ver, int)
             assert ver is not None
-            self.assertGreater(ver, 0)
+            self.assertGreaterEqual(ver, 300)
 
     def test_attr_timeout_zero(self):
         for fmt in (RepoFormat.FULL, RepoFormat.LITE):
@@ -4684,6 +4685,158 @@ class DirectoryConcurrencyTestCase(unittest.TestCase):
 
                     with mounted_repo(data_dir, mount_point, password="abc"):
                         _verify_tree_readable(self, mount_point)
+
+
+class _CTimespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+def _load_libc() -> ctypes.CDLL:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if hasattr(libc, "utimensat"):
+            return libc
+    except OSError:
+        pass
+    libc_name = ctypes.util.find_library("c")
+    if not libc_name:
+        raise RuntimeError("Unable to locate libc for utimensat")
+    return ctypes.CDLL(libc_name, use_errno=True)
+
+
+def _get_utimensat_constants() -> Tuple[int, int, int]:
+    """Returns (AT_FDCWD, UTIME_NOW, UTIME_OMIT) for the current Unix platform."""
+    if sys.platform == "darwin":
+        return (-2, -1, -2)
+    if is_freebsd():
+        return (-100, -1, -2)
+    # Linux (glibc & musl)
+    return (-100, (1 << 30) - 1, (1 << 30) - 2)
+
+
+def _utimensat_raw(
+    path: str, atime: Tuple[int, int], mtime: Tuple[int, int]
+) -> None:
+    at_fdcwd, _, _ = _get_utimensat_constants()
+    libc = _load_libc()
+    utimensat_fn = libc.utimensat
+    utimensat_fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CTimespec),
+        ctypes.c_int,
+    ]
+    utimensat_fn.restype = ctypes.c_int
+    times = (_CTimespec * 2)(
+        _CTimespec(atime[0], atime[1]),
+        _CTimespec(mtime[0], mtime[1]),
+    )
+    ctypes.set_errno(0)
+    rc = utimensat_fn(at_fdcwd, os.fsencode(path), times, 0)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path)
+
+
+@unittest.skipUnless(
+    sys.platform != "win32"
+    and get_libfuse_version() is not None
+    and get_libfuse_version() >= 300,
+    "FUSE 3 single-timestamp UTIME_OMIT / UTIME_NOW test",
+)
+class Fuse3UtimensTestCase(unittest.TestCase):
+    def _exercise_utimens(
+        self,
+        data_dir: str,
+        mount_point: str,
+        trace_log: str,
+        config_filename: Optional[str] = None,
+    ) -> None:
+        _, utime_now, utime_omit = _get_utimensat_constants()
+        secret_marker = b"UTIME_SECRET_PAYLOAD_DO_NOT_LEAK"
+
+        with mounted_repo(
+            data_dir,
+            mount_point,
+            password="abc",
+            config_filename=config_filename,
+            extra_args=[
+                "--attr-timeout",
+                "0",
+                "--trace",
+                "--log",
+                trace_log,
+            ],
+        ):
+            target = os.path.join(mount_point, "ts_target.bin")
+            with open(target, "wb") as f:
+                f.write(secret_marker)
+
+            # Seed distinct initial atime and mtime.
+            os.utime(target, (1700000100, 1700000200))
+            st0 = os.lstat(target)
+            self.assertEqual(int(st0.st_atime), 1700000100)
+            self.assertEqual(int(st0.st_mtime), 1700000200)
+
+            # Omit atime, update mtime only.
+            _utimensat_raw(target, (0, utime_omit), (1700000500, 0))
+            st1 = os.lstat(target)
+            self.assertEqual(int(st1.st_atime), 1700000100)
+            self.assertEqual(int(st1.st_mtime), 1700000500)
+
+            # Update atime only, omit mtime.
+            _utimensat_raw(target, (1700000600, 0), (0, utime_omit))
+            st2 = os.lstat(target)
+            self.assertEqual(int(st2.st_atime), 1700000600)
+            self.assertEqual(int(st2.st_mtime), 1700000500)
+
+            # Set atime to UTIME_NOW, omit mtime.
+            before_now = int(time.time()) - 2
+            _utimensat_raw(target, (0, utime_now), (0, utime_omit))
+            after_now = int(time.time()) + 2
+            st3 = os.lstat(target)
+            self.assertGreaterEqual(int(st3.st_atime), before_now)
+            self.assertLessEqual(int(st3.st_atime), after_now)
+            self.assertEqual(int(st3.st_mtime), 1700000500)
+
+        with open(trace_log, "r", encoding="utf-8", errors="replace") as f:
+            log_text = f.read()
+        self.assertIn("UTIME_OMIT", log_text)
+        self.assertIn("UTIME_NOW", log_text)
+        self.assertNotIn(secret_marker.decode("ascii"), log_text)
+
+    def test_single_timestamp_utime_omit_and_now_with_trace(self):
+        for fmt in (RepoFormat.FULL, RepoFormat.LITE):
+            with self.subTest(fmt=fmt.name):
+                with make_temp_dir(
+                    prefix=f"sfs_fuse3_utimens_{fmt.name}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    trace_log = os.path.join(tmp_root, "utimens_trace.log")
+                    securefs_create(data_dir=data_dir, fmt=fmt, password="abc")
+                    self._exercise_utimens(data_dir, mount_point, trace_log)
+
+        # Also exercise Full format version 3 (store_time=true) so FileBase::utimens()'s
+        # internal UTIME_OMIT / UTIME_NOW handling is covered over a real FUSE 3 mount.
+        with self.subTest(fmt="FULL_STORE_TIME_V3"):
+            with make_temp_dir(prefix="sfs_fuse3_utimens_V3_") as tmp_root:
+                data_dir = os.path.join(tmp_root, "3")
+                shutil.copytree(
+                    os.path.join(REFERENCE_SOURCE_DIR, "3"),
+                    data_dir,
+                )
+                config_filename = os.path.join(
+                    data_dir, ".securefs.argon2id.PASSWORD.json"
+                )
+                mount_point = get_mount_point(tmp_root)
+                trace_log = os.path.join(tmp_root, "utimens_trace.log")
+                self._exercise_utimens(
+                    data_dir,
+                    mount_point,
+                    trace_log,
+                    config_filename=config_filename,
+                )
 
 
 if __name__ == "__main__":

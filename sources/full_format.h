@@ -81,15 +81,19 @@ public:
                      std::shared_ptr<RepoLocker> locker,
                      const OwnerOverride& owner_override,
                      StrongType<bool, tCaseInsensitive> case_insensitive,
-                     StrongType<bool, tEnableXattr> enable_xattr)
+                     StrongType<bool, tEnableXattr> enable_xattr,
+                     StrongType<bool, tUseIno> use_ino = StrongType<bool, tUseIno>(false))
         : root_(std::move(root))
         , ft_(std::move(ft))
         , locker_(std::move(locker))
         , owner_override_(owner_override)
         , case_insensitive_(case_insensitive.get())
         , enable_xattr_(enable_xattr.get())
+        , use_ino_(use_ino.get())
     {
     }
+
+    bool use_ino() const override { return use_ino_; }
 
     void initialize(fuse_conn_info* info, absl::FunctionRef<void(uint64_t)> enable_cap) override;
     int vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx) override;
@@ -186,6 +190,7 @@ private:
     OwnerOverride owner_override_;
     bool case_insensitive_;
     bool enable_xattr_;
+    bool use_ino_;
 
 private:
     struct OpenBaseResult

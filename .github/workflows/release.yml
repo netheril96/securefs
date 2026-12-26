@@ -103,17 +103,19 @@ jobs:
 
 
   build-mac:
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
       SECUREFS_TEST_FORCE_XATTR: 1
     strategy:
       matrix:
         include:
-          - arch: amd64
+          - os: macos-15-intel
+            arch: amd64
             triplet: x64-osx
             cmake_osx_arch: x86_64
-          - arch: arm64
+          - os: macos-26
+            arch: arm64
             triplet: arm64-osx
             cmake_osx_arch: arm64
     steps:
@@ -135,20 +137,21 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
-          key: release-macos-15-${{ matrix.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+          key: release-${{ matrix.os }}-${{ matrix.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
       - name: Install macFUSE
         run: brew install macfuse
       - name: Build and test (macFUSE)
         run: |
           source .venv/bin/activate
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH}"
-          python build.py --lto ${{ matrix.arch == 'arm64' && '--enable_unit_test' || '' }} \
+          python build.py --lto --enable_unit_test \
             --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build \
             --build_type Release --test_timeout 1500 \
             --cmake_defines CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_osx_arch }}
           otool -L build/securefs
-          otool -L build/securefs | grep -Fq "libfuse.2.dylib"
+          otool -L build/securefs | grep -Eq "libfuse3(\.[0-9]+)*\.dylib"
           ! otool -L build/securefs | grep -Fq "fuse-t"
+          ./build/securefs version
       - name: Upload macFUSE binary
         uses: actions/upload-artifact@v7
         with:
@@ -162,7 +165,7 @@ jobs:
         run: |
           source .venv/bin/activate
           export PKG_CONFIG_PATH="/Library/Application Support/fuse-t/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH}"
-          python build.py --lto ${{ matrix.arch == 'arm64' && '--enable_unit_test' || '' }} \
+          python build.py --lto --enable_unit_test \
             --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build-fuse-t \
             --build_type Release --test_timeout 1500 \
             --cmake_defines CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_osx_arch }} \
@@ -170,7 +173,8 @@ jobs:
                 VCPKG_INSTALLED_DIR=${{ github.workspace }}/build/vcpkg_installed \
                 VCPKG_MANIFEST_INSTALL=OFF
           otool -L build-fuse-t/securefs
-          ! otool -L build-fuse-t/securefs | grep -Fq "libfuse.2.dylib"
+          ! otool -L build-fuse-t/securefs | grep -Eq "libfuse3?(\.[0-9]+)*\.dylib"
+          ./build-fuse-t/securefs version
       - name: Upload FUSE-T binary
         uses: actions/upload-artifact@v7
         with:
@@ -259,7 +263,7 @@ jobs:
         shell: cpa.sh {0}
         run: |
           sudo pkg upgrade -y
-          sudo pkg install -y cmake git python311 zip curl pkgconf ninja fusefs-libs patchelf
+          sudo pkg install -y cmake git python311 zip curl pkgconf ninja fusefs-libs3 patchelf
           if ! sudo kldstat -m fusefs > /dev/null 2>&1; then
              sudo kldload fusefs
           fi

@@ -11,15 +11,15 @@ The container configuration uses a multi-stage `Containerfile` (with symlinked `
 The build comprises three stages:
 
 1. **`builder` (`alpine:3.20`)**:
-   - Contains the C++ toolchain (GCC, CMake, Ninja, autotools, Python 3).
-   - Downloads and builds static `libfuse 2.9.9` with LTO (`-O3 -flto -fno-fat-lto-objects`), replacing system non-LTO packages.
-   - Clones and bootstraps Microsoft `vcpkg` pinned to the repository baseline commit (`74e6536215718009aae747d86d84b78376bf9e09`).
+   - Contains the C++ toolchain (GCC, CMake, Ninja, Meson, autotools, Python 3, `fuse3`).
+   - Downloads and builds static `libfuse 3.17.4` with LTO (`-O3 -flto -fno-fat-lto-objects`), replacing system non-LTO packages.
+   - Clones and bootstraps Microsoft `vcpkg` pinned to the repository baseline commit (`cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3`).
    - Pre-installs manifest dependencies (cryptopp, protobuf, doctest, abseil, sqlite3, argon2, mimalloc) into `/build/vcpkg_installed` to maximize layer caching.
-   - Compiles `securefs` with Link Time Optimization (`--lto`), statically linking against LTO-optimized `libfuse.a` and vcpkg dependencies, and runs unit tests.
+   - Compiles `securefs` with Link Time Optimization (`--lto`), statically linking against LTO-optimized `libfuse3.a` and vcpkg dependencies, and runs unit tests.
    - Installs the static executable to `/usr/local/bin/securefs`.
 
 2. **`runtime` (`alpine:3.20`)**:
-   - A minimal image containing only the `fuse` userspace tools and the statically compiled `/usr/local/bin/securefs` binary.
+   - A minimal image containing only the `fuse3` userspace tools and the statically compiled `/usr/local/bin/securefs` binary.
    - Configured with `ENTRYPOINT ["/usr/local/bin/securefs"]`.
 
 3. **`binary` (`scratch`)**:
@@ -72,10 +72,10 @@ The helper script [`scripts/podman-build.sh`](../scripts/podman-build.sh) automa
 
 While [`Containerfile`](../Containerfile) builds a static LTO release binary on Alpine, [`Containerfile.dev`](../Containerfile.dev) is designed for fast local edit–compile–test loops with Podman:
 
-- **Base image**: `debian:trixie-slim` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-format`, `clang-tidy`, `cmake-format`, `libfuse-dev`, `fuse3`, and `python3-xattr`.
+- **Base image**: `debian:trixie-slim` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-format`, `clang-tidy`, `cmake-format`, `libfuse3-dev`, `fuse3`, and `python3-xattr`.
 - **Two stages**:
   - `format`: Minimal image with `clang-format`, `cmake-format`, and the UID `1000` `dev` user (no vcpkg build). Used by both `./scripts/podman-dev.sh format` and the `format-all-sources` GitHub Actions job so local formatting matches CI quickly.
-  - `dev`: Extends `format` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-tidy`, `libfuse-dev`, `fuse3`, `python3-xattr`, and pre-installed `vcpkg.json` dependencies in `/opt/vcpkg_installed` (`x64-linux-asan` on `amd64`, `arm64-linux` on `arm64`), without copying the repository source tree.
+  - `dev`: Extends `format` with Clang, `lld`, CMake, Ninja, `ccache`, `gdb`, `lldb`, `clangd`, `clang-tidy`, `libfuse3-dev`, `fuse3`, `python3-xattr`, and pre-installed `vcpkg.json` dependencies in `/opt/vcpkg_installed` (`x64-linux-asan` on `amd64`, `arm64-linux` on `arm64`), without copying the repository source tree.
 - **Prebuilt GHCR images**: Multi-arch (`amd64` + `arm64`) images are built and published weekly (Mondays at 07:41 UTC) and whenever `Containerfile.dev`, `vcpkg.json`, or `overlay_triplets/x64-linux-asan.cmake` changes by [`.github/workflows/dev-container.yml`](../.github/workflows/dev-container.yml):
   - `ghcr.io/netheril96/securefs-dev:latest` — full `dev` image (also published as `:sha-<short>`)
   - `ghcr.io/netheril96/securefs-dev:format` — minimal `format` image
