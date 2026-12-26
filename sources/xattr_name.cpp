@@ -38,7 +38,7 @@ std::optional<std::string> decrypt_xattr_name(AES_SIV& aes_siv, std::string_view
                                               decoded_buffer.data());
     if (success)
     {
-        if (result.find('\0') != std::string::npos)
+        if (absl::StrContains(result, '\0'))
         {
             return std::nullopt;
         }
