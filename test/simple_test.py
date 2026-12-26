@@ -4827,6 +4827,108 @@ class Fuse3UtimensTestCase(unittest.TestCase):
                 )
 
 
+@unittest.skipUnless(
+    sys.platform != "win32"
+    and get_libfuse_version() is not None
+    and get_libfuse_version() >= 300,
+    "FUSE 3 nullpath_ok open-unlinked FD test",
+)
+class Fuse3NullpathOpenUnlinkedTestCase(unittest.TestCase):
+    def test_open_unlinked_fd_nullpath_and_trace(self):
+        for fmt in (RepoFormat.FULL, RepoFormat.LITE):
+            with self.subTest(fmt=fmt.name):
+                with make_temp_dir(
+                    prefix=f"sfs_fuse3_nullpath_{fmt.name}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    trace_log = os.path.join(tmp_root, "nullpath_trace.log")
+                    securefs_create(data_dir=data_dir, fmt=fmt, password="abc")
+
+                    with mounted_repo(
+                        data_dir,
+                        mount_point,
+                        password="abc",
+                        extra_args=[
+                            "--attr-timeout",
+                            "0",
+                            "--trace",
+                            "--log",
+                            trace_log,
+                        ],
+                    ):
+                        sub = os.path.join(mount_point, "sub")
+                        os.mkdir(sub)
+                        victim = os.path.join(sub, "victim.bin")
+                        fd = os.open(
+                            victim, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644
+                        )
+                        try:
+                            os.write(fd, b"0123456789ABCDEF")
+                            os.unlink(victim)
+                            self.assertEqual(os.listdir(sub), [])
+                            with self.assertRaises(FileNotFoundError):
+                                os.lstat(victim)
+
+                            # Under libfuse3 nullpath_ok=1, read/write/ftruncate/fsync on an
+                            # open-unlinked file pass path=nullptr + info->fh directly.
+                            self.assertEqual(
+                                os.pread(fd, 16, 0), b"0123456789ABCDEF"
+                            )
+                            os.pwrite(fd, b"XYZ", 0)
+                            os.ftruncate(fd, 10)
+                            self.assertEqual(
+                                os.pread(fd, 16, 0), b"XYZ3456789"
+                            )
+                            os.ftruncate(fd, 14)
+                            self.assertEqual(
+                                os.pread(fd, 16, 0), b"XYZ3456789\x00\x00\x00\x00"
+                            )
+                            os.fsync(fd)
+
+                            # Linux FUSE does not attach FUSE_GETATTR_FH / FATTR_FH to
+                            # fstat/fchmod/fchown/futimens (only ftruncate sets ATTR_FILE), so
+                            # libfuse3 returns ESTALE before calling into securefs once the inode
+                            # is unlinked under hard_remove=1. Kernels that do attach FH succeed
+                            # through our FD-based handlers; neither may ever fail with EINVAL.
+                            try:
+                                st0 = os.fstat(fd)
+                                self.assertEqual(st0.st_size, 14)
+                                os.fchmod(fd, 0o600)
+                                self.assertEqual(
+                                    stat.S_IMODE(os.fstat(fd).st_mode), 0o600
+                                )
+                                os.fchown(fd, -1, -1)
+                                os.fchown(fd, os.getuid(), os.getgid())
+                                os.utime(fd, (1700000300, 1700000400))
+                                st1 = os.fstat(fd)
+                                self.assertEqual(int(st1.st_atime), 1700000300)
+                                self.assertEqual(int(st1.st_mtime), 1700000400)
+                            except OSError as exc:
+                                self.assertEqual(exc.errno, errno.ESTALE)
+
+                            # Parent dir can be removed while unlinked child FD is still open.
+                            os.rmdir(sub)
+                        finally:
+                            os.close(fd)
+
+                    with open(
+                        trace_log, "r", encoding="utf-8", errors="replace"
+                    ) as f:
+                        log_text = f.read()
+                    # Verify libfuse3 genuinely dispatched nullpath_ok FD calls (path=(nil) + fh).
+                    for op in ("truncate", "getattr", "read", "write", "fsync"):
+                        pattern = (
+                            rf"\[{op}:\d+\]\s+Function starts with arguments "
+                            r"\(path=\(nil\), .*info=\{fh=0x"
+                        )
+                        self.assertRegex(
+                            log_text,
+                            pattern,
+                            f"Expected nullpath_ok {op} call with path=(nil) and info.fh",
+                        )
+
+
 if __name__ == "__main__":
     logging.getLogger().setLevel(logging.INFO)
     unittest.main()

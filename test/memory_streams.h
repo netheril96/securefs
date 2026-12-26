@@ -75,6 +75,11 @@ private:
     std::atomic<int> flush_calls_{0};
     std::atomic<int> write_calls_{0};
     std::atomic<int> resize_calls_{0};
+    std::atomic<int> chmod_calls_{0};
+    std::atomic<int> chown_calls_{0};
+    fuse_mode_t mode_{0};
+    fuse_uid_t uid_{0};
+    fuse_gid_t gid_{0};
 
 public:
     MemoryFileStream() = default;
@@ -127,6 +132,28 @@ public:
     {
         std::memset(st, 0, sizeof(*st));
         st->st_size = static_cast<decltype(st->st_size)>(data_.size());
+        st->st_mode = mode_;
+        st->st_uid = uid_;
+        st->st_gid = gid_;
+    }
+
+    void chmod(fuse_mode_t mode) override
+    {
+        chmod_calls_.fetch_add(1, std::memory_order_relaxed);
+        mode_ = mode;
+    }
+
+    void chown(fuse_uid_t uid, fuse_gid_t gid) override
+    {
+        chown_calls_.fetch_add(1, std::memory_order_relaxed);
+        if (uid != static_cast<fuse_uid_t>(-1))
+        {
+            uid_ = uid;
+        }
+        if (gid != static_cast<fuse_gid_t>(-1))
+        {
+            gid_ = gid;
+        }
     }
 
     void close() noexcept override {}
@@ -141,6 +168,11 @@ public:
     int flush_calls() const noexcept { return flush_calls_.load(std::memory_order_relaxed); }
     int write_calls() const noexcept { return write_calls_.load(std::memory_order_relaxed); }
     int resize_calls() const noexcept { return resize_calls_.load(std::memory_order_relaxed); }
+    int chmod_calls() const noexcept { return chmod_calls_.load(std::memory_order_relaxed); }
+    int chown_calls() const noexcept { return chown_calls_.load(std::memory_order_relaxed); }
+    fuse_mode_t mode() const noexcept { return mode_; }
+    fuse_uid_t uid() const noexcept { return uid_; }
+    fuse_gid_t gid() const noexcept { return gid_; }
 
     void reset_flush_calls() noexcept { flush_calls_.store(0, std::memory_order_relaxed); }
     void reset_write_calls() noexcept { write_calls_.store(0, std::memory_order_relaxed); }

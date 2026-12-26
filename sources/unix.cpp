@@ -168,6 +168,21 @@ public:
             THROW_POSIX_EXCEPTION(errno, "utimens");
     }
 
+    void chmod(fuse_mode_t mode) override
+    {
+        int rc = ::fchmod(m_fd, mode);
+        if (rc < 0)
+            THROW_POSIX_EXCEPTION(errno, absl::StrFormat("fchmod with mode=0%o", mode));
+    }
+
+    void chown(fuse_uid_t uid, fuse_gid_t gid) override
+    {
+        int rc = ::fchown(m_fd, uid, gid);
+        if (rc < 0)
+            THROW_POSIX_EXCEPTION(errno,
+                                  absl::StrFormat("fchown with uid=%d and gid=%d", uid, gid));
+    }
+
 #ifdef __APPLE__
 
     void removexattr(const char* name) override
@@ -239,6 +254,14 @@ class UnixDirectoryTraverser : public DirectoryTraverser
 private:
     DIR* m_dir;
 
+    int dir_fd() const
+    {
+        int fd = ::dirfd(m_dir);
+        if (fd < 0)
+            THROW_POSIX_EXCEPTION(errno, "dirfd");
+        return fd;
+    }
+
 public:
     explicit UnixDirectoryTraverser(const std::string& path)
     {
@@ -286,6 +309,33 @@ public:
     }
 
     void rewind() override { ::rewinddir(m_dir); }
+
+    void fstat(fuse_stat* st) const override
+    {
+        if (!st)
+            throwVFSException(EFAULT);
+        if (::fstat(dir_fd(), st) < 0)
+            THROW_POSIX_EXCEPTION(errno, "fstat");
+    }
+
+    void chmod(fuse_mode_t mode) override
+    {
+        if (::fchmod(dir_fd(), mode) < 0)
+            THROW_POSIX_EXCEPTION(errno, absl::StrFormat("fchmod with mode=0%o", mode));
+    }
+
+    void chown(fuse_uid_t uid, fuse_gid_t gid) override
+    {
+        if (::fchown(dir_fd(), uid, gid) < 0)
+            THROW_POSIX_EXCEPTION(errno,
+                                  absl::StrFormat("fchown with uid=%d and gid=%d", uid, gid));
+    }
+
+    void utimens(const fuse_timespec ts[2]) override
+    {
+        if (::futimens(dir_fd(), ts) < 0)
+            THROW_POSIX_EXCEPTION(errno, "futimens");
+    }
 };
 
 bool OSService::is_absolute(std::string_view path) { return path.size() > 0 && path[0] == '/'; }
@@ -882,7 +932,7 @@ OSService::execute_child_process_with_data(absl::Span<const std::string_view> ar
     {
         throwInvalidArgumentException("Empty argument list");
     }
-    if (args[0].empty() || args[0][0] != '/' || args[0].find('\0') != std::string_view::npos)
+    if (args[0].empty() || args[0][0] != '/' || absl::StrContains(args[0], '\0'))
     {
         throwInvalidArgumentException("Executable path must be absolute");
     }

@@ -128,6 +128,14 @@ namespace
         CHECK(st.st_size == 10);
         CHECK(get_mtim(st).tv_sec == 1700000002);
 
+        // Unlink while open, then verify FD-based chmod/chown/fstat still work.
+        os_service.remove_file("data.bin");
+        stream->chmod(0600);
+        stream->chown(static_cast<fuse_uid_t>(-1), static_cast<fuse_gid_t>(-1));
+        stream->chown(OSService::getuid(), OSService::getgid());
+        stream->fstat(&st);
+        CHECK((st.st_mode & 0777) == 0600);
+
         stream->lock(true);
         stream->unlock();
         stream->lock(false);
@@ -143,6 +151,42 @@ namespace
         char seq_buf[16]{};
         CHECK(seq_read->sequential_read(seq_buf, sizeof(seq_buf)) == 6);
         CHECK(std::string_view(seq_buf, 6) == "abcdef");
+    }
+
+    TEST_CASE("UnixDirectoryTraverser fstat, chmod, chown, and utimens on open/unlinked directory")
+    {
+        testing::TempDir temp_dir("securefs_unix_dir_fd_");
+        auto os_service_ptr = temp_dir.os_service();
+        OSService& os_service = *os_service_ptr;
+
+        os_service.mkdir("sub", 0755);
+        auto traverser = os_service.create_traverser("sub");
+        REQUIRE(traverser != nullptr);
+
+        // Remove directory while open to prove all ops use dirfd rather than path.
+        os_service.remove_directory("sub");
+
+        fuse_stat st{};
+        traverser->fstat(&st);
+        CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+
+        traverser->chmod(0700);
+        traverser->fstat(&st);
+        CHECK((st.st_mode & 0777) == 0700);
+
+        traverser->chown(static_cast<fuse_uid_t>(-1), static_cast<fuse_gid_t>(-1));
+        traverser->chown(OSService::getuid(), OSService::getgid());
+
+        fuse_timespec times[2]{};
+        times[0].tv_sec = 1700000111;
+        times[0].tv_nsec = 0;
+        times[1].tv_sec = 1700000222;
+        times[1].tv_nsec = 0;
+        traverser->utimens(times);
+        traverser->fstat(&st);
+        CHECK(get_mtim(st).tv_sec == 1700000222);
+
+        CHECK_THROWS_AS(traverser->fstat(nullptr), VFSException);
     }
 
     TEST_CASE("Unix OSService::execute_child_process_with_data and is_process_running")

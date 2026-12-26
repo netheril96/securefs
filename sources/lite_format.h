@@ -123,9 +123,12 @@ public:
     virtual void lock(bool exclusive = true) ABSL_EXCLUSIVE_LOCK_FUNCTION() = 0;
     virtual void unlock() noexcept ABSL_UNLOCK_FUNCTION() = 0;
     virtual void fstat(fuse_stat* stat) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual void chmod(fuse_mode_t mode) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual void chown(fuse_uid_t uid, fuse_gid_t gid) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual void utimens(const fuse_timespec ts[2]) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
 };
 
-class ABSL_LOCKABLE Directory : public Base, public DirectoryTraverser
+class ABSL_LOCKABLE Directory : public Base
 {
 private:
     securefs::Mutex m_lock;
@@ -135,9 +138,8 @@ public:
     void unlock() noexcept override ABSL_UNLOCK_FUNCTION() { m_lock.unlock(); }
     Directory* as_dir() noexcept override { return this; }
 
-    // Redeclare the methods in `DirectoryTraverser` to add thread safe annotations.
-    bool next(std::string* name, fuse_stat* st) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
-    void rewind() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual bool next(std::string* name, fuse_stat* st) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual void rewind() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
 };
 
 class ABSL_LOCKABLE File final : public Base
@@ -185,7 +187,15 @@ public:
         stat->st_size = m_crypt_stream->size();
     }
     void fsync() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) { m_file_stream->fsync(); }
-    void utimens(const fuse_timespec ts[2]) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    void chmod(fuse_mode_t mode) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    {
+        m_file_stream->chmod(mode);
+    }
+    void chown(fuse_uid_t uid, fuse_gid_t gid) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+    {
+        m_file_stream->chown(uid, gid);
+    }
+    void utimens(const fuse_timespec ts[2]) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
     {
         m_file_stream->utimens(ts);
     }

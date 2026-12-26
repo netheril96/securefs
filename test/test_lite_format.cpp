@@ -8,6 +8,7 @@
 #include "myutils.h"
 #include "params.pb.h"
 #include "platform.h"
+#include "stat_workaround.h"
 #include "tags.h"
 #include "test_common.h"
 
@@ -1984,6 +1985,116 @@ namespace
                                               "..",
                                               "very_long_filename_created_by_vopen.bin",
                                               "very_long_filename_existing_file.bin"});
+        }
+
+        SUBCASE("nullpath_ok: vgetattr, vtruncate, vchmod, vchown, vutimens with path == nullptr "
+                "on open and unlinked/renamed files and directories")
+        {
+            testing::TempDir temp_dir("securefs_lite_nullpath_");
+            auto root = temp_dir.os_service();
+            auto ops = make_lite_format_fuse_high_level_ops(root, make_params(0), MountOptions{});
+            fuse_context ctx{};
+
+            fuse_timespec times[2]{};
+            times[0].tv_sec = 1700000111;
+            times[0].tv_nsec = 0;
+            times[1].tv_sec = 1700000222;
+            times[1].tv_nsec = 0;
+
+            // Both path == nullptr and info == nullptr -> -EINVAL
+            fuse_stat st{};
+            CHECK(ops->vgetattr(nullptr, &st, nullptr, &ctx) == -EINVAL);
+            CHECK(ops->vtruncate(nullptr, 0, nullptr, &ctx) == -EINVAL);
+            CHECK(ops->vchmod(nullptr, 0644, nullptr, &ctx) == -EINVAL);
+            CHECK(ops->vchown(nullptr, 0, 0, nullptr, &ctx) == -EINVAL);
+            CHECK(ops->vutimens(nullptr, times, nullptr, &ctx) == -EINVAL);
+
+            // Open regular file (and on Unix, unlink while open)
+            fuse_file_info fi{};
+            REQUIRE(ops->vcreate("/open_f.bin", 0644, &fi, &ctx) == 0);
+            REQUIRE(ops->vwrite(nullptr, "hello world", 11, 0, &fi, &ctx) == 11);
+#ifndef _WIN32
+            REQUIRE(ops->vunlink("/open_f.bin", &ctx) == 0);
+            CHECK(ops->vgetattr("/open_f.bin", &st, nullptr, &ctx) == -ENOENT);
+#endif
+
+            REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+            CHECK(st.st_size == 11);
+
+            REQUIRE(ops->vtruncate(nullptr, 5, &fi, &ctx) == 0);
+            REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+            CHECK(st.st_size == 5);
+
+#ifndef _WIN32
+            REQUIRE(ops->vchmod(nullptr, 0600, &fi, &ctx) == 0);
+            REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+            CHECK((st.st_mode & 0777) == 0600);
+            REQUIRE(
+                ops->vchown(
+                    nullptr, static_cast<fuse_uid_t>(-1), static_cast<fuse_gid_t>(-1), &fi, &ctx)
+                == 0);
+            REQUIRE(ops->vchown(nullptr, OSService::getuid(), OSService::getgid(), &fi, &ctx) == 0);
+#else
+            REQUIRE(ops->vchmod(nullptr, 0600, &fi, &ctx) == 0);
+            REQUIRE(ops->vchown(nullptr, 0, 0, &fi, &ctx) == 0);
+#endif
+
+            REQUIRE(ops->vutimens(nullptr, times, &fi, &ctx) == 0);
+            REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+            CHECK(get_mtim(st).tv_sec == 1700000222);
+            REQUIRE(ops->vrelease(nullptr, &fi, &ctx) == 0);
+
+            // Open directory (and on Unix, rmdir while open)
+            REQUIRE(ops->vmkdir("/open_d", 0755, &ctx) == 0);
+            fuse_file_info dir_fi{};
+            REQUIRE(ops->vopendir("/open_d", &dir_fi, &ctx) == 0);
+#ifndef _WIN32
+            REQUIRE(ops->vrmdir("/open_d", &ctx) == 0);
+            CHECK(ops->vgetattr("/open_d", &st, nullptr, &ctx) == -ENOENT);
+#endif
+
+            REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+            CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+
+#ifndef _WIN32
+            REQUIRE(ops->vchmod(nullptr, 0700, &dir_fi, &ctx) == 0);
+            REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+            CHECK((st.st_mode & 0777) == 0700);
+            REQUIRE(ops->vchown(nullptr,
+                                static_cast<fuse_uid_t>(-1),
+                                static_cast<fuse_gid_t>(-1),
+                                &dir_fi,
+                                &ctx)
+                    == 0);
+            REQUIRE(ops->vchown(nullptr, OSService::getuid(), OSService::getgid(), &dir_fi, &ctx)
+                    == 0);
+#else
+            REQUIRE(ops->vchmod(nullptr, 0700, &dir_fi, &ctx) == 0);
+            REQUIRE(ops->vchown(nullptr, 0, 0, &dir_fi, &ctx) == 0);
+#endif
+
+            REQUIRE(ops->vutimens(nullptr, times, &dir_fi, &ctx) == 0);
+            REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+            CHECK(get_mtim(st).tv_sec == 1700000222);
+
+            // Truncating an open directory handle must return -EISDIR cleanly
+            CHECK(ops->vtruncate(nullptr, 0, &dir_fi, &ctx) == -EISDIR);
+            REQUIRE(ops->vreleasedir(nullptr, &dir_fi, &ctx) == 0);
+
+#ifndef _WIN32
+            // Open directory, then rename it while open — dirfd fstat/chmod/utimens must reflect
+            // on the renamed directory path
+            REQUIRE(ops->vmkdir("/ren_d1", 0755, &ctx) == 0);
+            fuse_file_info ren_dir_fi{};
+            REQUIRE(ops->vopendir("/ren_d1", &ren_dir_fi, &ctx) == 0);
+            REQUIRE(ops->vrename("/ren_d1", "/ren_d2", RenameFlags::kNone, &ctx) == 0);
+            REQUIRE(ops->vchmod(nullptr, 0700, &ren_dir_fi, &ctx) == 0);
+            REQUIRE(ops->vutimens(nullptr, times, &ren_dir_fi, &ctx) == 0);
+            REQUIRE(ops->vreleasedir(nullptr, &ren_dir_fi, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/ren_d2", &st, nullptr, &ctx) == 0);
+            CHECK((st.st_mode & 0777) == 0700);
+            CHECK(get_mtim(st).tv_sec == 1700000222);
+#endif
         }
     }
 }    // namespace

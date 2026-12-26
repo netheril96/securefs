@@ -115,6 +115,8 @@ public:
     virtual void fsync() = 0;
     virtual void utimens(const fuse_timespec ts[2]) = 0;
     virtual void fstat(fuse_stat*) const = 0;
+    virtual void chmod(fuse_mode_t mode) = 0;
+    virtual void chown(fuse_uid_t uid, fuse_gid_t gid) = 0;
     virtual void close() noexcept = 0;
     virtual ssize_t listxattr(char*, size_t);
     virtual ssize_t getxattr(const char*, void*, size_t);
@@ -133,6 +135,10 @@ public:
     virtual ~DirectoryTraverser();
     virtual bool next(std::string* name, fuse_stat* st) = 0;
     virtual void rewind() = 0;
+    virtual void fstat(fuse_stat* st) const = 0;
+    virtual void chmod(fuse_mode_t mode) = 0;
+    virtual void chown(fuse_uid_t uid, fuse_gid_t gid) = 0;
+    virtual void utimens(const fuse_timespec ts[2]) = 0;
 };
 
 #ifdef _WIN32
