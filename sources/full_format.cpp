@@ -26,6 +26,10 @@ void FuseHighLevelOps::initialize(struct fuse_conn_info* conn,
 {
     (void)conn;
     (void)enable_cap;
+    // Full format deliberately does NOT enable FUSE_CAP_READDIRPLUS / FUSE_CAP_READDIRPLUS_AUTO:
+    // directory B-tree entries only store (name, id, type), so populating full stat attributes
+    // during readdir would require opening and decrypting N separate .meta headers upfront,
+    // slowing down ls/find workloads that do not inspect every entry's metadata.
     if (!case_insensitive_)
     {
         return;
@@ -101,6 +105,8 @@ int FuseHighLevelOps::vreaddir(const char* path,
                                ReaddirFlags flags,
                                const fuse_context* ctx)
 {
+    // Full format does not enable READDIRPLUS (directory entries only hold (name, id, type)),
+    // so every entry emits FillDirFlags::kNone and defers full metadata to vgetattr.
     (void)flags;
     auto fp = get_file(info);
     if (fp->type() != Directory::class_type())

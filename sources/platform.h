@@ -135,6 +135,8 @@ public:
     virtual ~DirectoryTraverser();
     virtual bool next(std::string* name, fuse_stat* st) = 0;
     virtual void rewind() = 0;
+    virtual bool next_populates_full_stat() const noexcept { return false; }
+    virtual bool stat_entry(const std::string& name, fuse_stat* st) const = 0;
     virtual void fstat(fuse_stat* st) const = 0;
     virtual void chmod(fuse_mode_t mode) = 0;
     virtual void chown(fuse_uid_t uid, fuse_gid_t gid) = 0;

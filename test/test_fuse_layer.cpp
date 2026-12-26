@@ -85,6 +85,7 @@ namespace
         bool getpath_enabled = false;
         bool ioctl_enabled = false;
         bool use_ino_enabled = false;
+        bool supports_readdir_plus_enabled = false;
 
         int ioctl_rc = -ENOSYS;
         fuse_conn_info* last_init_conn = nullptr;
@@ -100,6 +101,7 @@ namespace
         std::vector<std::string> calls;
 
         bool use_ino() const override { return use_ino_enabled; }
+        bool supports_readdir_plus() const override { return supports_readdir_plus_enabled; }
 
         void initialize(fuse_conn_info* conn, absl::FunctionRef<void(uint64_t)> enable_cap) override
         {
@@ -626,12 +628,14 @@ namespace
             REQUIRE(fake->calls == std::vector<std::string>{"vgetattr"});
         }
 
-        SUBCASE("use_ino() propagates through DelegateFuseHighLevelOps wrapper stack")
+        SUBCASE("use_ino() and supports_readdir_plus() propagate through DelegateFuseHighLevelOps "
+                "wrapper stack")
         {
             for (bool expected : {false, true})
             {
                 auto fake = std::make_shared<FakeFuseHighLevelOps>();
                 fake->use_ino_enabled = expected;
+                fake->supports_readdir_plus_enabled = expected;
                 auto hooked = std::make_shared<HookedFuseHighLevelOps>(
                     fake, std::make_shared<NoOpFuseHook>());
                 auto sensitive = std::make_shared<AllowSensitiveLoggingFuseHighLevelOps>(hooked);
@@ -642,6 +646,10 @@ namespace
                 REQUIRE(sensitive->use_ino() == expected);
                 REQUIRE(wrapped_ioctl->use_ino() == expected);
                 REQUIRE(wrapped_fuset->use_ino() == expected);
+                REQUIRE(hooked->supports_readdir_plus() == expected);
+                REQUIRE(sensitive->supports_readdir_plus() == expected);
+                REQUIRE(wrapped_ioctl->supports_readdir_plus() == expected);
+                REQUIRE(wrapped_fuset->supports_readdir_plus() == expected);
             }
         }
 
@@ -680,12 +688,24 @@ namespace
 
             uint64_t enabled = 0;
 #ifndef _WIN32
+            uint64_t disabled = 0;
             fuse_config cfg{};
             FuseHighLevelOpsBase::configure_init(
-                &fake, &conn, &cfg, [&](uint64_t cap) { enabled |= cap; });
+                &fake,
+                &conn,
+                &cfg,
+                [&](uint64_t cap) { enabled |= cap; },
+                [&](uint64_t cap) { disabled |= cap; });
             REQUIRE(cfg.hard_remove == 1);
             REQUIRE(cfg.nullpath_ok == 1);
             REQUIRE(cfg.use_ino == 1);
+#ifdef FUSE_CAP_READDIRPLUS
+            // fake.supports_readdir_plus_enabled defaults to false -> explicitly unset READDIRPLUS
+            REQUIRE((disabled & FUSE_CAP_READDIRPLUS) != 0);
+#endif
+#ifdef FUSE_CAP_READDIRPLUS_AUTO
+            REQUIRE((disabled & FUSE_CAP_READDIRPLUS_AUTO) != 0);
+#endif
 #if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
             REQUIRE(cfg.no_rofd_flush == 1);
             REQUIRE(conn.no_interrupt == 1);
@@ -731,7 +751,11 @@ namespace
 #ifndef _WIN32
             fuse_config cfg_empty{};
             FuseHighLevelOpsBase::configure_init(
-                &fake, &empty_conn, &cfg_empty, [&](uint64_t cap) { empty_enabled |= cap; });
+                &fake,
+                &empty_conn,
+                &cfg_empty,
+                [&](uint64_t cap) { empty_enabled |= cap; },
+                [](uint64_t) {});
 #else
             FuseHighLevelOpsBase::configure_init(
                 &fake, &empty_conn, [&](uint64_t cap) { empty_enabled |= cap; });
@@ -740,9 +764,17 @@ namespace
 
 #ifndef _WIN32
             fake.use_ino_enabled = false;
+            fake.supports_readdir_plus_enabled = true;
+            uint64_t disabled_when_rdp_supported = 0;
             fuse_config cfg_no_ino{};
-            FuseHighLevelOpsBase::configure_init(&fake, &conn, &cfg_no_ino, [](uint64_t) {});
+            FuseHighLevelOpsBase::configure_init(
+                &fake,
+                &conn,
+                &cfg_no_ino,
+                [](uint64_t) {},
+                [&](uint64_t cap) { disabled_when_rdp_supported |= cap; });
             REQUIRE(cfg_no_ino.use_ino == 0);
+            REQUIRE(disabled_when_rdp_supported == 0);
 
             // Exercise the cfg == nullptr guard path safely.
             fuse_conn_info null_cfg_conn{};
@@ -752,7 +784,11 @@ namespace
 #endif
             uint64_t null_cfg_enabled = 0;
             FuseHighLevelOpsBase::configure_init(
-                &fake, &null_cfg_conn, nullptr, [&](uint64_t cap) { null_cfg_enabled |= cap; });
+                &fake,
+                &null_cfg_conn,
+                nullptr,
+                [&](uint64_t cap) { null_cfg_enabled |= cap; },
+                [](uint64_t) {});
 #ifdef FUSE_CAP_ASYNC_READ
             REQUIRE((null_cfg_enabled & FUSE_CAP_ASYNC_READ) != 0);
 #endif

@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -2095,6 +2096,310 @@ namespace
             CHECK((st.st_mode & 0777) == 0700);
             CHECK(get_mtim(st).tv_sec == 1700000222);
 #endif
+        }
+
+        SUBCASE("initialize() negotiates READDIRPLUS and READDIRPLUS_AUTO only for unpadded repos")
+        {
+            testing::TempDir temp_dir("securefs_lite_init_rdp_");
+            auto root = temp_dir.os_service();
+
+            fuse_conn_info conn{};
+            uint64_t caps = 0;
+#if !defined(_WIN32)
+#ifdef FUSE_CAP_READDIRPLUS
+            caps |= FUSE_CAP_READDIRPLUS;
+#endif
+#ifdef FUSE_CAP_READDIRPLUS_AUTO
+            caps |= FUSE_CAP_READDIRPLUS_AUTO;
+#endif
+#endif
+#ifdef FSP_FUSE_CAP_READDIR_PLUS
+            caps |= FSP_FUSE_CAP_READDIR_PLUS;
+#endif
+            conn.capable = static_cast<unsigned int>(caps);
+#if !defined(_WIN32) && defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            conn.capable_ext = caps;
+#endif
+
+            // Unpadded repo enables READDIRPLUS + READDIRPLUS_AUTO when advertised
+            {
+                auto ops
+                    = make_lite_format_fuse_high_level_ops(root, make_params(0), MountOptions{});
+                uint64_t enabled = 0;
+                ops->initialize(&conn, [&](uint64_t cap) { enabled |= cap; });
+#if !defined(_WIN32)
+#ifdef FUSE_CAP_READDIRPLUS
+                CHECK((enabled & FUSE_CAP_READDIRPLUS) != 0);
+#endif
+#ifdef FUSE_CAP_READDIRPLUS_AUTO
+                CHECK((enabled & FUSE_CAP_READDIRPLUS_AUTO) != 0);
+#endif
+#endif
+#ifdef FSP_FUSE_CAP_READDIR_PLUS
+                CHECK((enabled & FSP_FUSE_CAP_READDIR_PLUS) != 0);
+#endif
+
+                // When kernel advertises zero capabilities, nothing is enabled
+                fuse_conn_info empty_conn{};
+                uint64_t empty_enabled = 0;
+                ops->initialize(&empty_conn, [&](uint64_t cap) { empty_enabled |= cap; });
+                CHECK(empty_enabled == 0);
+            }
+
+            // Padded repo (max_padding > 0) must NOT enable READDIRPLUS
+            {
+                auto ops
+                    = make_lite_format_fuse_high_level_ops(root, make_params(32), MountOptions{});
+                uint64_t enabled = 0;
+                ops->initialize(&conn, [&](uint64_t cap) { enabled |= cap; });
+                CHECK(enabled == 0);
+            }
+        }
+
+        SUBCASE("vreaddir READDIRPLUS populates exact virtual stats, skips dot/dotdot/symlinks, "
+                "fails closed on corrupt backing files, and supports dynamic toggling")
+        {
+            struct DirEntryRecord
+            {
+                fuse_stat st{};
+                FillDirFlags flags = FillDirFlags::kNone;
+            };
+            auto collect_dir = [](FuseHighLevelOpsBase& ops,
+                                  fuse_file_info* dir_fi,
+                                  ReaddirFlags flags,
+                                  const fuse_context* ctx)
+            {
+                std::map<std::string, DirEntryRecord> out;
+                REQUIRE(ops.vreaddir(
+                            "/",
+                            [&](const char* name,
+                                const fuse_stat* st,
+                                fuse_off_t,
+                                FillDirFlags fill_flags) -> int
+                            {
+                                DirEntryRecord rec{};
+                                if (st != nullptr)
+                                {
+                                    rec.st = *st;
+                                }
+                                rec.flags = fill_flags;
+                                out[name] = rec;
+                                return 0;
+                            },
+                            0,
+                            dir_fi,
+                            flags,
+                            ctx)
+                        == 0);
+                return out;
+            };
+
+            // 1. Unpadded Lite repo with short names, long names (>128 B), subdir, symlink,
+            //    corrupted regular files, and foreign/undecryptable backing entries.
+            {
+                testing::TempDir temp_dir("securefs_lite_rdp_unpadded_");
+                auto root = temp_dir.os_service();
+                auto params = make_params(0);
+                params.mutable_lite_format_params()->set_long_name_threshold(128);
+                params.mutable_lite_format_params()->set_long_name_suffix("...");
+                auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+                fuse_context ctx{};
+
+                auto write_file = [&](const std::string& vpath, size_t size)
+                {
+                    fuse_file_info fi{};
+                    REQUIRE(ops->vcreate(vpath.c_str(), 0644, &fi, &ctx) == 0);
+                    if (size > 0)
+                    {
+                        std::string payload(size, 'x');
+                        REQUIRE(ops->vwrite(vpath.c_str(), payload.data(), size, 0, &fi, &ctx)
+                                == static_cast<int>(size));
+                    }
+                    REQUIRE(ops->vrelease(vpath.c_str(), &fi, &ctx) == 0);
+                };
+
+                write_file("/empty.bin", 0);
+                write_file("/one.bin", 1);
+                write_file("/block.bin", 4096);
+                write_file("/multi.bin", 13000);
+                REQUIRE(ops->vmkdir("/subdir", 0755, &ctx) == 0);
+
+                const std::string long_file_name = std::string(140, 'a') + ".bin";
+                const std::string long_dir_name = std::string(140, 'd');
+                write_file("/" + long_file_name, 5000);
+                REQUIRE(ops->vmkdir(("/" + long_dir_name).c_str(), 0755, &ctx) == 0);
+
+#ifndef _WIN32
+                REQUIRE(ops->vsymlink("empty.bin", "/sym_valid", &ctx) == 0);
+                REQUIRE(ops->vsymlink("missing_target", "/sym_dangling", &ctx) == 0);
+#endif
+
+                // Create 3 files then corrupt their physical backing files on disk:
+                // 0 bytes, 10 bytes (< 16-byte ID), and 16 + 5 bytes (truncated trailing block)
+                write_file("/corrupt0.bin", 16);
+                write_file("/corrupt10.bin", 16);
+                write_file("/corrupt_trail.bin", 16);
+
+                NameNormalizationFlags nflags{};
+                nflags.long_name_threshold = 128;
+                nflags.long_name_suffix = "...";
+                key_type raw_name_key{};
+                std::memcpy(raw_name_key.data(),
+                            params.lite_format_params().name_key().data(),
+                            raw_name_key.size());
+                auto trans = make_name_translator(
+                    nflags, StrongType<key_type, tNameMasterKey>(raw_name_key));
+                auto corrupt_backing = [&](const char* vpath, length_type phys_len)
+                {
+                    auto phys = trans->encrypt_full_path(vpath, nullptr);
+                    auto s = root->open_file_stream(phys, O_RDWR, 0);
+                    s->resize(phys_len);
+                    s->flush();
+                };
+                corrupt_backing("/corrupt0.bin", 0);
+                corrupt_backing("/corrupt10.bin", 10);
+                corrupt_backing("/corrupt_trail.bin", 16 + 5);
+
+                // Plant foreign dotfile and undecryptable backing file
+                {
+                    auto s = root->open_file_stream(".foreign", O_RDWR | O_CREAT | O_TRUNC, 0644);
+                    s->write("ignored", 0, 7);
+                    auto s2 = root->open_file_stream(
+                        "not_valid_base32!!!", O_RDWR | O_CREAT | O_TRUNC, 0644);
+                    s2->write("ignored", 0, 7);
+                }
+
+                fuse_file_info dir_fi{};
+                REQUIRE(ops->vopendir("/", &dir_fi, &ctx) == 0);
+
+                // Pass 1: ReaddirFlags::kPlus
+                auto plus_entries = collect_dir(*ops, &dir_fi, ReaddirFlags::kPlus, &ctx);
+
+                // Foreign and undecryptable files must be hidden
+                CHECK(plus_entries.count(".foreign") == 0);
+                CHECK(plus_entries.count("not_valid_base32!!!") == 0);
+
+                // "." and ".." MUST always get FillDirFlags::kNone (never host parent stat)
+                REQUIRE(plus_entries.count(".") == 1);
+                REQUIRE(plus_entries.count("..") == 1);
+                CHECK(plus_entries["."].flags == FillDirFlags::kNone);
+                CHECK(plus_entries[".."].flags == FillDirFlags::kNone);
+
+                // Valid regular files (short and long) get FillDirFlags::kPlus + exact vgetattr
+                // size
+                for (const auto& kv :
+                     std::vector<std::pair<std::string, fuse_off_t>>{{"empty.bin", 0},
+                                                                     {"one.bin", 1},
+                                                                     {"block.bin", 4096},
+                                                                     {"multi.bin", 13000},
+                                                                     {long_file_name, 5000}})
+                {
+                    const auto& name = kv.first;
+                    const auto expected_size = kv.second;
+                    CAPTURE(name);
+                    REQUIRE(plus_entries.count(name) == 1);
+                    CHECK(plus_entries[name].flags == FillDirFlags::kPlus);
+                    CHECK((plus_entries[name].st.st_mode & S_IFMT) == S_IFREG);
+                    CHECK(plus_entries[name].st.st_size == expected_size);
+
+                    fuse_stat getattr_st{};
+                    const std::string vpath = "/" + name;
+                    REQUIRE(ops->vgetattr(vpath.c_str(), &getattr_st, nullptr, &ctx) == 0);
+                    CHECK(plus_entries[name].st.st_size == getattr_st.st_size);
+                    CHECK(plus_entries[name].st.st_mode == getattr_st.st_mode);
+#ifndef _WIN32
+                    CHECK(plus_entries[name].st.st_ino == getattr_st.st_ino);
+#endif
+                }
+
+                // Directories (short and long) get FillDirFlags::kPlus matching vgetattr
+                for (const std::string& dname : {std::string("subdir"), long_dir_name})
+                {
+                    CAPTURE(dname);
+                    REQUIRE(plus_entries.count(dname) == 1);
+                    CHECK(plus_entries[dname].flags == FillDirFlags::kPlus);
+                    CHECK((plus_entries[dname].st.st_mode & S_IFMT) == S_IFDIR);
+                    fuse_stat getattr_st{};
+                    const std::string vpath = "/" + dname;
+                    REQUIRE(ops->vgetattr(vpath.c_str(), &getattr_st, nullptr, &ctx) == 0);
+                    CHECK(plus_entries[dname].st.st_mode == getattr_st.st_mode);
+#ifndef _WIN32
+                    CHECK(plus_entries[dname].st.st_ino == getattr_st.st_ino);
+#endif
+                }
+
+#ifndef _WIN32
+                // Symlinks MUST get FillDirFlags::kNone so vgetattr decrypts target length
+                for (const char* sname : {"sym_valid", "sym_dangling"})
+                {
+                    CAPTURE(sname);
+                    REQUIRE(plus_entries.count(sname) == 1);
+                    CHECK(plus_entries[sname].flags == FillDirFlags::kNone);
+                    CHECK(plus_entries[sname].st.st_size == 0);
+                }
+#endif
+
+                // Corrupted regular files MUST get FillDirFlags::kNone + st_size == 0 (fail-closed)
+                for (const char* cname : {"corrupt0.bin", "corrupt10.bin", "corrupt_trail.bin"})
+                {
+                    CAPTURE(cname);
+                    REQUIRE(plus_entries.count(cname) == 1);
+                    CHECK(plus_entries[cname].flags == FillDirFlags::kNone);
+                    CHECK(plus_entries[cname].st.st_size == 0);
+
+                    fuse_stat bad_st{};
+                    const std::string vpath = std::string("/") + cname;
+                    CHECK_THROWS_AS(ops->vgetattr(vpath.c_str(), &bad_st, nullptr, &ctx),
+                                    LiteMessageVerificationException);
+                }
+
+                // Pass 2 (SAME open handle): ReaddirFlags::kNone -> all entries get kNone
+                auto plain_entries = collect_dir(*ops, &dir_fi, ReaddirFlags::kNone, &ctx);
+                CHECK(plain_entries.size() == plus_entries.size());
+                for (const auto& kv : plain_entries)
+                {
+                    const auto& name = kv.first;
+                    CAPTURE(name);
+                    CHECK(kv.second.flags == FillDirFlags::kNone);
+                }
+
+                // Pass 3 (SAME open handle): ReaddirFlags::kPlus again -> kPlus resumes cleanly
+                auto plus_again = collect_dir(*ops, &dir_fi, ReaddirFlags::kPlus, &ctx);
+                CHECK(plus_again["multi.bin"].flags == FillDirFlags::kPlus);
+                CHECK(plus_again["multi.bin"].st.st_size == 13000);
+                CHECK(plus_again["subdir"].flags == FillDirFlags::kPlus);
+
+                REQUIRE(ops->vreleasedir("/", &dir_fi, &ctx) == 0);
+            }
+
+            // 2. Padded Lite repo (max_padding > 0): ALWAYS emits FillDirFlags::kNone even when
+            //    ReaddirFlags::kPlus is explicitly passed
+            {
+                testing::TempDir temp_dir("securefs_lite_rdp_padded_");
+                auto root = temp_dir.os_service();
+                auto ops
+                    = make_lite_format_fuse_high_level_ops(root, make_params(32), MountOptions{});
+                fuse_context ctx{};
+
+                fuse_file_info fi{};
+                REQUIRE(ops->vcreate("/padded.bin", 0644, &fi, &ctx) == 0);
+                REQUIRE(ops->vwrite("/padded.bin", "hello", 5, 0, &fi, &ctx) == 5);
+                REQUIRE(ops->vrelease("/padded.bin", &fi, &ctx) == 0);
+                REQUIRE(ops->vmkdir("/pdir", 0755, &ctx) == 0);
+
+                fuse_file_info dir_fi{};
+                REQUIRE(ops->vopendir("/", &dir_fi, &ctx) == 0);
+                auto entries = collect_dir(*ops, &dir_fi, ReaddirFlags::kPlus, &ctx);
+                REQUIRE(entries.count("padded.bin") == 1);
+                REQUIRE(entries.count("pdir") == 1);
+                for (const auto& kv : entries)
+                {
+                    const auto& name = kv.first;
+                    CAPTURE(name);
+                    CHECK(kv.second.flags == FillDirFlags::kNone);
+                }
+                REQUIRE(ops->vreleasedir("/", &dir_fi, &ctx) == 0);
+            }
         }
     }
 }    // namespace

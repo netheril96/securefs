@@ -310,6 +310,16 @@ public:
 
     void rewind() override { ::rewinddir(m_dir); }
 
+    bool stat_entry(const std::string& name, fuse_stat* st) const override
+    {
+        if (!m_dir || !st)
+            return false;
+        int fd = ::dirfd(m_dir);
+        if (fd < 0)
+            return false;
+        return ::fstatat(fd, name.c_str(), st, AT_SYMLINK_NOFOLLOW) == 0;
+    }
+
     void fstat(fuse_stat* st) const override
     {
         if (!st)

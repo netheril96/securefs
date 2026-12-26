@@ -49,7 +49,8 @@ public:
     static void configure_init(FuseHighLevelOpsBase* op,
                                fuse_conn_info* conn,
                                fuse_config* cfg,
-                               absl::FunctionRef<void(uint64_t)> enable_cap);
+                               absl::FunctionRef<void(uint64_t)> enable_cap,
+                               absl::FunctionRef<void(uint64_t)> disable_cap);
 #else
     static void configure_init(FuseHighLevelOpsBase* op,
                                fuse_conn_info* conn,
@@ -73,6 +74,7 @@ public:
 
     virtual bool allow_sensitive_logging() const { return false; }
     virtual bool use_ino() const { return false; }
+    virtual bool supports_readdir_plus() const { return false; }
 
     virtual void initialize(fuse_conn_info* info, absl::FunctionRef<void(uint64_t)> enable_cap) = 0;
 
@@ -316,6 +318,7 @@ public:
 
     bool allow_sensitive_logging() const override;
     bool use_ino() const override;
+    bool supports_readdir_plus() const override;
     void initialize(fuse_conn_info* info, absl::FunctionRef<void(uint64_t)> enable_cap) override;
     bool has_statfs() const override;
     int vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx) override;
