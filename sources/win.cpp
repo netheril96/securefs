@@ -1171,6 +1171,10 @@ public:
         m_is_initial = true;
     }
 
+    bool next_populates_full_stat() const noexcept override { return true; }
+
+    bool stat_entry(const std::string&, fuse_stat*) const override { return false; }
+
     void fstat(fuse_stat* st) const override
     {
         if (!st)
@@ -1240,6 +1244,7 @@ public:
             *name = narrow_string(m_data.cFileName);
         if (st)
         {
+            memset(st, 0, sizeof(*st));
             if (m_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
             {
                 st->st_mode = 0777 | S_IFLNK;

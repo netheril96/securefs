@@ -189,6 +189,46 @@ namespace
         CHECK_THROWS_AS(traverser->fstat(nullptr), VFSException);
     }
 
+    TEST_CASE("UnixDirectoryTraverser::stat_entry stats files, dirs, symlinks (nofollow), and "
+              "returns false on missing")
+    {
+        testing::TempDir temp_dir("securefs_unix_stat_entry_");
+        auto os_service_ptr = temp_dir.os_service();
+        OSService& os_service = *os_service_ptr;
+
+        {
+            auto s = os_service.open_file_stream("regular.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+            s->write("0123456789", 0, 10);
+        }
+        os_service.mkdir("child_dir", 0755);
+        os_service.symlink("regular.bin", "link_to_file");
+        os_service.symlink("does_not_exist", "dangling_link");
+
+        auto traverser = os_service.create_traverser(".");
+        REQUIRE(traverser != nullptr);
+        CHECK_FALSE(traverser->next_populates_full_stat());
+
+        fuse_stat st{};
+        REQUIRE(traverser->stat_entry("regular.bin", &st));
+        CHECK((st.st_mode & S_IFMT) == S_IFREG);
+        CHECK(st.st_size == 10);
+
+        REQUIRE(traverser->stat_entry("child_dir", &st));
+        CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+
+        // AT_SYMLINK_NOFOLLOW: reports S_IFLNK even when pointing to an existing regular file
+        REQUIRE(traverser->stat_entry("link_to_file", &st));
+        CHECK((st.st_mode & S_IFMT) == S_IFLNK);
+
+        // Dangling symlink still stats cleanly as S_IFLNK
+        REQUIRE(traverser->stat_entry("dangling_link", &st));
+        CHECK((st.st_mode & S_IFMT) == S_IFLNK);
+
+        // Missing entry and nullptr st return false without throwing
+        CHECK_FALSE(traverser->stat_entry("missing_entry", &st));
+        CHECK_FALSE(traverser->stat_entry("regular.bin", nullptr));
+    }
+
     TEST_CASE("Unix OSService::execute_child_process_with_data and is_process_running")
     {
         testing::TempDir temp_dir("securefs_child_");

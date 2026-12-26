@@ -687,19 +687,9 @@ namespace
     class DirectoryImpl : public Directory
     {
     public:
-        DirectoryImpl(std::string dir_abs_path,
-                      NameTranslator& name_trans,
-                      StreamOpener& opener,
-                      bool readdir_plus)
-            : dir_abs_path_(std::move(dir_abs_path))
-            , name_trans_(name_trans)
-            , opener_(opener)
-            , readdir_plus_(readdir_plus)
+        DirectoryImpl(std::string dir_abs_path, NameTranslator& name_trans, StreamOpener& opener)
+            : dir_abs_path_(std::move(dir_abs_path)), name_trans_(name_trans), opener_(opener)
         {
-            if (readdir_plus && !opener_.can_compute_virtual_size())
-            {
-                throw_runtime_error("Readdir plus should only be used without padding");
-            }
             under_traverser_ = OSService::get_default().create_traverser(dir_abs_path_);
         }
 
@@ -723,12 +713,25 @@ namespace
             under_traverser_->utimens(ts);
         }
 
-        bool next(std::string* name, fuse_stat* stbuf) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+        bool next(std::string* name,
+                  fuse_stat* stbuf,
+                  bool request_plus,
+                  bool* out_has_full_stat) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
         {
+            const bool do_plus
+                = request_plus && stbuf != nullptr && opener_.can_compute_virtual_size();
             std::string under_name;
 
             while (true)
             {
+                if (out_has_full_stat)
+                {
+                    *out_has_full_stat = false;
+                }
+                if (stbuf)
+                {
+                    memset(stbuf, 0, sizeof(*stbuf));
+                }
                 if (!under_traverser_->next(&under_name, stbuf))
                     return false;
                 if (!name)
@@ -736,89 +739,171 @@ namespace
 
                 if (under_name.empty())
                     continue;
+
+                // Never call stat_entry() on "." or "..": on mount root "/", fstatat(dirfd, "..")
+                // would stat the host parent directory outside the encrypted repository. Always
+                // emit FillDirFlags::kNone for "." and "..".
                 if (under_name == "." || under_name == "..")
                 {
-                    if (name)
-                        name->swap(under_name);
-                    return true;
-                }
-                if (stbuf && readdir_plus_ && (stbuf->st_mode & S_IFMT) == S_IFREG)
-                {
-                    stbuf->st_size = opener_.compute_virtual_size(stbuf->st_size);
-                }
-                if (name_trans_.is_no_op())
-                {
-                    // Plain text name mode
                     name->swap(under_name);
                     return true;
                 }
-                if (under_name[0] == '.')
-                    continue;
-                try
+
+                // Filter and decrypt names BEFORE calling stat_entry(), so dotfiles
+                // (.long_names.db, .securefs.json, foreign files) and undecryptable entries never
+                // incur an extra fstatat().
+                std::string virtual_name;
+                if (name_trans_.is_no_op())
                 {
-                    // Returning false skips foreign/undecryptable physical entries (InvalidNameTag)
-                    // and missing/corrupt .long_names.db lookups instead of returning true with a
-                    // stale *name or throwing std::bad_variant_access.
-                    bool ok = std::visit(
-                        Overload{
-                            [&](std::string&& decoded)
-                            {
-                                decoded.swap(*name);
-                                return true;
-                            },
-                            [](const InvalidNameTag&) { return false; },
-                            [&](const LongNameTag&) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
-                            {
-                                constexpr size_t kMaxEncryptedLongNameSize = 65536;
-                                auto&& table = lazy_get_table();
-                                std::string encrypted_name;
+                    // Plain text name mode
+                    virtual_name = under_name;
+                }
+                else
+                {
+                    if (under_name[0] == '.')
+                        continue;
+                    try
+                    {
+                        // Returning false skips foreign/undecryptable physical entries
+                        // (InvalidNameTag) and missing/corrupt .long_names.db lookups instead of
+                        // returning true with a stale *name or throwing std::bad_variant_access.
+                        bool ok = std::visit(
+                            Overload{
+                                [&](std::string&& decoded)
                                 {
-                                    LockGuard<LongNameLookupTable> lg(table);
-                                    encrypted_name = table.lookup(under_name);
-                                }
-                                if (encrypted_name.empty())
+                                    decoded.swap(virtual_name);
+                                    return true;
+                                },
+                                [](const InvalidNameTag&) { return false; },
+                                [&](const LongNameTag&) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
                                 {
-                                    return false;
-                                }
-                                if (encrypted_name.size() > kMaxEncryptedLongNameSize)
-                                {
-                                    WARN_LOG("Skipping oversized long-name mapping for %s/%s "
-                                             "(size %zu)",
-                                             dir_abs_path_,
-                                             under_name,
-                                             encrypted_name.size());
-                                    return false;
-                                }
-                                auto decoded = name_trans_.decrypt_path_component(encrypted_name);
-                                if (auto* str = std::get_if<std::string>(&decoded))
-                                {
-                                    if (!name_trans_.verify_long_name_mapping(under_name, *str))
+                                    constexpr size_t kMaxEncryptedLongNameSize = 65536;
+                                    auto&& table = lazy_get_table();
+                                    std::string encrypted_name;
                                     {
-                                        WARN_LOG("Skipping unverified long-name mapping "
-                                                 "for %s/%s",
-                                                 dir_abs_path_,
-                                                 under_name);
+                                        LockGuard<LongNameLookupTable> lg(table);
+                                        encrypted_name = table.lookup(under_name);
+                                    }
+                                    if (encrypted_name.empty())
+                                    {
                                         return false;
                                     }
-                                    str->swap(*name);
-                                    return true;
-                                }
-                                return false;
-                            }},
-                        name_trans_.decrypt_path_component(under_name));
-                    if (!ok)
+                                    if (encrypted_name.size() > kMaxEncryptedLongNameSize)
+                                    {
+                                        WARN_LOG("Skipping oversized long-name mapping for %s/%s "
+                                                 "(size %zu)",
+                                                 dir_abs_path_,
+                                                 under_name,
+                                                 encrypted_name.size());
+                                        return false;
+                                    }
+                                    auto decoded
+                                        = name_trans_.decrypt_path_component(encrypted_name);
+                                    if (auto* str = std::get_if<std::string>(&decoded))
+                                    {
+                                        if (!name_trans_.verify_long_name_mapping(under_name, *str))
+                                        {
+                                            WARN_LOG("Skipping unverified long-name mapping "
+                                                     "for %s/%s",
+                                                     dir_abs_path_,
+                                                     under_name);
+                                            return false;
+                                        }
+                                        str->swap(virtual_name);
+                                        return true;
+                                    }
+                                    return false;
+                                }},
+                            name_trans_.decrypt_path_component(under_name));
+                        if (!ok)
+                        {
+                            continue;
+                        }
+                    }
+                    catch (const std::exception& e)
                     {
+                        WARN_LOG("Skipping filename %s/%s due to exception in decoding: %s",
+                                 dir_abs_path_,
+                                 under_name,
+                                 e.what());
                         continue;
                     }
                 }
-                catch (const std::exception& e)
+
+                if (do_plus)
                 {
-                    WARN_LOG("Skipping filename %s/%s due to exception in decoding: %s",
-                             dir_abs_path_,
-                             under_name,
-                             e.what());
-                    continue;
+                    const fuse_mode_t d_type_mode = stbuf->st_mode & S_IFMT;
+                    // Symlinks require readlink + AES-SIV decryption to compute virtual target
+                    // length; skip stat_entry() when d_type is already DT_LNK and let getattr
+                    // handle them with FillDirFlags::kNone.
+                    if (d_type_mode == S_IFLNK)
+                    {
+                        stbuf->st_size = 0;
+                    }
+                    else
+                    {
+                        bool have_stat = under_traverser_->next_populates_full_stat();
+                        if (!have_stat)
+                        {
+                            fuse_stat full_st{};
+                            if (under_traverser_->stat_entry(under_name, &full_st))
+                            {
+                                *stbuf = full_st;
+                                have_stat = true;
+                            }
+                            else
+                            {
+                                // Concurrent unlink/rename race: fall back to getattr (kNone).
+                                stbuf->st_size = 0;
+                            }
+                        }
+
+                        if (have_stat)
+                        {
+                            const fuse_mode_t actual_type = stbuf->st_mode & S_IFMT;
+                            if (actual_type == S_IFDIR)
+                            {
+                                if (out_has_full_stat)
+                                {
+                                    *out_has_full_stat = true;
+                                }
+                            }
+                            else if (actual_type == S_IFREG)
+                            {
+                                const bool too_small = stbuf->st_size < static_cast<fuse_off_t>(
+                                                           lite::AESGCMCryptStream::get_id_size());
+                                const bool bad_trailing = !too_small
+                                    && opener_.has_corrupted_trailing_block(
+                                        static_cast<length_type>(stbuf->st_size));
+                                if (too_small || bad_trailing)
+                                {
+                                    // Fail-closed: emit FillDirFlags::kNone with st_size == 0 so
+                                    // vgetattr/vopen handles verification failure (-EPERM) or
+                                    // --insecure mode consistently.
+                                    stbuf->st_size = 0;
+                                }
+                                else
+                                {
+                                    stbuf->st_size
+                                        = static_cast<fuse_off_t>(opener_.compute_virtual_size(
+                                            static_cast<length_type>(stbuf->st_size)));
+                                    if (out_has_full_stat)
+                                    {
+                                        *out_has_full_stat = true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                // S_IFLNK (discovered after DT_UNKNOWN stat) or special file:
+                                // let vgetattr handle it.
+                                stbuf->st_size = 0;
+                            }
+                        }
+                    }
                 }
+
+                name->swap(virtual_name);
                 return true;
             }
         }
@@ -842,7 +927,6 @@ namespace
         std::unique_ptr<DirectoryTraverser> under_traverser_ ABSL_GUARDED_BY(*this);
         NameTranslator& name_trans_;
         StreamOpener& opener_;
-        bool readdir_plus_;
     };
 
     Base* get_base(fuse_file_info* info)
@@ -899,13 +983,41 @@ void FuseHighLevelOps::initialize(fuse_conn_info* info,
 {
     (void)info;
     (void)enable_cap;
+    // READDIRPLUS is deliberately disabled when max_padding_size > 0: computing exact virtual
+    // plaintext st_size for padded files requires opening each file and reading its 16-byte ID
+    // header to derive the per-file random padding length, which negates READDIRPLUS's benefit.
+    if (!opener_->can_compute_virtual_size() || info == nullptr)
+    {
+        return;
+    }
+    auto is_capable = [info](uint64_t cap) -> bool
+    {
+#if !defined(_WIN32) && defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+        return (info->capable_ext & cap) != 0 || (static_cast<uint64_t>(info->capable) & cap) != 0;
+#else
+        return (static_cast<uint64_t>(info->capable) & cap) != 0;
+#endif
+    };
 #ifdef FSP_FUSE_CAP_READDIR_PLUS
-    if (opener_->can_compute_virtual_size()
-        && (static_cast<uint64_t>(info->capable) & FSP_FUSE_CAP_READDIR_PLUS) != 0)
+    if (is_capable(FSP_FUSE_CAP_READDIR_PLUS))
     {
         enable_cap(FSP_FUSE_CAP_READDIR_PLUS);
         read_dir_plus_ = true;
     }
+#endif
+#ifndef _WIN32
+#ifdef FUSE_CAP_READDIRPLUS
+    if (is_capable(FUSE_CAP_READDIRPLUS))
+    {
+        enable_cap(FUSE_CAP_READDIRPLUS);
+    }
+#endif
+#ifdef FUSE_CAP_READDIRPLUS_AUTO
+    if (is_capable(FUSE_CAP_READDIRPLUS_AUTO))
+    {
+        enable_cap(FUSE_CAP_READDIRPLUS_AUTO);
+    }
+#endif
 #endif
 }
 
@@ -1014,8 +1126,7 @@ int FuseHighLevelOps::vopendir(const char* path, fuse_file_info* info, const fus
     auto dir = std::make_unique<DirectoryImpl>(
         root_->norm_path_narrowed(name_trans_->encrypt_full_path(path, nullptr)),
         *name_trans_,
-        *opener_,
-        read_dir_plus_);
+        *opener_);
     info->fh = reinterpret_cast<uintptr_t>(dir.release());
     return 0;
 }
@@ -1031,17 +1142,21 @@ int FuseHighLevelOps::vreaddir(const char* path,
                                ReaddirFlags flags,
                                const fuse_context* ctx)
 {
-    (void)flags;
     auto dir = get_dir_checked(info);
     LockGuard<Directory> lg(*dir);
 
+    const bool want_plus
+        = opener_->can_compute_virtual_size() && ((flags == ReaddirFlags::kPlus) || read_dir_plus_);
+
     std::string name;
     fuse_stat st{};
+    bool has_full_stat = false;
     dir->rewind();
 
-    while (dir->next(&name, &st))
+    while (dir->next(&name, &st, want_plus, &has_full_stat))
     {
-        int rc = filler(name.c_str(), &st, 0, FillDirFlags::kNone);
+        const FillDirFlags fill_flags = has_full_stat ? FillDirFlags::kPlus : FillDirFlags::kNone;
+        int rc = filler(name.c_str(), &st, 0, fill_flags);
         if (rc != 0)
         {
             return -std::abs(rc);

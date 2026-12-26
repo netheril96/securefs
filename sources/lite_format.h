@@ -138,7 +138,9 @@ public:
     void unlock() noexcept override ABSL_UNLOCK_FUNCTION() { m_lock.unlock(); }
     Directory* as_dir() noexcept override { return this; }
 
-    virtual bool next(std::string* name, fuse_stat* st) ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
+    virtual bool next(std::string* name, fuse_stat* st, bool request_plus, bool* out_has_full_stat)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+        = 0;
     virtual void rewind() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) = 0;
 };
 
@@ -368,6 +370,7 @@ public:
     }
 
     bool use_ino() const override { return use_ino_; }
+    bool supports_readdir_plus() const override { return opener_->can_compute_virtual_size(); }
 
     bool has_symlink() const override { return !is_windows(); }
     bool has_readlink() const override { return !is_windows(); }

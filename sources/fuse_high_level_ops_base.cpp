@@ -571,7 +571,8 @@ namespace
 void FuseHighLevelOpsBase::configure_init(FuseHighLevelOpsBase* op,
                                           fuse_conn_info* conn,
                                           fuse_config* cfg,
-                                          absl::FunctionRef<void(uint64_t)> enable_cap)
+                                          absl::FunctionRef<void(uint64_t)> enable_cap,
+                                          absl::FunctionRef<void(uint64_t)> disable_cap)
 {
     if (cfg != nullptr)
     {
@@ -612,6 +613,19 @@ void FuseHighLevelOpsBase::configure_init(FuseHighLevelOpsBase* op,
 #endif
 #ifdef FUSE_CAP_PARALLEL_DIROPS
     enable_if_capable(conn, FUSE_CAP_PARALLEL_DIROPS, enable_cap);
+#endif
+#ifdef FUSE_CAP_READDIRPLUS
+    if (!op->supports_readdir_plus())
+    {
+        // libfuse3 enables FUSE_CAP_READDIRPLUS and FUSE_CAP_READDIRPLUS_AUTO by default whenever
+        // readdir() is registered. Explicitly unset them for filesystems that do not populate
+        // READDIRPLUS entries (Full format, padded Lite repos) so the kernel sends compact
+        // FUSE_READDIR requests instead of FUSE_READDIRPLUS.
+        disable_cap(FUSE_CAP_READDIRPLUS);
+#ifdef FUSE_CAP_READDIRPLUS_AUTO
+        disable_cap(FUSE_CAP_READDIRPLUS_AUTO);
+#endif
+    }
 #endif
 
     // Deliberately declined FUSE 3 capabilities (do NOT enable by default):
@@ -707,10 +721,18 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
             info->want |= static_cast<unsigned int>(cap);
 #endif
         };
+        auto disable_cap = [info](uint64_t cap)
+        {
+#if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)
+            fuse_unset_feature_flag(info, cap);
+#else
+            info->want &= ~static_cast<unsigned int>(cap);
+#endif
+        };
         auto op = static_cast<FuseHighLevelOpsBase*>(fuse_get_context()->private_data);
         try
         {
-            configure_init(op, info, cfg, enable_cap);
+            configure_init(op, info, cfg, enable_cap, disable_cap);
             INFO_LOG("Fuse operations initialized");
             TRACE_LOG("Initalize with fuse op class %s", typeid(*op).name());
         }
@@ -809,6 +831,10 @@ bool DelegateFuseHighLevelOps::allow_sensitive_logging() const
 }
 
 bool DelegateFuseHighLevelOps::use_ino() const { return delegate_->use_ino(); }
+bool DelegateFuseHighLevelOps::supports_readdir_plus() const
+{
+    return delegate_->supports_readdir_plus();
+}
 
 void DelegateFuseHighLevelOps::initialize(fuse_conn_info* info,
                                           absl::FunctionRef<void(uint64_t)> enable_cap)
