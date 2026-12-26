@@ -131,6 +131,39 @@ void FuseTracer::print(FILE* fp, const WrappedFuseArg& arg)
             {
                 absl::FPrintF(fp, "%p", value);
             }
+            else if constexpr (std::is_same_v<decltype(value), ReaddirFlags>)
+            {
+                switch (value)
+                {
+                case ReaddirFlags::kNone:
+                    absl::FPrintF(fp, "ReaddirFlags::kNone");
+                    break;
+                case ReaddirFlags::kPlus:
+                    absl::FPrintF(fp, "ReaddirFlags::kPlus");
+                    break;
+                default:
+                    absl::FPrintF(fp, "ReaddirFlags(%#x)", static_cast<unsigned int>(value));
+                    break;
+                }
+            }
+            else if constexpr (std::is_same_v<decltype(value), RenameFlags>)
+            {
+                switch (value)
+                {
+                case RenameFlags::kNone:
+                    absl::FPrintF(fp, "RenameFlags::kNone");
+                    break;
+                case RenameFlags::kNoReplace:
+                    absl::FPrintF(fp, "RenameFlags::kNoReplace");
+                    break;
+                case RenameFlags::kExchange:
+                    absl::FPrintF(fp, "RenameFlags::kExchange");
+                    break;
+                default:
+                    absl::FPrintF(fp, "RenameFlags(%#x)", static_cast<unsigned int>(value));
+                    break;
+                }
+            }
             else if constexpr (std::is_pointer_v<decltype(value)>)
             {
                 if (value == nullptr)

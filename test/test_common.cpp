@@ -215,15 +215,14 @@ namespace
         DEFER(op.vreleasedir(path, &info, nullptr));
         REQUIRE(op.vreaddir(
                     path,
-                    &result,
-                    [](void* buf, const char* name, const fuse_stat* st, fuse_off_t off)
+                    [&result](const char* name, const fuse_stat* st, fuse_off_t, FillDirFlags)
                     {
-                        static_cast<ListDirResult*>(buf)->emplace_back(name,
-                                                                       st ? *st : fuse_stat{});
+                        result.emplace_back(name, st ? *st : fuse_stat{});
                         return 0;
                     },
                     0,
                     &info,
+                    ReaddirFlags::kNone,
                     nullptr)
                 == 0);
         std::sort(result.begin(),
@@ -319,7 +318,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         REQUIRE(ops.vrelease(nullptr, &info, &ctx) == 0);
 
         fuse_stat st{};
-        REQUIRE(ops.vgetattr("/hello", &st, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/hello", &st, nullptr, &ctx) == 0);
         CHECK((st.st_mode & S_IFMT) == S_IFREG);
         CHECK(st.st_size == 0);
 
@@ -353,7 +352,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
                 == written.size());
 
         fuse_stat st{};
-        CHECK(ops.vfgetattr(nullptr, &st, &write_info, &ctx) == 0);
+        CHECK(ops.vgetattr(nullptr, &st, &write_info, &ctx) == 0);
         CHECK(st.st_size == written.size() + 1);
 
         std::thread concurrent_read_thread(
@@ -389,11 +388,16 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
     }
     CHECK(names(listdir(ops, "/")) == std::vector<std::string>{".", "..", "aBc", "cbd"});
 
-    REQUIRE(ops.vrename("/aBc", absl::StrCat("/cbd/", kLongFileNameExample2).c_str(), &ctx) == 0);
+    REQUIRE(
+        ops.vrename(
+            "/aBc", absl::StrCat("/cbd/", kLongFileNameExample2).c_str(), RenameFlags::kNone, &ctx)
+        == 0);
     {
         fuse_stat st{};
-        REQUIRE(ops.vgetattr("/abc", &st, &ctx) == -ENOENT);
-        REQUIRE(ops.vgetattr(absl::StrCat("/cbd/", kLongFileNameExample2).c_str(), &st, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/abc", &st, nullptr, &ctx) == -ENOENT);
+        REQUIRE(
+            ops.vgetattr(absl::StrCat("/cbd/", kLongFileNameExample2).c_str(), &st, nullptr, &ctx)
+            == 0);
         CHECK((st.st_mode & S_IFMT) == S_IFDIR);
         CHECK(names(listdir(ops, "/cbd"))
               == std::vector<std::string>{".", "..", std::string(kLongFileNameExample2)});
@@ -401,15 +405,22 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
     {
         REQUIRE(ops.vrename(absl::StrCat("/cbd/", kLongFileNameExample2).c_str(),
                             absl::StrCat("/cbd/", kLongFileNameExample1).c_str(),
+                            RenameFlags::kNone,
                             &ctx)
                 == 0);
         CHECK(names(listdir(ops, "/cbd"))
               == std::vector<std::string>{".", "..", std::string(kLongFileNameExample1)});
     }
     {
-        REQUIRE(ops.vrename(absl::StrCat("/cbd/", kLongFileNameExample1).c_str(), "/000", &ctx)
+        REQUIRE(ops.vrename(absl::StrCat("/cbd/", kLongFileNameExample1).c_str(),
+                            "/000",
+                            RenameFlags::kNone,
+                            &ctx)
                 == 0);
-        REQUIRE(ops.vrename("/000", absl::StrCat("/cbd/", kLongFileNameExample2).c_str(), &ctx)
+        REQUIRE(ops.vrename("/000",
+                            absl::StrCat("/cbd/", kLongFileNameExample2).c_str(),
+                            RenameFlags::kNone,
+                            &ctx)
                 == 0);
     }
 
@@ -422,7 +433,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
               "66666666666666666/🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬🧬";
         REQUIRE(ops.vsymlink(symlink_target.c_str(), symlink_location.c_str(), &ctx) == 0);
         fuse_stat st{};
-        REQUIRE(ops.vgetattr(symlink_location.c_str(), &st, &ctx) == 0);
+        REQUIRE(ops.vgetattr(symlink_location.c_str(), &st, nullptr, &ctx) == 0);
         CHECK((st.st_mode & S_IFMT) == S_IFLNK);
         CHECK(st.st_size == symlink_target.size());
 
@@ -466,7 +477,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         REQUIRE(ops.vsymlink(fake_dir0_target, fake_dir0_path, &ctx) == 0);
         // Verify the symlink exists and points correctly
         fuse_stat symlink_st{};
-        REQUIRE(ops.vgetattr(fake_dir0_path, &symlink_st, &ctx) == 0);
+        REQUIRE(ops.vgetattr(fake_dir0_path, &symlink_st, nullptr, &ctx) == 0);
         CHECK((symlink_st.st_mode & S_IFMT) == S_IFLNK);
         CHECK(symlink_st.st_size == strlen(fake_dir0_target));
         std::string read_link_target(symlink_st.st_size, '\0');
@@ -479,14 +490,14 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         REQUIRE(ops.vmkdir(real_dir1_path, 0755, &ctx) == 0);
         // Verify the actual directory was created
         fuse_stat real_dir1_st{};
-        REQUIRE(ops.vgetattr("/realdir0/realdir1", &real_dir1_st, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/realdir0/realdir1", &real_dir1_st, nullptr, &ctx) == 0);
         CHECK((real_dir1_st.st_mode & S_IFMT) == S_IFDIR);
 
         // 4. Create the relative symlink
         REQUIRE(ops.vsymlink(fake_file0_target, fake_file0_path, &ctx) == 0);
         // Verify symlink properties
         fuse_stat fake_file0_st{};
-        REQUIRE(ops.vgetattr(fake_file0_path, &fake_file0_st, &ctx) == 0);
+        REQUIRE(ops.vgetattr(fake_file0_path, &fake_file0_st, nullptr, &ctx) == 0);
         CHECK((fake_file0_st.st_mode & S_IFMT) == S_IFLNK);
         CHECK(fake_file0_st.st_size == strlen(fake_file0_target));
         std::string read_target(fake_file0_st.st_size, '\0');
@@ -512,7 +523,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         REQUIRE(ops.vrelease(real_file0_path, &create_info, &ctx) == 0);
         // Verify real file exists and has correct size
         fuse_stat real_file0_st{};
-        REQUIRE(ops.vgetattr(real_file0_path, &real_file0_st, &ctx) == 0);
+        REQUIRE(ops.vgetattr(real_file0_path, &real_file0_st, nullptr, &ctx) == 0);
         CHECK((real_file0_st.st_mode & S_IFMT) == S_IFREG);
         CHECK(real_file0_st.st_size == real_file0_content.size());
 
@@ -555,7 +566,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
 
         // Verify the first symlink exists and points correctly
         fuse_stat symlink1_st{};
-        REQUIRE(ops.vgetattr(symlink1_path, &symlink1_st, &ctx) == 0);
+        REQUIRE(ops.vgetattr(symlink1_path, &symlink1_st, nullptr, &ctx) == 0);
         CHECK((symlink1_st.st_mode & S_IFMT) == S_IFLNK);
         CHECK(symlink1_st.st_size == strlen(symlink1_target));
         std::string read_symlink1_target(symlink1_st.st_size, '\0');
@@ -567,7 +578,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
 
         // Verify the second symlink exists and points correctly
         fuse_stat symlink2_st{};
-        REQUIRE(ops.vgetattr(symlink2_path, &symlink2_st, &ctx) == 0);
+        REQUIRE(ops.vgetattr(symlink2_path, &symlink2_st, nullptr, &ctx) == 0);
         CHECK((symlink2_st.st_mode & S_IFMT) == S_IFLNK);
         CHECK(symlink2_st.st_size == strlen(symlink2_target));
         std::string read_symlink2_target(symlink2_st.st_size, '\0');
@@ -612,19 +623,19 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         REQUIRE(ops.vcreate(link_target.c_str(), 0644, &info, &ctx) == 0);
         REQUIRE(ops.vlink(link_target.c_str(), "/check-mark", &ctx) == 0);
         fuse_stat st{};
-        REQUIRE(ops.vfgetattr(nullptr, &st, &info, &ctx) == 0);
+        REQUIRE(ops.vgetattr(nullptr, &st, &info, &ctx) == 0);
         CHECK(st.st_nlink == 2);
         CHECK(ops.vrelease(nullptr, &info, &ctx) == 0);
         CHECK(ops.vunlink(link_target.c_str(), &ctx) == 0);
-        REQUIRE(ops.vgetattr("/check-mark", &st, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/check-mark", &st, nullptr, &ctx) == 0);
         CHECK(st.st_nlink == 1);
     }
 
     if (!is_windows())
     {
-        CHECK(ops.vchmod("/check-mark", 0600, &ctx) == 0);
+        CHECK(ops.vchmod("/check-mark", 0600, nullptr, &ctx) == 0);
         fuse_stat st{};
-        CHECK(ops.vgetattr("/check-mark", &st, &ctx) == 0);
+        CHECK(ops.vgetattr("/check-mark", &st, nullptr, &ctx) == 0);
         CHECK(st.st_mode == 0100600);
     }
 
@@ -641,7 +652,7 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
     }
 #endif
 
-    // vtruncate, vftruncate, vfsync, vflush
+    // vtruncate (with/without fi), vfsync, vflush
     {
         fuse_file_info info{};
         REQUIRE(ops.vcreate("/trunc_test", 0644, &info, &ctx) == 0);
@@ -650,27 +661,27 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         CHECK(ops.vfsync("/trunc_test", 1, &info, &ctx) == 0);
         CHECK(ops.vflush("/trunc_test", &info, &ctx) == 0);
 
-        // vftruncate grow (zero-filled)
-        REQUIRE(ops.vftruncate("/trunc_test", 12, &info, &ctx) == 0);
+        // vtruncate with fi grow (zero-filled)
+        REQUIRE(ops.vtruncate("/trunc_test", 12, &info, &ctx) == 0);
         fuse_stat st{};
-        REQUIRE(ops.vfgetattr("/trunc_test", &st, &info, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/trunc_test", &st, &info, &ctx) == 0);
         CHECK(st.st_size == 12);
         std::string buf(12, 'x');
         REQUIRE(ops.vread("/trunc_test", buf.data(), buf.size(), 0, &info, &ctx) == 12);
         CHECK(buf == std::string("abcdef\0\0\0\0\0\0", 12));
 
-        // vftruncate shrink
-        REQUIRE(ops.vftruncate("/trunc_test", 3, &info, &ctx) == 0);
-        REQUIRE(ops.vfgetattr("/trunc_test", &st, &info, &ctx) == 0);
+        // vtruncate with fi shrink
+        REQUIRE(ops.vtruncate("/trunc_test", 3, &info, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/trunc_test", &st, &info, &ctx) == 0);
         CHECK(st.st_size == 3);
         buf.assign(4, 'x');
         REQUIRE(ops.vread("/trunc_test", buf.data(), 3, 0, &info, &ctx) == 3);
         CHECK(buf.substr(0, 3) == "abc");
         REQUIRE(ops.vrelease("/trunc_test", &info, &ctx) == 0);
 
-        // vtruncate grow (zero-filled) and truncate to 0
-        REQUIRE(ops.vtruncate("/trunc_test", 7, &ctx) == 0);
-        REQUIRE(ops.vgetattr("/trunc_test", &st, &ctx) == 0);
+        // vtruncate by path grow (zero-filled) and truncate to 0
+        REQUIRE(ops.vtruncate("/trunc_test", 7, nullptr, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/trunc_test", &st, nullptr, &ctx) == 0);
         CHECK(st.st_size == 7);
         {
             fuse_file_info rinfo{};
@@ -681,8 +692,8 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
             CHECK(rbuf == std::string("abc\0\0\0\0", 7));
             REQUIRE(ops.vrelease("/trunc_test", &rinfo, &ctx) == 0);
         }
-        REQUIRE(ops.vtruncate("/trunc_test", 0, &ctx) == 0);
-        REQUIRE(ops.vgetattr("/trunc_test", &st, &ctx) == 0);
+        REQUIRE(ops.vtruncate("/trunc_test", 0, nullptr, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/trunc_test", &st, nullptr, &ctx) == 0);
         CHECK(st.st_size == 0);
         REQUIRE(ops.vunlink("/trunc_test", &ctx) == 0);
     }
@@ -694,21 +705,25 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         REQUIRE(ops.vrelease("/meta_test", &info, &ctx) == 0);
 
         fuse_timespec ts[2] = {{1700000100, 0}, {1700000200, 0}};
-        REQUIRE(ops.vutimens("/meta_test", ts, &ctx) == 0);
+        REQUIRE(ops.vutimens("/meta_test", ts, nullptr, &ctx) == 0);
         fuse_stat st{};
-        REQUIRE(ops.vgetattr("/meta_test", &st, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/meta_test", &st, nullptr, &ctx) == 0);
         CHECK(get_mtim(st).tv_sec == 1700000200);
 
-        REQUIRE(ops.vutimens("/meta_test", nullptr, &ctx) == 0);
-        REQUIRE(ops.vgetattr("/meta_test", &st, &ctx) == 0);
+        REQUIRE(ops.vutimens("/meta_test", nullptr, nullptr, &ctx) == 0);
+        REQUIRE(ops.vgetattr("/meta_test", &st, nullptr, &ctx) == 0);
         CHECK(get_mtim(st).tv_sec != 1700000200);
 
         if (!is_windows())
         {
-            CHECK(ops.vchown(
-                      "/meta_test", static_cast<fuse_uid_t>(-1), static_cast<fuse_gid_t>(-1), &ctx)
+            CHECK(ops.vchown("/meta_test",
+                             static_cast<fuse_uid_t>(-1),
+                             static_cast<fuse_gid_t>(-1),
+                             nullptr,
+                             &ctx)
                   == 0);
-            CHECK(ops.vchown("/meta_test", OSService::getuid(), OSService::getgid(), &ctx) == 0);
+            CHECK(ops.vchown("/meta_test", OSService::getuid(), OSService::getgid(), nullptr, &ctx)
+                  == 0);
         }
         REQUIRE(ops.vunlink("/meta_test", &ctx) == 0);
     }
@@ -726,15 +741,16 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         fuse_file_info dinfo{};
         REQUIRE(ops.vopendir("/readdir_stop", &dinfo, &ctx) == 0);
         std::vector<std::string> seen;
-        auto stop_filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+        auto stop_filler
+            = [&seen](const char* name, const fuse_stat*, fuse_off_t, FillDirFlags) -> int
         {
-            auto* vec = static_cast<std::vector<std::string>*>(buf);
-            vec->emplace_back(name);
-            return vec->size() >= 3 ? 1 : 0;
+            seen.emplace_back(name);
+            return seen.size() >= 3 ? 1 : 0;
         };
         try
         {
-            int rc = ops.vreaddir("/readdir_stop", &seen, stop_filler, 0, &dinfo, &ctx);
+            int rc
+                = ops.vreaddir("/readdir_stop", stop_filler, 0, &dinfo, ReaddirFlags::kNone, &ctx);
             CHECK(rc < 0);
         }
         catch (const ExceptionBase& ex)
@@ -763,11 +779,11 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         };
         write_all("/ren_src", "new-content");
         write_all("/ren_dst", "old-content-much-longer");
-        REQUIRE(ops.vrename("/ren_src", "/ren_dst", &ctx) == 0);
+        REQUIRE(ops.vrename("/ren_src", "/ren_dst", RenameFlags::kNone, &ctx) == 0);
 
         fuse_stat st{};
-        CHECK(ops.vgetattr("/ren_src", &st, &ctx) == -ENOENT);
-        REQUIRE(ops.vgetattr("/ren_dst", &st, &ctx) == 0);
+        CHECK(ops.vgetattr("/ren_src", &st, nullptr, &ctx) == -ENOENT);
+        REQUIRE(ops.vgetattr("/ren_dst", &st, nullptr, &ctx) == 0);
         CHECK(st.st_size == 11);
 
         fuse_file_info info{};
@@ -778,6 +794,18 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
         CHECK(out == "new-content");
         REQUIRE(ops.vrelease("/ren_dst", &info, &ctx) == 0);
         REQUIRE(ops.vunlink("/ren_dst", &ctx) == 0);
+    }
+
+    // FUSE 3 guard rails: missing path/fi and unsupported rename flags fail fast with -EINVAL
+    {
+        fuse_stat st{};
+        CHECK(ops.vgetattr(nullptr, &st, nullptr, &ctx) == -EINVAL);
+        CHECK(ops.vtruncate(nullptr, 0, nullptr, &ctx) == -EINVAL);
+        CHECK(ops.vchmod(nullptr, 0644, nullptr, &ctx) == -EINVAL);
+        CHECK(ops.vchown(nullptr, 0, 0, nullptr, &ctx) == -EINVAL);
+        CHECK(ops.vutimens(nullptr, nullptr, nullptr, &ctx) == -EINVAL);
+        CHECK(ops.vrename("/a", "/b", RenameFlags::kNoReplace, &ctx) == -EINVAL);
+        CHECK(ops.vrename("/a", "/b", RenameFlags::kExchange, &ctx) == -EINVAL);
     }
 
     // Negative cases: vunlink, vrmdir, vcreate, vmkdir, vlink
@@ -795,14 +823,14 @@ void test_fuse_ops(FuseHighLevelOpsBase& ops,
                     is_windows() ? std::initializer_list<int>{EISDIR, EPERM, EACCES}
                                  : std::initializer_list<int>{EISDIR, EPERM});
         fuse_stat st{};
-        CHECK(ops.vgetattr("/neg_dir/child", &st, &ctx) == 0);
+        CHECK(ops.vgetattr("/neg_dir/child", &st, nullptr, &ctx) == 0);
 
         // vrmdir negative cases
         check_errno([&] { return ops.vrmdir("/no_such_dir", &ctx); }, {ENOENT});
         check_errno([&] { return ops.vrmdir("/neg_dir", &ctx); }, {ENOTEMPTY});
-        CHECK(ops.vgetattr("/neg_dir/child", &st, &ctx) == 0);
+        CHECK(ops.vgetattr("/neg_dir/child", &st, nullptr, &ctx) == 0);
         check_errno([&] { return ops.vrmdir("/neg_dir/child", &ctx); }, {ENOTDIR});
-        CHECK(ops.vgetattr("/neg_dir/child", &st, &ctx) == 0);
+        CHECK(ops.vgetattr("/neg_dir/child", &st, nullptr, &ctx) == 0);
 
         // vcreate / vmkdir / vlink EEXIST
         check_errno(

@@ -29,7 +29,7 @@ int FuseHighLevelOpsBase::static_getattr(const char* path, fuse_stat* st)
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vgetattr(path, st, ctx); },
+    return trace::FuseTracer::traced_call([=]() { return op->vgetattr(path, st, nullptr, ctx); },
                                           "getattr",
                                           __LINE__,
                                           {{"path", {path}}, {"st", {st}}});
@@ -38,7 +38,7 @@ int FuseHighLevelOpsBase::static_fgetattr(const char* path, fuse_stat* st, fuse_
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vfgetattr(path, st, info, ctx); },
+    return trace::FuseTracer::traced_call([=]() { return op->vgetattr(path, st, info, ctx); },
                                           "fgetattr",
                                           __LINE__,
                                           {{"path", {path}}, {"st", {st}}, {"info", {info}}});
@@ -67,7 +67,18 @@ int FuseHighLevelOpsBase::static_readdir(
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
     return trace::FuseTracer::traced_call(
-        [=]() { return op->vreaddir(path, buf, filler, off, info, ctx); },
+        [=]()
+        {
+            return op->vreaddir(
+                path,
+                [buf,
+                 filler](const char* name, const fuse_stat* st, fuse_off_t entry_off, FillDirFlags)
+                { return filler(buf, name, st, entry_off); },
+                off,
+                info,
+                ReaddirFlags::kNone,
+                ctx);
+        },
         "readdir",
         __LINE__,
         {{"path", {path}}, {"buf", {buf}}, {"filler", {filler}}, {"off", {off}}, {"info", {info}}});
@@ -144,7 +155,7 @@ int FuseHighLevelOpsBase::static_ftruncate(const char* path, fuse_off_t len, fus
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vftruncate(path, len, info, ctx); },
+    return trace::FuseTracer::traced_call([=]() { return op->vtruncate(path, len, info, ctx); },
                                           "ftruncate",
                                           __LINE__,
                                           {{"path", {path}}, {"len", {len}}, {"info", {info}}});
@@ -176,7 +187,7 @@ int FuseHighLevelOpsBase::static_chmod(const char* path, fuse_mode_t mode)
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vchmod(path, mode, ctx); },
+    return trace::FuseTracer::traced_call([=]() { return op->vchmod(path, mode, nullptr, ctx); },
                                           "chmod",
                                           __LINE__,
                                           {{"path", {path}}, {"mode", {mode}}});
@@ -185,7 +196,8 @@ int FuseHighLevelOpsBase::static_chown(const char* path, fuse_uid_t uid, fuse_gi
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vchown(path, uid, gid, ctx); },
+    return trace::FuseTracer::traced_call([=]()
+                                          { return op->vchown(path, uid, gid, nullptr, ctx); },
                                           "chown",
                                           __LINE__,
                                           {{"path", {path}}, {"uid", {uid}}, {"gid", {gid}}});
@@ -224,10 +236,11 @@ int FuseHighLevelOpsBase::static_rename(const char* from, const char* to)
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vrename(from, to, ctx); },
-                                          "rename",
-                                          __LINE__,
-                                          {{"from", {from}}, {"to", {to}}});
+    return trace::FuseTracer::traced_call(
+        [=]() { return op->vrename(from, to, RenameFlags::kNone, ctx); },
+        "rename",
+        __LINE__,
+        {{"from", {from}}, {"to", {to}}});
 }
 int FuseHighLevelOpsBase::static_fsync(const char* path, int datasync, fuse_file_info* info)
 {
@@ -243,7 +256,7 @@ int FuseHighLevelOpsBase::static_truncate(const char* path, fuse_off_t len)
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vtruncate(path, len, ctx); },
+    return trace::FuseTracer::traced_call([=]() { return op->vtruncate(path, len, nullptr, ctx); },
                                           "truncate",
                                           __LINE__,
                                           {{"path", {path}}, {"len", {len}}});
@@ -252,7 +265,7 @@ int FuseHighLevelOpsBase::static_utimens(const char* path, const fuse_timespec* 
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
-    return trace::FuseTracer::traced_call([=]() { return op->vutimens(path, ts, ctx); },
+    return trace::FuseTracer::traced_call([=]() { return op->vutimens(path, ts, nullptr, ctx); },
                                           "utimens",
                                           __LINE__,
                                           {{"path", {path}}, {"ts", {ts}}});
@@ -385,12 +398,13 @@ int FuseHighLevelOpsBase::static_ioctl(
 {
     auto ctx = fuse_get_context();
     auto op = static_cast<FuseHighLevelOpsBase*>(ctx->private_data);
+    const auto ucmd = static_cast<unsigned int>(cmd);
     return trace::FuseTracer::traced_call(
-        [=]() { return op->vioctl(path, cmd, arg, fi, flags, data, ctx); },
+        [=]() { return op->vioctl(path, ucmd, arg, fi, flags, data, ctx); },
         "ioctl",
         __LINE__,
         {{"path", {path}},
-         {"cmd", {cmd}},
+         {"cmd", {ucmd}},
          {"arg", {static_cast<const void*>(arg)}},
          {"fi", {fi}},
          {"flags", {flags}},
@@ -399,11 +413,13 @@ int FuseHighLevelOpsBase::static_ioctl(
 
 namespace
 {
-    void enable_if_capable(fuse_conn_info* info, int cap)
+    void enable_if_capable(fuse_conn_info* info,
+                           uint64_t cap,
+                           absl::FunctionRef<void(uint64_t)> enable_cap)
     {
-        if (info->capable & cap)
+        if ((static_cast<uint64_t>(info->capable) & cap) != 0)
         {
-            info->want |= cap;
+            enable_cap(cap);
         }
     }
 }    // namespace
@@ -417,26 +433,27 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
 
     opt.init = [](fuse_conn_info* info) -> void*
     {
+        auto enable_cap = [info](uint64_t cap) { info->want |= static_cast<unsigned int>(cap); };
 #ifdef FUSE_CAP_ASYNC_READ
-        enable_if_capable(info, FUSE_CAP_ASYNC_READ);
+        enable_if_capable(info, FUSE_CAP_ASYNC_READ, enable_cap);
 #endif
 #ifdef FUSE_CAP_ATOMIC_O_TRUNC
-        enable_if_capable(info, FUSE_CAP_ATOMIC_O_TRUNC);
+        enable_if_capable(info, FUSE_CAP_ATOMIC_O_TRUNC, enable_cap);
 #endif
 #ifdef FUSE_CAP_BIG_WRITES
-        enable_if_capable(info, FUSE_CAP_BIG_WRITES);
+        enable_if_capable(info, FUSE_CAP_BIG_WRITES, enable_cap);
 #endif
 #ifdef FUSE_CAP_CACHE_SYMLINKS
-        enable_if_capable(info, FUSE_CAP_CACHE_SYMLINKS);
+        enable_if_capable(info, FUSE_CAP_CACHE_SYMLINKS, enable_cap);
 #endif
 #ifdef FUSE_CAP_WRITEBACK_CACHE
-        enable_if_capable(info, FUSE_CAP_WRITEBACK_CACHE);
+        enable_if_capable(info, FUSE_CAP_WRITEBACK_CACHE, enable_cap);
 #endif
 #ifdef FUSE_CAP_IOCTL_DIR
-        enable_if_capable(info, FUSE_CAP_IOCTL_DIR);
+        enable_if_capable(info, FUSE_CAP_IOCTL_DIR, enable_cap);
 #endif
         auto op = static_cast<FuseHighLevelOpsBase*>(fuse_get_context()->private_data);
-        op->initialize(info);
+        op->initialize(info, enable_cap);
         INFO_LOG("Fuse operations initialized");
         TRACE_LOG("Initalize with fuse op class %s", typeid(*op).name());
         return op;
@@ -444,7 +461,7 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
     opt.destroy = [](void* data) { INFO_LOG("Fuse operations destroyed"); };
     opt.statfs = op->has_statfs() ? &FuseHighLevelOpsBase::static_statfs : nullptr;
     opt.getattr = op->has_getattr() ? &FuseHighLevelOpsBase::static_getattr : nullptr;
-    opt.fgetattr = op->has_fgetattr() ? &FuseHighLevelOpsBase::static_fgetattr : nullptr;
+    opt.fgetattr = op->has_getattr() ? &FuseHighLevelOpsBase::static_fgetattr : nullptr;
     opt.opendir = op->has_opendir() ? &FuseHighLevelOpsBase::static_opendir : nullptr;
     opt.releasedir = op->has_releasedir() ? &FuseHighLevelOpsBase::static_releasedir : nullptr;
     opt.readdir = op->has_readdir() ? &FuseHighLevelOpsBase::static_readdir : nullptr;
@@ -455,7 +472,7 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
     opt.write = op->has_write() ? &FuseHighLevelOpsBase::static_write : nullptr;
     opt.flush = op->has_flush() ? &FuseHighLevelOpsBase::static_flush : nullptr;
     opt.truncate = op->has_truncate() ? &FuseHighLevelOpsBase::static_truncate : nullptr;
-    opt.ftruncate = op->has_ftruncate() ? &FuseHighLevelOpsBase::static_ftruncate : nullptr;
+    opt.ftruncate = op->has_truncate() ? &FuseHighLevelOpsBase::static_ftruncate : nullptr;
     opt.unlink = op->has_unlink() ? &FuseHighLevelOpsBase::static_unlink : nullptr;
     opt.mkdir = op->has_mkdir() ? &FuseHighLevelOpsBase::static_mkdir : nullptr;
     opt.rmdir = op->has_rmdir() ? &FuseHighLevelOpsBase::static_rmdir : nullptr;
@@ -493,7 +510,11 @@ bool DelegateFuseHighLevelOps::allow_sensitive_logging() const
     return delegate_->allow_sensitive_logging();
 }
 
-void DelegateFuseHighLevelOps::initialize(fuse_conn_info* info) { delegate_->initialize(info); }
+void DelegateFuseHighLevelOps::initialize(fuse_conn_info* info,
+                                          absl::FunctionRef<void(uint64_t)> enable_cap)
+{
+    delegate_->initialize(info, enable_cap);
+}
 
 bool DelegateFuseHighLevelOps::has_statfs() const { return delegate_->has_statfs(); }
 int DelegateFuseHighLevelOps::vstatfs(const char* path, fuse_statvfs* buf, const fuse_context* ctx)
@@ -502,18 +523,12 @@ int DelegateFuseHighLevelOps::vstatfs(const char* path, fuse_statvfs* buf, const
 }
 
 bool DelegateFuseHighLevelOps::has_getattr() const { return delegate_->has_getattr(); }
-int DelegateFuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx)
+int DelegateFuseHighLevelOps::vgetattr(const char* path,
+                                       fuse_stat* st,
+                                       fuse_file_info* info,
+                                       const fuse_context* ctx)
 {
-    return delegate_->vgetattr(path, st, ctx);
-}
-
-bool DelegateFuseHighLevelOps::has_fgetattr() const { return delegate_->has_fgetattr(); }
-int DelegateFuseHighLevelOps::vfgetattr(const char* path,
-                                        fuse_stat* st,
-                                        fuse_file_info* info,
-                                        const fuse_context* ctx)
-{
-    return delegate_->vfgetattr(path, st, info, ctx);
+    return delegate_->vgetattr(path, st, info, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_opendir() const { return delegate_->has_opendir(); }
@@ -534,13 +549,13 @@ int DelegateFuseHighLevelOps::vreleasedir(const char* path,
 
 bool DelegateFuseHighLevelOps::has_readdir() const { return delegate_->has_readdir(); }
 int DelegateFuseHighLevelOps::vreaddir(const char* path,
-                                       void* buf,
-                                       fuse_fill_dir_t filler,
+                                       DirFiller filler,
                                        fuse_off_t off,
                                        fuse_file_info* info,
+                                       ReaddirFlags flags,
                                        const fuse_context* ctx)
 {
-    return delegate_->vreaddir(path, buf, filler, off, info, ctx);
+    return delegate_->vreaddir(path, filler, off, info, flags, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_create() const { return delegate_->has_create(); }
@@ -596,15 +611,6 @@ int DelegateFuseHighLevelOps::vflush(const char* path,
     return delegate_->vflush(path, info, ctx);
 }
 
-bool DelegateFuseHighLevelOps::has_ftruncate() const { return delegate_->has_ftruncate(); }
-int DelegateFuseHighLevelOps::vftruncate(const char* path,
-                                         fuse_off_t len,
-                                         fuse_file_info* info,
-                                         const fuse_context* ctx)
-{
-    return delegate_->vftruncate(path, len, info, ctx);
-}
-
 bool DelegateFuseHighLevelOps::has_unlink() const { return delegate_->has_unlink(); }
 int DelegateFuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
 {
@@ -624,18 +630,19 @@ int DelegateFuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
 }
 
 bool DelegateFuseHighLevelOps::has_chmod() const { return delegate_->has_chmod(); }
-int DelegateFuseHighLevelOps::vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx)
+int DelegateFuseHighLevelOps::vchmod(const char* path,
+                                     fuse_mode_t mode,
+                                     fuse_file_info* info,
+                                     const fuse_context* ctx)
 {
-    return delegate_->vchmod(path, mode, ctx);
+    return delegate_->vchmod(path, mode, info, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_chown() const { return delegate_->has_chown(); }
-int DelegateFuseHighLevelOps::vchown(const char* path,
-                                     fuse_uid_t uid,
-                                     fuse_gid_t gid,
-                                     const fuse_context* ctx)
+int DelegateFuseHighLevelOps::vchown(
+    const char* path, fuse_uid_t uid, fuse_gid_t gid, fuse_file_info* info, const fuse_context* ctx)
 {
-    return delegate_->vchown(path, uid, gid, ctx);
+    return delegate_->vchown(path, uid, gid, info, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_symlink() const { return delegate_->has_symlink(); }
@@ -660,9 +667,12 @@ int DelegateFuseHighLevelOps::vreadlink(const char* path,
 }
 
 bool DelegateFuseHighLevelOps::has_rename() const { return delegate_->has_rename(); }
-int DelegateFuseHighLevelOps::vrename(const char* from, const char* to, const fuse_context* ctx)
+int DelegateFuseHighLevelOps::vrename(const char* from,
+                                      const char* to,
+                                      RenameFlags flags,
+                                      const fuse_context* ctx)
 {
-    return delegate_->vrename(from, to, ctx);
+    return delegate_->vrename(from, to, flags, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_fsync() const { return delegate_->has_fsync(); }
@@ -675,17 +685,21 @@ int DelegateFuseHighLevelOps::vfsync(const char* path,
 }
 
 bool DelegateFuseHighLevelOps::has_truncate() const { return delegate_->has_truncate(); }
-int DelegateFuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx)
+int DelegateFuseHighLevelOps::vtruncate(const char* path,
+                                        fuse_off_t len,
+                                        fuse_file_info* info,
+                                        const fuse_context* ctx)
 {
-    return delegate_->vtruncate(path, len, ctx);
+    return delegate_->vtruncate(path, len, info, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_utimens() const { return delegate_->has_utimens(); }
 int DelegateFuseHighLevelOps::vutimens(const char* path,
                                        const fuse_timespec* ts,
+                                       fuse_file_info* info,
                                        const fuse_context* ctx)
 {
-    return delegate_->vutimens(path, ts, ctx);
+    return delegate_->vutimens(path, ts, info, ctx);
 }
 
 bool DelegateFuseHighLevelOps::has_listxattr() const { return delegate_->has_listxattr(); }
@@ -738,7 +752,7 @@ int DelegateFuseHighLevelOps::vgetpath(
 bool DelegateFuseHighLevelOps::has_ioctl() const { return delegate_->has_ioctl(); }
 
 int DelegateFuseHighLevelOps::vioctl(const char* path,
-                                     int cmd,
+                                     unsigned int cmd,
                                      void* arg,
                                      struct fuse_file_info* fi,
                                      unsigned int flags,
@@ -767,14 +781,14 @@ public:
     }
 
     int vioctl(const char* path,
-               int cmd,
+               unsigned int cmd,
                void* arg,
                struct fuse_file_info* fi,
                unsigned int flags,
                void* data,
                const fuse_context* ctx) override
     {
-        if (static_cast<unsigned>(cmd) == OSService::get_cmd_for_query_ioctl())
+        if (cmd == OSService::get_cmd_for_query_ioctl())
         {
 #ifdef _IOC_SIZE
             if (_IOC_SIZE(cmd) != sizeof(unsigned))
@@ -786,7 +800,7 @@ public:
             TRACE_LOG("Received request for magic status");
             return 0;
         }
-        else if (static_cast<unsigned>(cmd) == OSService::get_cmd_for_trigger_unmount_ioctl())
+        else if (cmd == OSService::get_cmd_for_trigger_unmount_ioctl())
         {
             TRACE_LOG("Received request for clean exit");
             on_shutdown_();
@@ -829,7 +843,10 @@ public:
     {
     }
 
-    int vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx) override;
+    int vgetattr(const char* path,
+                 fuse_stat* st,
+                 fuse_file_info* info,
+                 const fuse_context* ctx) override;
 
     int vrmdir(const char* path, const fuse_context* ctx) override;
 
@@ -840,9 +857,12 @@ private:
     std::function<void()> on_shutdown_;
 };
 
-int SpecialFiledFuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx)
+int SpecialFiledFuseHighLevelOps::vgetattr(const char* path,
+                                           fuse_stat* st,
+                                           fuse_file_info* info,
+                                           const fuse_context* ctx)
 {
-    if (path && path[0] == '/' && path + 1 == kSpecialFileName)
+    if (info == nullptr && path && path[0] == '/' && path + 1 == kSpecialFileName)
     {
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFDIR | 0777;
@@ -851,7 +871,7 @@ int SpecialFiledFuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, cons
         st->st_gid = ctx->gid;
         return 0;
     }
-    return DelegateFuseHighLevelOps::vgetattr(path, st, ctx);
+    return DelegateFuseHighLevelOps::vgetattr(path, st, info, ctx);
 }
 
 int SpecialFiledFuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)

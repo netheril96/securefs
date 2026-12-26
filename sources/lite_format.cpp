@@ -151,9 +151,8 @@ namespace
 {
     bool is_valid_virtual_filename_component(std::string_view name) noexcept
     {
-        return !name.empty() && name != "." && name != ".."
-            && name.find('/') == std::string_view::npos
-            && name.find('\0') == std::string_view::npos;
+        return !name.empty() && name != "." && name != ".." && !absl::StrContains(name, '/')
+            && !absl::StrContains(name, '\0');
     }
 
     class InvalidFilenameException : public VerificationException
@@ -880,13 +879,16 @@ namespace
     }
 }    // namespace
 
-void FuseHighLevelOps::initialize(fuse_conn_info* info)
+void FuseHighLevelOps::initialize(fuse_conn_info* info,
+                                  absl::FunctionRef<void(uint64_t)> enable_cap)
 {
     (void)info;
+    (void)enable_cap;
 #ifdef FSP_FUSE_CAP_READDIR_PLUS
-    if (opener_->can_compute_virtual_size() && (info->capable & FSP_FUSE_CAP_READDIR_PLUS))
+    if (opener_->can_compute_virtual_size()
+        && (static_cast<uint64_t>(info->capable) & FSP_FUSE_CAP_READDIR_PLUS) != 0)
     {
-        info->want |= FSP_FUSE_CAP_READDIR_PLUS;
+        enable_cap(FSP_FUSE_CAP_READDIR_PLUS);
         read_dir_plus_ = true;
     }
 #endif
@@ -898,8 +900,22 @@ int FuseHighLevelOps::vstatfs(const char* path, fuse_statvfs* buf, const fuse_co
     buf->f_namemax = name_trans_->max_virtual_path_component_size(buf->f_namemax);
     return 0;
 }
-int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_context* ctx)
+int FuseHighLevelOps::vgetattr(const char* path,
+                               fuse_stat* buf,
+                               fuse_file_info* info,
+                               const fuse_context* ctx)
 {
+    if (info != nullptr)
+    {
+        auto fp = get_base(info);
+        LockGuard<Base> lg(*fp);
+        fp->fstat(buf);
+        return 0;
+    }
+    if (!path)
+    {
+        return -EINVAL;
+    }
     auto enc_path = name_trans_->encrypt_full_path(path, nullptr);
     if (!root_->stat(enc_path, buf))
         return -ENOENT;
@@ -978,16 +994,6 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* buf, const fuse_cont
     }
     return 0;
 }
-int FuseHighLevelOps::vfgetattr(const char* path,
-                                fuse_stat* st,
-                                fuse_file_info* info,
-                                const fuse_context* ctx)
-{
-    auto fp = get_base(info);
-    LockGuard<Base> lg(*fp);
-    fp->fstat(st);
-    return 0;
-}
 int FuseHighLevelOps::vopendir(const char* path, fuse_file_info* info, const fuse_context* ctx)
 {
     auto dir = std::make_unique<DirectoryImpl>(
@@ -1004,12 +1010,13 @@ int FuseHighLevelOps::vreleasedir(const char* path, fuse_file_info* info, const 
     return 0;
 }
 int FuseHighLevelOps::vreaddir(const char* path,
-                               void* buf,
-                               fuse_fill_dir_t filler,
+                               DirFiller filler,
                                fuse_off_t off,
                                fuse_file_info* info,
+                               ReaddirFlags flags,
                                const fuse_context* ctx)
 {
+    (void)flags;
     auto dir = get_dir_checked(info);
     LockGuard<Directory> lg(*dir);
 
@@ -1019,7 +1026,7 @@ int FuseHighLevelOps::vreaddir(const char* path,
 
     while (dir->next(&name, &st))
     {
-        int rc = filler(buf, name.c_str(), &st, 0);
+        int rc = filler(name.c_str(), &st, 0, FillDirFlags::kNone);
         if (rc != 0)
         {
             return -std::abs(rc);
@@ -1084,20 +1091,6 @@ int FuseHighLevelOps::vflush(const char* path, fuse_file_info* info, const fuse_
     fp->flush();
     return 0;
 }
-int FuseHighLevelOps::vftruncate(const char* path,
-                                 fuse_off_t len,
-                                 fuse_file_info* info,
-                                 const fuse_context* ctx)
-{
-    if (len < 0)
-    {
-        return -EINVAL;
-    }
-    auto fp = get_file_checked(info);
-    LockGuard<File> lg(*fp);
-    fp->resize(static_cast<length_type>(len));
-    return 0;
-}
 int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
 {
     process_possible_long_name(path,
@@ -1145,16 +1138,27 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
         });
     return 0;
 }
-int FuseHighLevelOps::vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx)
+int FuseHighLevelOps::vchmod(const char* path,
+                             fuse_mode_t mode,
+                             fuse_file_info* info,
+                             const fuse_context* ctx)
 {
+    (void)info;
+    if (!path)
+    {
+        return -EINVAL;
+    }
     root_->chmod(name_trans_->encrypt_full_path(path, nullptr), mode);
     return 0;
 }
-int FuseHighLevelOps::vchown(const char* path,
-                             fuse_uid_t uid,
-                             fuse_gid_t gid,
-                             const fuse_context* ctx)
+int FuseHighLevelOps::vchown(
+    const char* path, fuse_uid_t uid, fuse_gid_t gid, fuse_file_info* info, const fuse_context* ctx)
 {
+    (void)info;
+    if (!path)
+    {
+        return -EINVAL;
+    }
     root_->chown(name_trans_->encrypt_full_path(path, nullptr), uid, gid);
     return 0;
 }
@@ -1234,8 +1238,15 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
     memcpy(buf, resolved.data(), std::min(resolved.size(), size - 1));
     return 0;
 }
-int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_context* ctx)
+int FuseHighLevelOps::vrename(const char* from,
+                              const char* to,
+                              RenameFlags flags,
+                              const fuse_context* ctx)
 {
+    if (flags != RenameFlags::kNone)
+    {
+        return -EINVAL;
+    }
     std::string encrypted_last_component_from, encrypted_last_component_to;
     auto enc_from = name_trans_->encrypt_full_path(from, &encrypted_last_component_from);
     auto enc_to = name_trans_->encrypt_full_path(to, &encrypted_last_component_to);
@@ -1274,9 +1285,23 @@ int FuseHighLevelOps::vfsync(const char* path,
     fp->fsync();
     return 0;
 }
-int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx)
+int FuseHighLevelOps::vtruncate(const char* path,
+                                fuse_off_t len,
+                                fuse_file_info* info,
+                                const fuse_context* ctx)
 {
     if (len < 0)
+    {
+        return -EINVAL;
+    }
+    if (info != nullptr)
+    {
+        auto fp = get_file_checked(info);
+        LockGuard<File> lg(*fp);
+        fp->resize(static_cast<length_type>(len));
+        return 0;
+    }
+    if (!path)
     {
         return -EINVAL;
     }
@@ -1285,8 +1310,16 @@ int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_con
     fp->resize(static_cast<length_type>(len));
     return 0;
 }
-int FuseHighLevelOps::vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx)
+int FuseHighLevelOps::vutimens(const char* path,
+                               const fuse_timespec* ts,
+                               fuse_file_info* info,
+                               const fuse_context* ctx)
 {
+    (void)info;
+    if (!path)
+    {
+        return -EINVAL;
+    }
     root_->utimens(name_trans_->encrypt_full_path(path, nullptr), ts);
     return 0;
 }

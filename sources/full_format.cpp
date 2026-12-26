@@ -21,16 +21,19 @@
 
 namespace securefs::full_format
 {
-void FuseHighLevelOps::initialize(struct fuse_conn_info* conn)
+void FuseHighLevelOps::initialize(struct fuse_conn_info* conn,
+                                  absl::FunctionRef<void(uint64_t)> enable_cap)
 {
+    (void)conn;
+    (void)enable_cap;
     if (!case_insensitive_)
     {
         return;
     }
 #ifdef FUSE_CAP_CASE_INSENSITIVE
-    if (conn->capable & FUSE_CAP_CASE_INSENSITIVE)
+    if ((static_cast<uint64_t>(conn->capable) & FUSE_CAP_CASE_INSENSITIVE) != 0)
     {
-        conn->want |= FUSE_CAP_CASE_INSENSITIVE;
+        enable_cap(FUSE_CAP_CASE_INSENSITIVE);
     }
 #endif
 }
@@ -39,8 +42,23 @@ int FuseHighLevelOps::vstatfs(const char* path, fuse_statvfs* buf, const fuse_co
     root_->statfs(buf);
     return 0;
 };
-int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx)
+int FuseHighLevelOps::vgetattr(const char* path,
+                               fuse_stat* st,
+                               fuse_file_info* info,
+                               const fuse_context* ctx)
 {
+    if (info != nullptr)
+    {
+        auto fp = get_file(info);
+        FileLockGuard lg(*fp);
+        fp->stat(st);
+        postprocess_stat(st);
+        return 0;
+    }
+    if (!path)
+    {
+        return -EINVAL;
+    }
     auto opened = open_all(path);
     if (!opened)
     {
@@ -48,17 +66,6 @@ int FuseHighLevelOps::vgetattr(const char* path, fuse_stat* st, const fuse_conte
     }
     FileLockGuard lg(**opened);
     (**opened).stat(st);
-    postprocess_stat(st);
-    return 0;
-};
-int FuseHighLevelOps::vfgetattr(const char* path,
-                                fuse_stat* st,
-                                fuse_file_info* info,
-                                const fuse_context* ctx)
-{
-    auto fp = get_file(info);
-    FileLockGuard lg(*fp);
-    fp->stat(st);
     postprocess_stat(st);
     return 0;
 };
@@ -88,12 +95,13 @@ int FuseHighLevelOps::vreleasedir(const char* path, fuse_file_info* info, const 
     return 0;
 };
 int FuseHighLevelOps::vreaddir(const char* path,
-                               void* buf,
-                               fuse_fill_dir_t filler,
+                               DirFiller filler,
                                fuse_off_t off,
                                fuse_file_info* info,
+                               ReaddirFlags flags,
                                const fuse_context* ctx)
 {
+    (void)flags;
     auto fp = get_file(info);
     if (fp->type() != Directory::class_type())
     {
@@ -104,17 +112,17 @@ int FuseHighLevelOps::vreaddir(const char* path,
 
     st.st_ino = to_inode_number(fp->get_id());
     st.st_mode = S_IFDIR;
-    filler(buf, ".", &st, 0);
+    filler(".", &st, 0, FillDirFlags::kNone);
 
     st.st_ino = to_inode_number(fp->get_parent_id());
-    filler(buf, "..", &st, 0);
+    filler("..", &st, 0, FillDirFlags::kNone);
 
     fp->cast_as<Directory>()->iterate_over_entries(
         [&](const std::string& name, const id_type& id, int type)
         {
             st.st_mode = FileBase::mode_for_type(type);
             st.st_ino = to_inode_number(id);
-            int rc = std::abs(filler(buf, name.c_str(), &st, 0));
+            int rc = std::abs(filler(name.c_str(), &st, 0, FillDirFlags::kNone));
             if (rc != 0)
             {
                 VERBOSE_LOG("Filling directory buffer failed: %s",
@@ -198,20 +206,6 @@ int FuseHighLevelOps::vflush(const char* path, fuse_file_info* info, const fuse_
     fp->flush();
     return 0;
 };
-int FuseHighLevelOps::vftruncate(const char* path,
-                                 fuse_off_t len,
-                                 fuse_file_info* info,
-                                 const fuse_context* ctx)
-{
-    if (len < 0)
-    {
-        return -EINVAL;
-    }
-    auto fp = get_file(info);
-    FileLockGuard lg(*fp);
-    fp->cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
-    return 0;
-};
 int FuseHighLevelOps::vunlink(const char* path, const fuse_context* ctx)
 {
     auto [dirholder, last_component] = open_base(path);
@@ -281,8 +275,16 @@ int FuseHighLevelOps::vrmdir(const char* path, const fuse_context* ctx)
     fp->unlink();
     return 0;
 };
-int FuseHighLevelOps::vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx)
+int FuseHighLevelOps::vchmod(const char* path,
+                             fuse_mode_t mode,
+                             fuse_file_info* info,
+                             const fuse_context* ctx)
 {
+    (void)info;
+    if (!path)
+    {
+        return -EINVAL;
+    }
     auto opened = open_all(path);
     if (!opened)
     {
@@ -292,11 +294,14 @@ int FuseHighLevelOps::vchmod(const char* path, fuse_mode_t mode, const fuse_cont
     (**opened).set_mode(((**opened).get_mode() & ~0777u) | (mode & 0777u));
     return 0;
 };
-int FuseHighLevelOps::vchown(const char* path,
-                             fuse_uid_t uid,
-                             fuse_gid_t gid,
-                             const fuse_context* ctx)
+int FuseHighLevelOps::vchown(
+    const char* path, fuse_uid_t uid, fuse_gid_t gid, fuse_file_info* info, const fuse_context* ctx)
 {
+    (void)info;
+    if (!path)
+    {
+        return -EINVAL;
+    }
     auto opened = open_all(path);
     if (!opened)
     {
@@ -359,8 +364,15 @@ int FuseHighLevelOps::vreadlink(const char* path, char* buf, size_t size, const 
     memcpy(buf, destination.data(), std::min(destination.size(), size - 1));
     return 0;
 };
-int FuseHighLevelOps::vrename(const char* from, const char* to, const fuse_context* ctx)
+int FuseHighLevelOps::vrename(const char* from,
+                              const char* to,
+                              RenameFlags flags,
+                              const fuse_context* ctx)
 {
+    if (flags != RenameFlags::kNone)
+    {
+        return -EINVAL;
+    }
     auto [base_from, last_from] = open_base(from);
     auto [base_to, last_to] = open_base(to);
     if (last_from.empty() || last_to.empty())
@@ -501,9 +513,23 @@ int FuseHighLevelOps::vfsync(const char* path,
     fp->fsync();
     return 0;
 };
-int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx)
+int FuseHighLevelOps::vtruncate(const char* path,
+                                fuse_off_t len,
+                                fuse_file_info* info,
+                                const fuse_context* ctx)
 {
     if (len < 0)
+    {
+        return -EINVAL;
+    }
+    if (info != nullptr)
+    {
+        auto fp = get_file(info);
+        FileLockGuard lg(*fp);
+        fp->cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
+        return 0;
+    }
+    if (!path)
     {
         return -EINVAL;
     }
@@ -516,8 +542,16 @@ int FuseHighLevelOps::vtruncate(const char* path, fuse_off_t len, const fuse_con
     (**opened).cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
     return 0;
 };
-int FuseHighLevelOps::vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx)
+int FuseHighLevelOps::vutimens(const char* path,
+                               const fuse_timespec* ts,
+                               fuse_file_info* info,
+                               const fuse_context* ctx)
 {
+    (void)info;
+    if (!path)
+    {
+        return -EINVAL;
+    }
     auto opened = open_all(path);
     if (!opened)
     {
