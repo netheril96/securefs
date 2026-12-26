@@ -280,7 +280,16 @@ int FuseHighLevelOps::vchmod(const char* path,
                              fuse_file_info* info,
                              const fuse_context* ctx)
 {
-    (void)info;
+    auto apply_chmod = [mode](FileBase& file)
+    {
+        FileLockGuard fg(file);
+        file.set_mode((file.get_mode() & ~0777u) | (mode & 0777u));
+    };
+    if (info != nullptr)
+    {
+        apply_chmod(*get_file(info));
+        return 0;
+    }
     if (!path)
     {
         return -EINVAL;
@@ -290,14 +299,25 @@ int FuseHighLevelOps::vchmod(const char* path,
     {
         return -ENOENT;
     }
-    FileLockGuard fg(**opened);
-    (**opened).set_mode(((**opened).get_mode() & ~0777u) | (mode & 0777u));
+    apply_chmod(**opened);
     return 0;
 };
 int FuseHighLevelOps::vchown(
     const char* path, fuse_uid_t uid, fuse_gid_t gid, fuse_file_info* info, const fuse_context* ctx)
 {
-    (void)info;
+    auto apply_chown = [uid, gid](FileBase& file)
+    {
+        FileLockGuard fg(file);
+        if (uid != static_cast<fuse_uid_t>(-1))
+            file.set_uid(uid);
+        if (gid != static_cast<fuse_gid_t>(-1))
+            file.set_gid(gid);
+    };
+    if (info != nullptr)
+    {
+        apply_chown(*get_file(info));
+        return 0;
+    }
     if (!path)
     {
         return -EINVAL;
@@ -307,11 +327,7 @@ int FuseHighLevelOps::vchown(
     {
         return -ENOENT;
     }
-    FileLockGuard fg(**opened);
-    if (uid != static_cast<fuse_uid_t>(-1))
-        (**opened).set_uid(uid);
-    if (gid != static_cast<fuse_gid_t>(-1))
-        (**opened).set_gid(gid);
+    apply_chown(**opened);
     return 0;
 };
 int FuseHighLevelOps::vsymlink(const char* to, const char* from, const fuse_context* ctx)
@@ -525,6 +541,10 @@ int FuseHighLevelOps::vtruncate(const char* path,
     if (info != nullptr)
     {
         auto fp = get_file(info);
+        if (fp->type() == Directory::class_type())
+        {
+            return -EISDIR;
+        }
         FileLockGuard lg(*fp);
         fp->cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
         return 0;
@@ -538,6 +558,10 @@ int FuseHighLevelOps::vtruncate(const char* path,
     {
         return -ENOENT;
     }
+    if ((**opened).type() == Directory::class_type())
+    {
+        return -EISDIR;
+    }
     FileLockGuard fg(**opened);
     (**opened).cast_as<RegularFile>()->truncate(static_cast<length_type>(len));
     return 0;
@@ -547,7 +571,13 @@ int FuseHighLevelOps::vutimens(const char* path,
                                fuse_file_info* info,
                                const fuse_context* ctx)
 {
-    (void)info;
+    if (info != nullptr)
+    {
+        auto fp = get_file(info);
+        FileLockGuard fg(*fp);
+        fp->utimens(ts);
+        return 0;
+    }
     if (!path)
     {
         return -EINVAL;

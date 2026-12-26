@@ -576,6 +576,8 @@ void FuseHighLevelOpsBase::configure_init(FuseHighLevelOpsBase* op,
     if (cfg != nullptr)
     {
         cfg->hard_remove = 1;
+        // All FD-capable handlers (vgetattr, vtruncate, vchmod, vchown, vutimens, plus I/O
+        // handlers) operate directly on open file and directory handles even when path == nullptr.
         cfg->nullpath_ok = 1;
         cfg->use_ino = op->use_ino() ? 1 : 0;
 #if defined(FUSE_MAKE_VERSION) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 17)

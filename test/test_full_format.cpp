@@ -1083,6 +1083,105 @@ namespace
             CHECK(ops->vtruncate("/f.bin", -1, nullptr, &ctx) == -EINVAL);
         }
 
+        SUBCASE("nullpath_ok: vgetattr, vtruncate, vchmod, vchown, vutimens with path == nullptr "
+                "on open and unlinked files and directories")
+        {
+            for (bool store_time : {false, true})
+            {
+                CAPTURE(store_time);
+                testing::TempDir temp_dir("securefs_full_nullpath_");
+                auto root = temp_dir.os_service();
+                auto params = make_params(false, store_time);
+                auto ops = make_full_format_fuse_high_level_ops(root, params, MountOptions{});
+                auto ctx = make_ctx();
+
+                fuse_timespec times[2]{};
+                times[0].tv_sec = 1700000111;
+                times[0].tv_nsec = 0;
+                times[1].tv_sec = 1700000222;
+                times[1].tv_nsec = 0;
+
+                // Both path == nullptr and info == nullptr -> -EINVAL
+                fuse_stat st{};
+                CHECK(ops->vgetattr(nullptr, &st, nullptr, &ctx) == -EINVAL);
+                CHECK(ops->vtruncate(nullptr, 0, nullptr, &ctx) == -EINVAL);
+                CHECK(ops->vchmod(nullptr, 0644, nullptr, &ctx) == -EINVAL);
+                CHECK(ops->vchown(nullptr, 1000, 1000, nullptr, &ctx) == -EINVAL);
+                CHECK(ops->vutimens(nullptr, times, nullptr, &ctx) == -EINVAL);
+
+                // Open regular file, then unlink it while open
+                fuse_file_info fi{};
+                REQUIRE(ops->vcreate("/unlinked.bin", 0644, &fi, &ctx) == 0);
+                REQUIRE(ops->vwrite(nullptr, "hello world", 11, 0, &fi, &ctx) == 11);
+                REQUIRE(ops->vunlink("/unlinked.bin", &ctx) == 0);
+                CHECK(ops->vgetattr("/unlinked.bin", &st, nullptr, &ctx) == -ENOENT);
+
+                REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+                CHECK(st.st_size == 11);
+                CHECK((st.st_mode & S_IFMT) == S_IFREG);
+
+                REQUIRE(ops->vtruncate(nullptr, 5, &fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+                CHECK(st.st_size == 5);
+
+                // chmod must update permission bits while preserving S_IFMT
+                REQUIRE(ops->vchmod(nullptr, S_IFDIR | 0600, &fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+                CHECK((st.st_mode & 0777) == 0600);
+                CHECK((st.st_mode & S_IFMT) == S_IFREG);
+
+                REQUIRE(ops->vchown(nullptr, 1234, 5678, &fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+                CHECK(st.st_uid == 1234);
+                CHECK(st.st_gid == 5678);
+                REQUIRE(ops->vchown(nullptr, static_cast<fuse_uid_t>(-1), 9012, &fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+                CHECK(st.st_uid == 1234);
+                CHECK(st.st_gid == 9012);
+
+                REQUIRE(ops->vutimens(nullptr, times, &fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &fi, &ctx) == 0);
+                CHECK(get_mtim(st).tv_sec == 1700000222);
+                if (store_time)
+                {
+                    CHECK(get_atim(st).tv_sec == 1700000111);
+                }
+                REQUIRE(ops->vrelease(nullptr, &fi, &ctx) == 0);
+
+                // Open directory, then rmdir it while open
+                REQUIRE(ops->vmkdir("/unlinked_dir", 0755, &ctx) == 0);
+                fuse_file_info dir_fi{};
+                REQUIRE(ops->vopendir("/unlinked_dir", &dir_fi, &ctx) == 0);
+                REQUIRE(ops->vrmdir("/unlinked_dir", &ctx) == 0);
+                CHECK(ops->vgetattr("/unlinked_dir", &st, nullptr, &ctx) == -ENOENT);
+
+                REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+                CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+
+                REQUIRE(ops->vchmod(nullptr, S_IFREG | 0700, &dir_fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+                CHECK((st.st_mode & 0777) == 0700);
+                CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+
+                REQUIRE(ops->vchown(nullptr, 2345, 6789, &dir_fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+                CHECK(st.st_uid == 2345);
+                CHECK(st.st_gid == 6789);
+
+                REQUIRE(ops->vutimens(nullptr, times, &dir_fi, &ctx) == 0);
+                REQUIRE(ops->vgetattr(nullptr, &st, &dir_fi, &ctx) == 0);
+                CHECK(get_mtim(st).tv_sec == 1700000222);
+
+                // Truncating an open directory handle must return -EISDIR cleanly
+                CHECK(ops->vtruncate(nullptr, 0, &dir_fi, &ctx) == -EISDIR);
+                REQUIRE(ops->vreleasedir(nullptr, &dir_fi, &ctx) == 0);
+
+                // Path-based truncate on a directory also returns -EISDIR
+                REQUIRE(ops->vmkdir("/dir_trunc", 0755, &ctx) == 0);
+                CHECK(ops->vtruncate("/dir_trunc", 0, nullptr, &ctx) == -EISDIR);
+            }
+        }
+
         SUBCASE("CreateCommand eagerly initializes Full root with custom config inside data_dir "
                 "and cleans up config on failure")
         {

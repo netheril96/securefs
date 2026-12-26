@@ -705,7 +705,22 @@ namespace
 
         void fstat(fuse_stat* stat) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
         {
-            OSService().get_default().stat(dir_abs_path_, stat);
+            under_traverser_->fstat(stat);
+        }
+
+        void chmod(fuse_mode_t mode) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+        {
+            under_traverser_->chmod(mode);
+        }
+
+        void chown(fuse_uid_t uid, fuse_gid_t gid) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+        {
+            under_traverser_->chown(uid, gid);
+        }
+
+        void utimens(const fuse_timespec ts[2]) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
+        {
+            under_traverser_->utimens(ts);
         }
 
         bool next(std::string* name, fuse_stat* stbuf) override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
@@ -1143,7 +1158,13 @@ int FuseHighLevelOps::vchmod(const char* path,
                              fuse_file_info* info,
                              const fuse_context* ctx)
 {
-    (void)info;
+    if (info != nullptr)
+    {
+        auto fp = get_base(info);
+        LockGuard<Base> lg(*fp);
+        fp->chmod(mode);
+        return 0;
+    }
     if (!path)
     {
         return -EINVAL;
@@ -1154,7 +1175,13 @@ int FuseHighLevelOps::vchmod(const char* path,
 int FuseHighLevelOps::vchown(
     const char* path, fuse_uid_t uid, fuse_gid_t gid, fuse_file_info* info, const fuse_context* ctx)
 {
-    (void)info;
+    if (info != nullptr)
+    {
+        auto fp = get_base(info);
+        LockGuard<Base> lg(*fp);
+        fp->chown(uid, gid);
+        return 0;
+    }
     if (!path)
     {
         return -EINVAL;
@@ -1296,7 +1323,11 @@ int FuseHighLevelOps::vtruncate(const char* path,
     }
     if (info != nullptr)
     {
-        auto fp = get_file_checked(info);
+        auto fp = get_base(info)->as_file();
+        if (!fp)
+        {
+            return -EISDIR;
+        }
         LockGuard<File> lg(*fp);
         fp->resize(static_cast<length_type>(len));
         return 0;
@@ -1315,7 +1346,13 @@ int FuseHighLevelOps::vutimens(const char* path,
                                fuse_file_info* info,
                                const fuse_context* ctx)
 {
-    (void)info;
+    if (info != nullptr)
+    {
+        auto fp = get_base(info);
+        LockGuard<Base> lg(*fp);
+        fp->utimens(ts);
+        return 0;
+    }
     if (!path)
     {
         return -EINVAL;

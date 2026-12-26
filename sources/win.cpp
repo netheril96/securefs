@@ -794,6 +794,8 @@ public:
         CHECK_CALL(SetFileTime(m_handle, nullptr, &access_time, &mod_time));
     }
     void fstat(fuse_stat* st) const override { stat_file_handle(m_handle, st); }
+    void chmod(fuse_mode_t) override {}
+    void chown(fuse_uid_t, fuse_gid_t) override {}
     bool is_sparse() const noexcept override { return true; }
 };
 
@@ -1134,14 +1136,17 @@ void OSService::set_file_descriptor_in_binary_mode(int fd)
 class WindowsDirectoryTraverser final : public DirectoryTraverser
 {
 private:
+    std::wstring m_dir_path;
     std::wstring m_pattern;
     WIN32_FIND_DATAW m_data;
     HANDLE m_handle;
     bool m_is_initial{};
 
 public:
-    explicit WindowsDirectoryTraverser(std::wstring pattern)
-        : m_pattern(std::move(pattern)), m_handle(INVALID_HANDLE_VALUE)
+    explicit WindowsDirectoryTraverser(std::wstring dir_path)
+        : m_dir_path(std::move(dir_path))
+        , m_pattern(m_dir_path + L"\\*")
+        , m_handle(INVALID_HANDLE_VALUE)
     {
         rewind();
     }
@@ -1164,6 +1169,54 @@ public:
             THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"FindFirstFileW", m_pattern);
         }
         m_is_initial = true;
+    }
+
+    void fstat(fuse_stat* st) const override
+    {
+        if (!st)
+            throwVFSException(EFAULT);
+        HANDLE handle = CreateFileW(m_dir_path.c_str(),
+                                    FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE,
+                                    nullptr,
+                                    OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS,
+                                    nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"CreateFileW", m_dir_path);
+        }
+        DEFER(CloseHandle(handle));
+        stat_file_handle(handle, st);
+    }
+
+    void chmod(fuse_mode_t) override {}
+    void chown(fuse_uid_t, fuse_gid_t) override {}
+
+    void utimens(const fuse_timespec ts[2]) override
+    {
+        FILETIME atime, mtime;
+        if (!ts)
+        {
+            atime = unix_time_to_filetime(absl::ToTimespec(absl::Now()));
+            mtime = atime;
+        }
+        else
+        {
+            atime = unix_time_to_filetime(ts);
+            mtime = unix_time_to_filetime(ts + 1);
+        }
+        HANDLE hd = CreateFileW(m_dir_path.c_str(),
+                                FILE_WRITE_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE,
+                                nullptr,
+                                OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS,
+                                nullptr);
+        if (hd == INVALID_HANDLE_VALUE)
+            THROW_WINDOWS_EXCEPTION_WITH_PATH(GetLastError(), L"CreateFileW", m_dir_path);
+        DEFER(CloseHandle(hd));
+        CHECK_CALL(SetFileTime(hd, nullptr, &atime, &mtime));
     }
 
     bool next(std::string* name, fuse_stat* st) override
@@ -1214,7 +1267,7 @@ public:
 
 std::unique_ptr<DirectoryTraverser> OSService::create_traverser(const std::string& dir) const
 {
-    return securefs::make_unique<WindowsDirectoryTraverser>(norm_path(dir) + L"\\*");
+    return securefs::make_unique<WindowsDirectoryTraverser>(norm_path(dir));
 }
 
 uint32_t OSService::getuid() noexcept { return 0; }
