@@ -249,14 +249,14 @@ namespace
         // Non-empty directory returns -ENOTEMPTY and keeps both directory and child intact
         CHECK(ops->vrmdir("/nonempty", &ctx) == -ENOTEMPTY);
         fuse_stat st{};
-        CHECK(ops->vgetattr("/nonempty", &st, &ctx) == 0);
+        CHECK(ops->vgetattr("/nonempty", &st, nullptr, &ctx) == 0);
         CHECK((st.st_mode & S_IFMT) == S_IFDIR);
-        CHECK(ops->vgetattr("/nonempty/child.txt", &st, &ctx) == 0);
+        CHECK(ops->vgetattr("/nonempty/child.txt", &st, nullptr, &ctx) == 0);
         CHECK(read_entire_file(*ops, "/nonempty/child.txt", 7, ctx) == "keep-me");
 
         // Regular file returns -ENOTDIR and keeps file intact
         CHECK(ops->vrmdir("/plain.txt", &ctx) == -ENOTDIR);
-        CHECK(ops->vgetattr("/plain.txt", &st, &ctx) == 0);
+        CHECK(ops->vgetattr("/plain.txt", &st, nullptr, &ctx) == 0);
         CHECK(read_entire_file(*ops, "/plain.txt", 9, ctx) == "file-data");
 
         // Missing path returns -ENOENT
@@ -265,7 +265,7 @@ namespace
         // Emptying directory then calling vrmdir succeeds
         REQUIRE(ops->vunlink("/nonempty/child.txt", &ctx) == 0);
         CHECK(ops->vrmdir("/nonempty", &ctx) == 0);
-        CHECK(ops->vgetattr("/nonempty", &st, &ctx) == -ENOENT);
+        CHECK(ops->vgetattr("/nonempty", &st, nullptr, &ctx) == -ENOENT);
     }
 
     TEST_CASE("Full format vrename enforces directory emptiness, type matching, and locking")
@@ -284,19 +284,19 @@ namespace
             REQUIRE(ops->vmkdir("/dst_empty", 0755, &ctx) == 0);
 
             // Overwriting a non-empty directory returns -ENOTEMPTY and preserves both trees
-            CHECK(ops->vrename("/src", "/dst_nonempty", &ctx) == -ENOTEMPTY);
+            CHECK(ops->vrename("/src", "/dst_nonempty", RenameFlags::kNone, &ctx) == -ENOTEMPTY);
             fuse_stat st{};
-            CHECK(ops->vgetattr("/src", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/src", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/src/a.txt", 8, ctx) == "from-src");
-            CHECK(ops->vgetattr("/dst_nonempty", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/dst_nonempty", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/dst_nonempty/b.txt", 8, ctx) == "keep-dst");
 
             // Overwriting an empty directory succeeds and replaces it with source
             fuse_stat src_st{};
-            REQUIRE(ops->vgetattr("/src", &src_st, &ctx) == 0);
-            CHECK(ops->vrename("/src", "/dst_empty", &ctx) == 0);
-            CHECK(ops->vgetattr("/src", &st, &ctx) == -ENOENT);
-            REQUIRE(ops->vgetattr("/dst_empty", &st, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/src", &src_st, nullptr, &ctx) == 0);
+            CHECK(ops->vrename("/src", "/dst_empty", RenameFlags::kNone, &ctx) == 0);
+            CHECK(ops->vgetattr("/src", &st, nullptr, &ctx) == -ENOENT);
+            REQUIRE(ops->vgetattr("/dst_empty", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFDIR);
             CHECK(st.st_ino == src_st.st_ino);
             CHECK(read_entire_file(*ops, "/dst_empty/a.txt", 8, ctx) == "from-src");
@@ -317,15 +317,15 @@ namespace
             create_and_write_file(*ops, "/p2/nonempty/y.txt", "stay", ctx);
             REQUIRE(ops->vmkdir("/p2/empty", 0755, &ctx) == 0);
 
-            CHECK(ops->vrename("/p1/src", "/p2/nonempty", &ctx) == -ENOTEMPTY);
+            CHECK(ops->vrename("/p1/src", "/p2/nonempty", RenameFlags::kNone, &ctx) == -ENOTEMPTY);
             fuse_stat st{};
-            CHECK(ops->vgetattr("/p1/src/x.txt", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/p1/src/x.txt", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/p1/src/x.txt", 5, ctx) == "moved");
-            CHECK(ops->vgetattr("/p2/nonempty/y.txt", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/p2/nonempty/y.txt", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/p2/nonempty/y.txt", 4, ctx) == "stay");
 
-            CHECK(ops->vrename("/p1/src", "/p2/empty", &ctx) == 0);
-            CHECK(ops->vgetattr("/p1/src", &st, &ctx) == -ENOENT);
+            CHECK(ops->vrename("/p1/src", "/p2/empty", RenameFlags::kNone, &ctx) == 0);
+            CHECK(ops->vgetattr("/p1/src", &st, nullptr, &ctx) == -ENOENT);
             CHECK(read_entire_file(*ops, "/p2/empty/x.txt", 5, ctx) == "moved");
         }
 
@@ -343,46 +343,46 @@ namespace
             REQUIRE(ops->vsymlink("rel_target", "/link", &ctx) == 0);
 
             // Non-directory onto empty or non-empty directory -> -EISDIR
-            CHECK(ops->vrename("/file", "/dir", &ctx) == -EISDIR);
-            CHECK(ops->vrename("/file", "/nonempty_dir", &ctx) == -EISDIR);
-            CHECK(ops->vrename("/link", "/dir", &ctx) == -EISDIR);
-            CHECK(ops->vrename("/link", "/nonempty_dir", &ctx) == -EISDIR);
+            CHECK(ops->vrename("/file", "/dir", RenameFlags::kNone, &ctx) == -EISDIR);
+            CHECK(ops->vrename("/file", "/nonempty_dir", RenameFlags::kNone, &ctx) == -EISDIR);
+            CHECK(ops->vrename("/link", "/dir", RenameFlags::kNone, &ctx) == -EISDIR);
+            CHECK(ops->vrename("/link", "/nonempty_dir", RenameFlags::kNone, &ctx) == -EISDIR);
 
             // Empty or non-empty directory onto regular file or symlink -> -ENOTDIR
-            CHECK(ops->vrename("/dir", "/file", &ctx) == -ENOTDIR);
-            CHECK(ops->vrename("/nonempty_dir", "/file", &ctx) == -ENOTDIR);
-            CHECK(ops->vrename("/dir", "/link", &ctx) == -ENOTDIR);
-            CHECK(ops->vrename("/nonempty_dir", "/link", &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/dir", "/file", RenameFlags::kNone, &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/nonempty_dir", "/file", RenameFlags::kNone, &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/dir", "/link", RenameFlags::kNone, &ctx) == -ENOTDIR);
+            CHECK(ops->vrename("/nonempty_dir", "/link", RenameFlags::kNone, &ctx) == -ENOTDIR);
 
             // Everything remains completely intact
             fuse_stat st{};
-            REQUIRE(ops->vgetattr("/dir", &st, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/dir", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFDIR);
-            REQUIRE(ops->vgetattr("/nonempty_dir/item", &st, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/nonempty_dir/item", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/nonempty_dir/item", 6, ctx) == "inside");
             CHECK(read_entire_file(*ops, "/file", 7, ctx) == "payload");
-            REQUIRE(ops->vgetattr("/link", &st, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/link", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFLNK);
 
             // Symlink overwriting regular file (both non-directories) succeeds
-            CHECK(ops->vrename("/link", "/file", &ctx) == 0);
-            CHECK(ops->vgetattr("/link", &st, &ctx) == -ENOENT);
-            REQUIRE(ops->vgetattr("/file", &st, &ctx) == 0);
+            CHECK(ops->vrename("/link", "/file", RenameFlags::kNone, &ctx) == 0);
+            CHECK(ops->vgetattr("/link", &st, nullptr, &ctx) == -ENOENT);
+            REQUIRE(ops->vgetattr("/file", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFLNK);
 
             // Regular file overwriting symlink (both non-directories) succeeds
             create_and_write_file(*ops, "/replacement", "reg-wins", ctx);
-            CHECK(ops->vrename("/replacement", "/file", &ctx) == 0);
-            CHECK(ops->vgetattr("/replacement", &st, &ctx) == -ENOENT);
-            REQUIRE(ops->vgetattr("/file", &st, &ctx) == 0);
+            CHECK(ops->vrename("/replacement", "/file", RenameFlags::kNone, &ctx) == 0);
+            CHECK(ops->vgetattr("/replacement", &st, nullptr, &ctx) == -ENOENT);
+            REQUIRE(ops->vgetattr("/file", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFREG);
             CHECK(read_entire_file(*ops, "/file", 8, ctx) == "reg-wins");
 
             // Renaming to or from root directory "/" returns -EBUSY without corrupting root
-            CHECK(ops->vrename("/dir", "/", &ctx) == -EBUSY);
-            CHECK(ops->vrename("/", "/dir", &ctx) == -EBUSY);
-            CHECK(ops->vrename("/", "/", &ctx) == -EBUSY);
-            REQUIRE(ops->vgetattr("/dir", &st, &ctx) == 0);
+            CHECK(ops->vrename("/dir", "/", RenameFlags::kNone, &ctx) == -EBUSY);
+            CHECK(ops->vrename("/", "/dir", RenameFlags::kNone, &ctx) == -EBUSY);
+            CHECK(ops->vrename("/", "/", RenameFlags::kNone, &ctx) == -EBUSY);
+            REQUIRE(ops->vgetattr("/dir", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFDIR);
         }
 
@@ -399,14 +399,14 @@ namespace
             create_and_write_file(*ops, "/dir/leaf.txt", "leaf", ctx);
 
             // base_from == to_holder (/dir): must deduplicate locks and return -ENOTEMPTY
-            CHECK(ops->vrename("/dir/sub", "/dir", &ctx) == -ENOTEMPTY);
+            CHECK(ops->vrename("/dir/sub", "/dir", RenameFlags::kNone, &ctx) == -ENOTEMPTY);
             fuse_stat st{};
-            CHECK(ops->vgetattr("/dir", &st, &ctx) == 0);
-            CHECK(ops->vgetattr("/dir/sub", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/dir", &st, nullptr, &ctx) == 0);
+            CHECK(ops->vgetattr("/dir/sub", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/dir/sub/f.txt", 6, ctx) == "nested");
 
             // Regular file onto its own parent directory returns -EISDIR
-            CHECK(ops->vrename("/dir/leaf.txt", "/dir", &ctx) == -EISDIR);
+            CHECK(ops->vrename("/dir/leaf.txt", "/dir", RenameFlags::kNone, &ctx) == -EISDIR);
             CHECK(read_entire_file(*ops, "/dir/leaf.txt", 4, ctx) == "leaf");
         }
 
@@ -424,20 +424,20 @@ namespace
             REQUIRE(ops->vlink("/d1/a", "/d2/a", &ctx) == 0);
 
             // Same-directory hardlink onto itself: no-op keeping both entries
-            CHECK(ops->vrename("/d1/a", "/d1/b", &ctx) == 0);
+            CHECK(ops->vrename("/d1/a", "/d1/b", RenameFlags::kNone, &ctx) == 0);
             // Cross-directory hardlink onto itself: no-op keeping both entries
-            CHECK(ops->vrename("/d1/a", "/d2/a", &ctx) == 0);
+            CHECK(ops->vrename("/d1/a", "/d2/a", RenameFlags::kNone, &ctx) == 0);
             // Exact same path: no-op
-            CHECK(ops->vrename("/d1/a", "/d1/a", &ctx) == 0);
-            CHECK(ops->vrename("/d1", "/d1", &ctx) == 0);
+            CHECK(ops->vrename("/d1/a", "/d1/a", RenameFlags::kNone, &ctx) == 0);
+            CHECK(ops->vrename("/d1", "/d1", RenameFlags::kNone, &ctx) == 0);
             // Missing source onto itself: -ENOENT
-            CHECK(ops->vrename("/missing", "/missing", &ctx) == -ENOENT);
+            CHECK(ops->vrename("/missing", "/missing", RenameFlags::kNone, &ctx) == -ENOENT);
 
             fuse_stat st{};
-            REQUIRE(ops->vgetattr("/d1/a", &st, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/d1/a", &st, nullptr, &ctx) == 0);
             CHECK(st.st_nlink == 3);
-            CHECK(ops->vgetattr("/d1/b", &st, &ctx) == 0);
-            CHECK(ops->vgetattr("/d2/a", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/d1/b", &st, nullptr, &ctx) == 0);
+            CHECK(ops->vgetattr("/d2/a", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/d1/a", 6, ctx) == "shared");
             CHECK(read_entire_file(*ops, "/d1/b", 6, ctx) == "shared");
             CHECK(read_entire_file(*ops, "/d2/a", 6, ctx) == "shared");
@@ -462,14 +462,14 @@ namespace
             // "FOO" -> "foo" (from differs from both stored and target), and "foo" -> "Foo"
             create_and_write_file(*ops, "/Foo", "file-val", ctx);
             REQUIRE(canonical_path("/foo") == "/Foo");
-            CHECK(ops->vrename("/foo", "/Foo", &ctx) == 0);
+            CHECK(ops->vrename("/foo", "/Foo", RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path("/foo") == "/Foo");
-            CHECK(ops->vrename("/FOO", "/foo", &ctx) == 0);
+            CHECK(ops->vrename("/FOO", "/foo", RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path("/FOO") == "/foo");
             CHECK(read_entire_file(*ops, "/foo", 8, ctx) == "file-val");
-            CHECK(ops->vrename("/foo", "/Foo", &ctx) == 0);
+            CHECK(ops->vrename("/foo", "/Foo", RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path("/foo") == "/Foo");
-            CHECK(ops->vrename("/Foo", "/foo", &ctx) == 0);
+            CHECK(ops->vrename("/Foo", "/foo", RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path("/FOO") == "/foo");
             CHECK(read_entire_file(*ops, "/foo", 8, ctx) == "file-val");
 
@@ -477,26 +477,26 @@ namespace
             REQUIRE(ops->vmkdir("/DirCase", 0755, &ctx) == 0);
             create_and_write_file(*ops, "/DirCase/child", "inside", ctx);
             REQUIRE(canonical_path("/dircase") == "/DirCase");
-            CHECK(ops->vrename("/DirCase", "/dircase", &ctx) == 0);
+            CHECK(ops->vrename("/DirCase", "/dircase", RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path("/DIRCASE") == "/dircase");
             CHECK(read_entire_file(*ops, "/dircase/child", 6, ctx) == "inside");
 
             // File overwriting different case-matched file: "SrcFile" -> "BAR" overwriting "bar"
             create_and_write_file(*ops, "/SrcFile", "new-bar", ctx);
             create_and_write_file(*ops, "/bar", "old-bar-longer", ctx);
-            CHECK(ops->vrename("/SrcFile", "/BAR", &ctx) == 0);
+            CHECK(ops->vrename("/SrcFile", "/BAR", RenameFlags::kNone, &ctx) == 0);
             fuse_stat st{};
-            CHECK(ops->vgetattr("/SrcFile", &st, &ctx) == -ENOENT);
+            CHECK(ops->vgetattr("/SrcFile", &st, nullptr, &ctx) == -ENOENT);
             CHECK(canonical_path("/bar") == "/BAR");
             CHECK(read_entire_file(*ops, "/BAR", 7, ctx) == "new-bar");
 
             // Case-insensitive hardlink onto itself preserves both entries
             create_and_write_file(*ops, "/LinkA", "hl-data", ctx);
             REQUIRE(ops->vlink("/LinkA", "/LinkB", &ctx) == 0);
-            CHECK(ops->vrename("/linka", "/linkb", &ctx) == 0);
+            CHECK(ops->vrename("/linka", "/linkb", RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path("/linka") == "/LinkA");
             CHECK(canonical_path("/linkb") == "/LinkB");
-            REQUIRE(ops->vgetattr("/LinkA", &st, &ctx) == 0);
+            REQUIRE(ops->vgetattr("/LinkA", &st, nullptr, &ctx) == 0);
             CHECK(st.st_nlink == 2);
 
             // Case-insensitive directory onto non-empty and empty target directory
@@ -506,13 +506,13 @@ namespace
             create_and_write_file(*ops, "/targetbusy/t.txt", "busy", ctx);
             REQUIRE(ops->vmkdir("/targetfree", 0755, &ctx) == 0);
 
-            CHECK(ops->vrename("/movedir", "/TARGETBUSY", &ctx) == -ENOTEMPTY);
+            CHECK(ops->vrename("/movedir", "/TARGETBUSY", RenameFlags::kNone, &ctx) == -ENOTEMPTY);
             CHECK(canonical_path("/targetbusy") == "/targetbusy");
             CHECK(read_entire_file(*ops, "/MoveDir/m.txt", 2, ctx) == "mv");
             CHECK(read_entire_file(*ops, "/targetbusy/t.txt", 4, ctx) == "busy");
 
-            CHECK(ops->vrename("/movedir", "/TARGETFREE", &ctx) == 0);
-            CHECK(ops->vgetattr("/MoveDir", &st, &ctx) == -ENOENT);
+            CHECK(ops->vrename("/movedir", "/TARGETFREE", RenameFlags::kNone, &ctx) == 0);
+            CHECK(ops->vgetattr("/MoveDir", &st, nullptr, &ctx) == -ENOENT);
             CHECK(canonical_path("/targetfree") == "/TARGETFREE");
             CHECK(read_entire_file(*ops, "/TARGETFREE/m.txt", 2, ctx) == "mv");
         }
@@ -537,7 +537,7 @@ namespace
             const std::string nfd_file = "/cafe\xCC\x81";
             create_and_write_file(*ops, nfc_file.c_str(), "espresso", ctx);
             REQUIRE(canonical_path(nfd_file.c_str()) == nfc_file);
-            CHECK(ops->vrename(nfc_file.c_str(), nfd_file.c_str(), &ctx) == 0);
+            CHECK(ops->vrename(nfc_file.c_str(), nfd_file.c_str(), RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path(nfc_file.c_str()) == nfd_file);
             CHECK(read_entire_file(*ops, nfd_file.c_str(), 8, ctx) == "espresso");
 
@@ -546,7 +546,7 @@ namespace
             REQUIRE(ops->vmkdir(nfc_dir.c_str(), 0755, &ctx) == 0);
             create_and_write_file(*ops, (nfc_dir + "/doc.txt").c_str(), "cv", ctx);
             REQUIRE(canonical_path(nfd_dir.c_str()) == nfc_dir);
-            CHECK(ops->vrename(nfc_dir.c_str(), nfd_dir.c_str(), &ctx) == 0);
+            CHECK(ops->vrename(nfc_dir.c_str(), nfd_dir.c_str(), RenameFlags::kNone, &ctx) == 0);
             CHECK(canonical_path(nfc_dir.c_str()) == nfd_dir);
             CHECK(read_entire_file(*ops, (nfd_dir + "/doc.txt").c_str(), 2, ctx) == "cv");
         }
@@ -594,7 +594,7 @@ namespace
 
             try
             {
-                (void)ops->vrename("/src", "/dangling_target", &ctx);
+                (void)ops->vrename("/src", "/dangling_target", RenameFlags::kNone, &ctx);
                 FAIL("Expected ExceptionBase(ENOENT) on dangling target directory");
             }
             catch (const ExceptionBase& ex)
@@ -602,7 +602,7 @@ namespace
                 CHECK(ex.error_number() == ENOENT);
             }
             fuse_stat st{};
-            CHECK(ops->vgetattr("/src", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/src", &st, nullptr, &ctx) == 0);
             CHECK(read_entire_file(*ops, "/src/keep.txt", 4, ctx) == "safe");
         }
 
@@ -699,7 +699,8 @@ namespace
                         ++step;
                         try
                         {
-                            int rc = ops->vrename("/p2/target", "/p2/drained", &ctx);
+                            int rc = ops->vrename(
+                                "/p2/target", "/p2/drained", RenameFlags::kNone, &ctx);
                             if (rc != 0 && rc != -ENOENT && rc != -ENOTEMPTY && rc != -EISDIR
                                 && rc != -ENOTDIR)
                             {
@@ -772,18 +773,18 @@ namespace
                 REQUIRE(ops->vmkdir(src.c_str(), 0755, &ctx) == 0);
                 create_and_write_file(*ops, child.c_str(), "data", ctx);
 
-                int rc = ops->vrename(src.c_str(), "/p2/target", &ctx);
+                int rc = ops->vrename(src.c_str(), "/p2/target", RenameFlags::kNone, &ctx);
                 if (rc == 0)
                 {
                     ++moved_count;
                     fuse_stat st{};
-                    CHECK(ops->vgetattr(src.c_str(), &st, &ctx) == -ENOENT);
+                    CHECK(ops->vgetattr(src.c_str(), &st, nullptr, &ctx) == -ENOENT);
                 }
                 else
                 {
                     CHECK((rc == -ENOTEMPTY || rc == -ENOTDIR));
                     fuse_stat st{};
-                    CHECK(ops->vgetattr(src.c_str(), &st, &ctx) == 0);
+                    CHECK(ops->vgetattr(src.c_str(), &st, nullptr, &ctx) == 0);
                     CHECK(read_entire_file(*ops, child.c_str(), 4, ctx) == "data");
                     REQUIRE(ops->vunlink(child.c_str(), &ctx) == 0);
                     REQUIRE(ops->vrmdir(src.c_str(), &ctx) == 0);
@@ -803,7 +804,7 @@ namespace
             for (const char* p : {"/p2/target", "/p2/drained"})
             {
                 fuse_stat st{};
-                if (ops->vgetattr(p, &st, &ctx) == 0)
+                if (ops->vgetattr(p, &st, nullptr, &ctx) == 0)
                 {
                     if ((st.st_mode & S_IFMT) == S_IFDIR)
                     {
@@ -897,7 +898,7 @@ namespace
         fuse_stat st{};
         try
         {
-            (void)ops->vgetattr("/sub/emptylink/anything", &st, &ctx);
+            (void)ops->vgetattr("/sub/emptylink/anything", &st, nullptr, &ctx);
             FAIL("Expected VFSException(ENOENT)");
         }
         catch (const VFSException& ex)
@@ -947,10 +948,10 @@ namespace
                 create_and_write_file(*ops, "/padded.bin", "hello padded world", ctx);
 
                 const fuse_timespec ts[2] = {{1700000300, 11}, {1700000200, 22}};
-                REQUIRE(ops->vutimens("/padded.bin", ts, &ctx) == 0);
+                REQUIRE(ops->vutimens("/padded.bin", ts, nullptr, &ctx) == 0);
 
                 fuse_stat st{};
-                REQUIRE(ops->vgetattr("/padded.bin", &st, &ctx) == 0);
+                REQUIRE(ops->vgetattr("/padded.bin", &st, nullptr, &ctx) == 0);
                 CHECK(st.st_uid == 1234);
                 CHECK(st.st_gid == 5678);
                 CHECK(get_atim(st).tv_sec == 1700000300);
@@ -960,7 +961,7 @@ namespace
                 info.flags = O_RDONLY;
                 REQUIRE(ops->vopen("/padded.bin", &info, &ctx) == 0);
                 fuse_stat fst{};
-                REQUIRE(ops->vfgetattr("/padded.bin", &fst, &info, &ctx) == 0);
+                REQUIRE(ops->vgetattr("/padded.bin", &fst, &info, &ctx) == 0);
                 CHECK(fst.st_uid == 1234);
                 CHECK(fst.st_gid == 5678);
                 REQUIRE(ops->vrelease("/padded.bin", &info, &ctx) == 0);
@@ -969,7 +970,7 @@ namespace
             // Reopen and verify persisted timestamps before read, then verify persisted content
             auto reopened = make_full_format_fuse_high_level_ops(root, params, MountOptions{});
             fuse_stat st{};
-            REQUIRE(reopened->vgetattr("/padded.bin", &st, &ctx) == 0);
+            REQUIRE(reopened->vgetattr("/padded.bin", &st, nullptr, &ctx) == 0);
             CHECK(get_atim(st).tv_sec == 1700000300);
             CHECK(get_mtim(st).tv_sec == 1700000200);
             CHECK(read_entire_file(*reopened, "/padded.bin", 18, ctx) == "hello padded world");
@@ -1077,9 +1078,9 @@ namespace
             char buf[8]{};
             CHECK(ops->vread("/f.bin", buf, sizeof(buf), -1, &info, &ctx) == -EINVAL);
             CHECK(ops->vwrite("/f.bin", "abc", 3, -1, &info, &ctx) == -EINVAL);
-            CHECK(ops->vftruncate("/f.bin", -1, &info, &ctx) == -EINVAL);
+            CHECK(ops->vtruncate("/f.bin", -1, &info, &ctx) == -EINVAL);
             REQUIRE(ops->vrelease("/f.bin", &info, &ctx) == 0);
-            CHECK(ops->vtruncate("/f.bin", -1, &ctx) == -EINVAL);
+            CHECK(ops->vtruncate("/f.bin", -1, nullptr, &ctx) == -EINVAL);
         }
 
         SUBCASE("CreateCommand eagerly initializes Full root with custom config inside data_dir "

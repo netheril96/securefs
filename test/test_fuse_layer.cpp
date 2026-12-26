@@ -57,7 +57,6 @@ namespace
     public:
         bool statfs_enabled = true;
         bool getattr_enabled = true;
-        bool fgetattr_enabled = true;
         bool opendir_enabled = true;
         bool releasedir_enabled = true;
         bool readdir_enabled = true;
@@ -67,7 +66,6 @@ namespace
         bool read_enabled = true;
         bool write_enabled = true;
         bool flush_enabled = true;
-        bool ftruncate_enabled = true;
         bool unlink_enabled = true;
         bool mkdir_enabled = true;
         bool rmdir_enabled = true;
@@ -88,11 +86,24 @@ namespace
         bool ioctl_enabled = false;
 
         int ioctl_rc = -ENOSYS;
+        fuse_conn_info* last_init_conn = nullptr;
+        fuse_file_info* last_getattr_info = nullptr;
+        ReaddirFlags last_readdir_flags = ReaddirFlags::kNone;
+        fuse_file_info* last_chmod_info = nullptr;
+        fuse_file_info* last_chown_info = nullptr;
+        RenameFlags last_rename_flags = RenameFlags::kNone;
+        fuse_file_info* last_truncate_info = nullptr;
+        fuse_file_info* last_utimens_info = nullptr;
         std::function<int(const char*, const char*, char*, size_t, uint32_t, const fuse_context*)>
             getxattr_handler;
         std::vector<std::string> calls;
 
-        void initialize(fuse_conn_info*) override { calls.emplace_back("initialize"); }
+        void initialize(fuse_conn_info* conn, absl::FunctionRef<void(uint64_t)> enable_cap) override
+        {
+            last_init_conn = conn;
+            enable_cap(1ull << 33);
+            calls.emplace_back("initialize");
+        }
 
         bool has_statfs() const override { return statfs_enabled; }
         int vstatfs(const char*, fuse_statvfs*, const fuse_context*) override
@@ -102,17 +113,11 @@ namespace
         }
 
         bool has_getattr() const override { return getattr_enabled; }
-        int vgetattr(const char*, fuse_stat*, const fuse_context*) override
+        int vgetattr(const char*, fuse_stat*, fuse_file_info* info, const fuse_context*) override
         {
+            last_getattr_info = info;
             calls.emplace_back("vgetattr");
             return 102;
-        }
-
-        bool has_fgetattr() const override { return fgetattr_enabled; }
-        int vfgetattr(const char*, fuse_stat*, fuse_file_info*, const fuse_context*) override
-        {
-            calls.emplace_back("vfgetattr");
-            return 103;
         }
 
         bool has_opendir() const override { return opendir_enabled; }
@@ -131,12 +136,13 @@ namespace
 
         bool has_readdir() const override { return readdir_enabled; }
         int vreaddir(const char*,
-                     void*,
-                     fuse_fill_dir_t,
+                     DirFiller,
                      fuse_off_t,
                      fuse_file_info*,
+                     ReaddirFlags flags,
                      const fuse_context*) override
         {
+            last_readdir_flags = flags;
             calls.emplace_back("vreaddir");
             return 106;
         }
@@ -189,13 +195,6 @@ namespace
             return 112;
         }
 
-        bool has_ftruncate() const override { return ftruncate_enabled; }
-        int vftruncate(const char*, fuse_off_t, fuse_file_info*, const fuse_context*) override
-        {
-            calls.emplace_back("vftruncate");
-            return 113;
-        }
-
         bool has_unlink() const override { return unlink_enabled; }
         int vunlink(const char*, const fuse_context*) override
         {
@@ -218,15 +217,18 @@ namespace
         }
 
         bool has_chmod() const override { return chmod_enabled; }
-        int vchmod(const char*, fuse_mode_t, const fuse_context*) override
+        int vchmod(const char*, fuse_mode_t, fuse_file_info* info, const fuse_context*) override
         {
+            last_chmod_info = info;
             calls.emplace_back("vchmod");
             return 117;
         }
 
         bool has_chown() const override { return chown_enabled; }
-        int vchown(const char*, fuse_uid_t, fuse_gid_t, const fuse_context*) override
+        int vchown(
+            const char*, fuse_uid_t, fuse_gid_t, fuse_file_info* info, const fuse_context*) override
         {
+            last_chown_info = info;
             calls.emplace_back("vchown");
             return 118;
         }
@@ -253,8 +255,9 @@ namespace
         }
 
         bool has_rename() const override { return rename_enabled; }
-        int vrename(const char*, const char*, const fuse_context*) override
+        int vrename(const char*, const char*, RenameFlags flags, const fuse_context*) override
         {
+            last_rename_flags = flags;
             calls.emplace_back("vrename");
             return 122;
         }
@@ -267,15 +270,20 @@ namespace
         }
 
         bool has_truncate() const override { return truncate_enabled; }
-        int vtruncate(const char*, fuse_off_t, const fuse_context*) override
+        int vtruncate(const char*, fuse_off_t, fuse_file_info* info, const fuse_context*) override
         {
+            last_truncate_info = info;
             calls.emplace_back("vtruncate");
             return 124;
         }
 
         bool has_utimens() const override { return utimens_enabled; }
-        int vutimens(const char*, const fuse_timespec*, const fuse_context*) override
+        int vutimens(const char*,
+                     const fuse_timespec*,
+                     fuse_file_info* info,
+                     const fuse_context*) override
         {
+            last_utimens_info = info;
             calls.emplace_back("vutimens");
             return 125;
         }
@@ -332,7 +340,7 @@ namespace
 
         bool has_ioctl() const override { return ioctl_enabled; }
         int vioctl(const char*,
-                   int,
+                   unsigned int,
                    void*,
                    struct fuse_file_info*,
                    unsigned int,
@@ -385,32 +393,50 @@ namespace
             fuse_file_info fi{};
             fuse_timespec ts[2]{};
             char buf[16]{};
+            auto noop_filler
+                = [](const char*, const fuse_stat*, fuse_off_t, FillDirFlags) { return 0; };
+
+            fuse_conn_info conn{};
+            uint64_t enabled_caps = 0;
+            hooked.initialize(&conn, [&](uint64_t cap) { enabled_caps |= cap; });
+            REQUIRE(fake->last_init_conn == &conn);
+            REQUIRE(enabled_caps == (1ull << 33));
+            REQUIRE(hook->count() == 0);
 
             REQUIRE(hooked.vstatfs("/", &svfs, nullptr) == 101);
-            REQUIRE(hooked.vgetattr("/", &st, nullptr) == 102);
-            REQUIRE(hooked.vfgetattr("/", &st, &fi, nullptr) == 103);
+            REQUIRE(hooked.vgetattr("/", &st, nullptr, nullptr) == 102);
+            REQUIRE(fake->last_getattr_info == nullptr);
+            REQUIRE(hooked.vgetattr("/", &st, &fi, nullptr) == 102);
+            REQUIRE(fake->last_getattr_info == &fi);
             REQUIRE(hooked.vopendir("/", &fi, nullptr) == 104);
             REQUIRE(hooked.vreleasedir("/", &fi, nullptr) == 105);
-            REQUIRE(hooked.vreaddir("/", buf, nullptr, 0, &fi, nullptr) == 106);
+            REQUIRE(hooked.vreaddir("/", noop_filler, 0, &fi, ReaddirFlags::kPlus, nullptr) == 106);
+            REQUIRE(fake->last_readdir_flags == ReaddirFlags::kPlus);
             REQUIRE(hooked.vcreate("/a", 0644, &fi, nullptr) == 107);
             REQUIRE(hooked.vopen("/a", &fi, nullptr) == 108);
             REQUIRE(hooked.vrelease("/a", &fi, nullptr) == 109);
             REQUIRE(hooked.vread("/a", buf, sizeof(buf), 0, &fi, nullptr) == 110);
             REQUIRE(hooked.vwrite("/a", buf, sizeof(buf), 0, &fi, nullptr) == 111);
             REQUIRE(hooked.vflush("/a", &fi, nullptr) == 112);
-            REQUIRE(hooked.vftruncate("/a", 0, &fi, nullptr) == 113);
+            REQUIRE(hooked.vtruncate("/a", 0, &fi, nullptr) == 124);
+            REQUIRE(fake->last_truncate_info == &fi);
             REQUIRE(hooked.vunlink("/a", nullptr) == 114);
             REQUIRE(hooked.vmkdir("/d", 0755, nullptr) == 115);
             REQUIRE(hooked.vrmdir("/d", nullptr) == 116);
-            REQUIRE(hooked.vchmod("/a", 0600, nullptr) == 117);
-            REQUIRE(hooked.vchown("/a", 1, 2, nullptr) == 118);
+            REQUIRE(hooked.vchmod("/a", 0600, &fi, nullptr) == 117);
+            REQUIRE(fake->last_chmod_info == &fi);
+            REQUIRE(hooked.vchown("/a", 1, 2, &fi, nullptr) == 118);
+            REQUIRE(fake->last_chown_info == &fi);
             REQUIRE(hooked.vsymlink("target", "/link", nullptr) == 119);
             REQUIRE(hooked.vlink("/a", "/b", nullptr) == 120);
             REQUIRE(hooked.vreadlink("/link", buf, sizeof(buf), nullptr) == 121);
-            REQUIRE(hooked.vrename("/a", "/b", nullptr) == 122);
+            REQUIRE(hooked.vrename("/a", "/b", RenameFlags::kExchange, nullptr) == 122);
+            REQUIRE(fake->last_rename_flags == RenameFlags::kExchange);
             REQUIRE(hooked.vfsync("/a", 1, &fi, nullptr) == 123);
-            REQUIRE(hooked.vtruncate("/a", 0, nullptr) == 124);
-            REQUIRE(hooked.vutimens("/a", ts, nullptr) == 125);
+            REQUIRE(hooked.vtruncate("/a", 0, nullptr, nullptr) == 124);
+            REQUIRE(fake->last_truncate_info == nullptr);
+            REQUIRE(hooked.vutimens("/a", ts, &fi, nullptr) == 125);
+            REQUIRE(fake->last_utimens_info == &fi);
             REQUIRE(hooked.vlistxattr("/a", buf, sizeof(buf), nullptr) == 126);
             REQUIRE(hooked.vgetxattr("/a", "user.k", buf, sizeof(buf), 0, nullptr) == 127);
             REQUIRE(hooked.vsetxattr("/a", "user.k", "v", 1, 0, 0, nullptr) == 128);
@@ -419,7 +445,7 @@ namespace
             REQUIRE(hooked.vioctl("/a", 0, nullptr, &fi, 0, nullptr, nullptr) == -ENOSYS);
 
             REQUIRE(hook->count() == 31);
-            REQUIRE(fake->calls.size() == 31);
+            REQUIRE(fake->calls.size() == 32);
         }
     }
 
@@ -506,14 +532,10 @@ namespace
             REQUIRE(wrapped->has_ioctl());
 
             unsigned magic = 0;
-            REQUIRE(wrapped->vioctl("/",
-                                    static_cast<int>(OSService::get_cmd_for_query_ioctl()),
-                                    nullptr,
-                                    nullptr,
-                                    0,
-                                    &magic,
-                                    nullptr)
-                    == 0);
+            REQUIRE(
+                wrapped->vioctl(
+                    "/", OSService::get_cmd_for_query_ioctl(), nullptr, nullptr, 0, &magic, nullptr)
+                == 0);
             REQUIRE(magic == OSService::get_magic_for_mounted_status());
             REQUIRE(wrapped->vioctl("/",
                                     static_cast<int>(OSService::get_cmd_for_query_ioctl()),
@@ -539,15 +561,14 @@ namespace
             REQUIRE(shutdown_calls == 0);
             REQUIRE(fake->calls.empty());
 
-            REQUIRE(
-                wrapped->vioctl("/",
-                                static_cast<int>(OSService::get_cmd_for_trigger_unmount_ioctl()),
-                                nullptr,
-                                nullptr,
-                                0,
-                                nullptr,
-                                nullptr)
-                == 0);
+            REQUIRE(wrapped->vioctl("/",
+                                    OSService::get_cmd_for_trigger_unmount_ioctl(),
+                                    nullptr,
+                                    nullptr,
+                                    0,
+                                    nullptr,
+                                    nullptr)
+                    == 0);
             REQUIRE(shutdown_calls == 1);
             REQUIRE(fake->calls.empty());
 
@@ -578,23 +599,34 @@ namespace
             ctx.uid = 1234;
             ctx.gid = 5678;
 
-            REQUIRE(wrapped->vgetattr(special_path.c_str(), &st, &ctx) == 0);
+            REQUIRE(wrapped->vgetattr(special_path.c_str(), &st, nullptr, &ctx) == 0);
             REQUIRE(st.st_mode == (S_IFDIR | 0777));
             REQUIRE(st.st_nlink == 2);
             REQUIRE(st.st_uid == 1234);
             REQUIRE(st.st_gid == 5678);
             REQUIRE(fake->calls.empty());
 
-            REQUIRE(wrapped->vgetattr("/regular", &st, &ctx) == 102);
+            REQUIRE(wrapped->vgetattr("/regular", &st, nullptr, &ctx) == 102);
+            REQUIRE(fake->last_getattr_info == nullptr);
             REQUIRE(fake->calls == std::vector<std::string>{"vgetattr"});
+
+            fuse_file_info fi{};
+            fi.fh = 42;
+            REQUIRE(wrapped->vgetattr(nullptr, &st, &fi, &ctx) == 102);
+            REQUIRE(fake->last_getattr_info == &fi);
+            // Open handle (info != nullptr) always delegates even if special_path is also passed.
+            REQUIRE(wrapped->vgetattr(special_path.c_str(), &st, &fi, &ctx) == 102);
+            REQUIRE(fake->last_getattr_info == &fi);
+            REQUIRE(fake->calls == std::vector<std::string>{"vgetattr", "vgetattr", "vgetattr"});
 
             REQUIRE(wrapped->vrmdir("/regular_dir", &ctx) == 116);
             REQUIRE(shutdown_calls == 0);
-            REQUIRE(fake->calls == std::vector<std::string>{"vgetattr", "vrmdir"});
+            REQUIRE(fake->calls
+                    == std::vector<std::string>{"vgetattr", "vgetattr", "vgetattr", "vrmdir"});
 
             REQUIRE(wrapped->vrmdir(special_path.c_str(), &ctx) == 0);
             REQUIRE(shutdown_calls == 1);
-            REQUIRE(fake->calls.size() == 2);
+            REQUIRE(fake->calls.size() == 4);
         }
     }
 
@@ -608,7 +640,7 @@ namespace
             AllowSensitiveLoggingFuseHighLevelOps wrapped(fake);
             REQUIRE(wrapped.allow_sensitive_logging());
             fuse_stat st{};
-            REQUIRE(wrapped.vgetattr("/x", &st, nullptr) == 102);
+            REQUIRE(wrapped.vgetattr("/x", &st, nullptr, nullptr) == 102);
             REQUIRE(fake->calls == std::vector<std::string>{"vgetattr"});
         }
 
@@ -660,7 +692,6 @@ namespace
             FakeFuseHighLevelOps disabled;
             disabled.statfs_enabled = false;
             disabled.getattr_enabled = false;
-            disabled.fgetattr_enabled = false;
             disabled.opendir_enabled = false;
             disabled.releasedir_enabled = false;
             disabled.readdir_enabled = false;
@@ -671,7 +702,6 @@ namespace
             disabled.write_enabled = false;
             disabled.flush_enabled = false;
             disabled.truncate_enabled = false;
-            disabled.ftruncate_enabled = false;
             disabled.unlink_enabled = false;
             disabled.mkdir_enabled = false;
             disabled.rmdir_enabled = false;
@@ -996,6 +1026,13 @@ namespace
                             {"fi", {&fi}},
                             {"ts", {&ts}},
                             {"svfs", {&svfs}},
+                            {"rd_none", {ReaddirFlags::kNone}},
+                            {"rd_plus", {ReaddirFlags::kPlus}},
+                            {"rd_other", {static_cast<ReaddirFlags>(2)}},
+                            {"rn_none", {RenameFlags::kNone}},
+                            {"rn_noreplace", {RenameFlags::kNoReplace}},
+                            {"rn_exchange", {RenameFlags::kExchange}},
+                            {"rn_other", {static_cast<RenameFlags>(3)}},
                         },
                         logger.get())
                     == 0);
@@ -1006,6 +1043,13 @@ namespace
             REQUIRE(log.find("<null buffer with size 16>") != std::string::npos);
             REQUIRE(log.find("st_size=128") != std::string::npos);
             REQUIRE(log.find("f_bsize=4096") != std::string::npos);
+            REQUIRE(log.find("rd_none=ReaddirFlags::kNone") != std::string::npos);
+            REQUIRE(log.find("rd_plus=ReaddirFlags::kPlus") != std::string::npos);
+            REQUIRE(log.find("rd_other=ReaddirFlags(0x2)") != std::string::npos);
+            REQUIRE(log.find("rn_none=RenameFlags::kNone") != std::string::npos);
+            REQUIRE(log.find("rn_noreplace=RenameFlags::kNoReplace") != std::string::npos);
+            REQUIRE(log.find("rn_exchange=RenameFlags::kExchange") != std::string::npos);
+            REQUIRE(log.find("rn_other=RenameFlags(0x3)") != std::string::npos);
         }
 
         SUBCASE("output structs are not dereferenced on entry or failure")

@@ -1,5 +1,6 @@
 #pragma once
 #include "exceptions.h"
+#include "fuse_high_level_ops_base.h"
 #include "logger.h"
 #include "platform.h"    // IWYU pragma: keep
 
@@ -33,6 +34,8 @@ struct WrappedFuseArg
                  const fuse_file_info*,
                  const fuse_statvfs*,
                  fuse_fill_dir_t,
+                 ReaddirFlags,
+                 RenameFlags,
                  PlainRawBuffer,
                  RedactedRawBuffer>
         value;

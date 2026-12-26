@@ -64,19 +64,13 @@ public:
         return DelegateFuseHighLevelOps::vstatfs(path, buf, ctx);
     }
 
-    int vgetattr(const char* path, fuse_stat* st, const fuse_context* ctx) override
+    int vgetattr(const char* path,
+                 fuse_stat* st,
+                 fuse_file_info* info,
+                 const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vgetattr(path, st, ctx);
-    }
-
-    int vfgetattr(const char* path,
-                  fuse_stat* st,
-                  fuse_file_info* info,
-                  const fuse_context* ctx) override
-    {
-        hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vfgetattr(path, st, info, ctx);
+        return DelegateFuseHighLevelOps::vgetattr(path, st, info, ctx);
     }
 
     int vopendir(const char* path, fuse_file_info* info, const fuse_context* ctx) override
@@ -92,14 +86,14 @@ public:
     }
 
     int vreaddir(const char* path,
-                 void* buf,
-                 fuse_fill_dir_t filler,
+                 DirFiller filler,
                  fuse_off_t off,
                  fuse_file_info* info,
+                 ReaddirFlags flags,
                  const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vreaddir(path, buf, filler, off, info, ctx);
+        return DelegateFuseHighLevelOps::vreaddir(path, filler, off, info, flags, ctx);
     }
 
     int vcreate(const char* path,
@@ -151,15 +145,6 @@ public:
         return DelegateFuseHighLevelOps::vflush(path, info, ctx);
     }
 
-    int vftruncate(const char* path,
-                   fuse_off_t len,
-                   fuse_file_info* info,
-                   const fuse_context* ctx) override
-    {
-        hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vftruncate(path, len, info, ctx);
-    }
-
     int vunlink(const char* path, const fuse_context* ctx) override
     {
         hook_->notify_activity();
@@ -178,16 +163,23 @@ public:
         return DelegateFuseHighLevelOps::vrmdir(path, ctx);
     }
 
-    int vchmod(const char* path, fuse_mode_t mode, const fuse_context* ctx) override
+    int vchmod(const char* path,
+               fuse_mode_t mode,
+               fuse_file_info* info,
+               const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vchmod(path, mode, ctx);
+        return DelegateFuseHighLevelOps::vchmod(path, mode, info, ctx);
     }
 
-    int vchown(const char* path, fuse_uid_t uid, fuse_gid_t gid, const fuse_context* ctx) override
+    int vchown(const char* path,
+               fuse_uid_t uid,
+               fuse_gid_t gid,
+               fuse_file_info* info,
+               const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vchown(path, uid, gid, ctx);
+        return DelegateFuseHighLevelOps::vchown(path, uid, gid, info, ctx);
     }
 
     int vsymlink(const char* to, const char* from, const fuse_context* ctx) override
@@ -208,10 +200,11 @@ public:
         return DelegateFuseHighLevelOps::vreadlink(path, buf, size, ctx);
     }
 
-    int vrename(const char* from, const char* to, const fuse_context* ctx) override
+    int
+    vrename(const char* from, const char* to, RenameFlags flags, const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vrename(from, to, ctx);
+        return DelegateFuseHighLevelOps::vrename(from, to, flags, ctx);
     }
 
     int
@@ -221,16 +214,22 @@ public:
         return DelegateFuseHighLevelOps::vfsync(path, datasync, info, ctx);
     }
 
-    int vtruncate(const char* path, fuse_off_t len, const fuse_context* ctx) override
+    int vtruncate(const char* path,
+                  fuse_off_t len,
+                  fuse_file_info* info,
+                  const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vtruncate(path, len, ctx);
+        return DelegateFuseHighLevelOps::vtruncate(path, len, info, ctx);
     }
 
-    int vutimens(const char* path, const fuse_timespec* ts, const fuse_context* ctx) override
+    int vutimens(const char* path,
+                 const fuse_timespec* ts,
+                 fuse_file_info* info,
+                 const fuse_context* ctx) override
     {
         hook_->notify_activity();
-        return DelegateFuseHighLevelOps::vutimens(path, ts, ctx);
+        return DelegateFuseHighLevelOps::vutimens(path, ts, info, ctx);
     }
 
     int vlistxattr(const char* path, char* list, size_t size, const fuse_context* ctx) override
@@ -279,7 +278,7 @@ public:
     }
 
     int vioctl(const char* path,
-               int cmd,
+               unsigned int cmd,
                void* arg,
                struct fuse_file_info* fi,
                unsigned int flags,

@@ -637,13 +637,13 @@ namespace
         fuse_file_info dir_info{};
         REQUIRE(ops->vopendir("/", &dir_info, &ctx) == 0);
         std::vector<std::string> entries;
-        auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+        auto filler
+            = [&entries](const char* name, const fuse_stat*, fuse_off_t, FillDirFlags) -> int
         {
-            auto* vec = static_cast<std::vector<std::string>*>(buf);
-            vec->emplace_back(name);
+            entries.emplace_back(name);
             return 0;
         };
-        REQUIRE(ops->vreaddir("/", &entries, filler, 0, &dir_info, &ctx) == 0);
+        REQUIRE(ops->vreaddir("/", filler, 0, &dir_info, ReaddirFlags::kNone, &ctx) == 0);
         REQUIRE(ops->vreleasedir("/", &dir_info, &ctx) == 0);
 
         std::sort(entries.begin(), entries.end());
@@ -785,12 +785,13 @@ namespace
             fuse_file_info dinfo{};
             REQUIRE(ops->vopendir(path, &dinfo, &ctx) == 0);
             std::vector<std::string> names;
-            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            auto filler
+                = [&names](const char* name, const fuse_stat*, fuse_off_t, FillDirFlags) -> int
             {
-                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                names.emplace_back(name);
                 return 0;
             };
-            REQUIRE(ops->vreaddir(path, &names, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops->vreaddir(path, filler, 0, &dinfo, ReaddirFlags::kNone, &ctx) == 0);
             REQUIRE(ops->vreleasedir(path, &dinfo, &ctx) == 0);
             std::sort(names.begin(), names.end());
             return names;
@@ -866,18 +867,18 @@ namespace
         }
         expect_errno([&] { ops->vrmdir("/regular.txt", &ctx); }, ENOTDIR);
         fuse_stat st{};
-        CHECK(ops->vgetattr("/regular.txt", &st, &ctx) == 0);
+        CHECK(ops->vgetattr("/regular.txt", &st, nullptr, &ctx) == 0);
         expect_errno([&] { ops->vrmdir("/missing_dir", &ctx); }, ENOENT);
 
         // 4. Empty directory that still has .long_names.db inside succeeds cleanly
         REQUIRE(ops->vunlink(child_long, &ctx) == 0);
         CHECK(ops->vrmdir("/shortdir", &ctx) == 0);
-        CHECK(ops->vgetattr("/shortdir", &st, &ctx) == -ENOENT);
+        CHECK(ops->vgetattr("/shortdir", &st, nullptr, &ctx) == -ENOENT);
         CHECK(count_long_name_tables() == 2);
 
         REQUIRE(ops->vunlink(long_dir_child, &ctx) == 0);
         CHECK(ops->vrmdir(long_dir, &ctx) == 0);
-        CHECK(ops->vgetattr(long_dir, &st, &ctx) == -ENOENT);
+        CHECK(ops->vgetattr(long_dir, &st, nullptr, &ctx) == -ENOENT);
         CHECK(count_long_name_tables() == 1);
 
         // 5. Symlink (including symlink to an empty directory containing .long_names.db) fails
@@ -913,7 +914,7 @@ namespace
 
             REQUIRE(ops->vsymlink("target_empty", "/vlink_to_target", &ctx) == 0);
             expect_errno([&] { ops->vrmdir("/vlink_to_target", &ctx); }, ENOTDIR);
-            CHECK(ops->vgetattr("/vlink_to_target", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/vlink_to_target", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFLNK);
             CHECK(count_long_name_tables() == 2);
 
@@ -938,7 +939,7 @@ namespace
 
             expect_errno([&] { ops->vrmdir("/vlink_to_target", &ctx); }, ENOTDIR);
             CHECK(count_long_name_tables() == 2);
-            CHECK(ops->vgetattr("/target_empty", &st, &ctx) == 0);
+            CHECK(ops->vgetattr("/target_empty", &st, nullptr, &ctx) == 0);
             CHECK((st.st_mode & S_IFMT) == S_IFDIR);
             CHECK(root->stat(enc_link_name, &st));
             CHECK((st.st_mode & S_IFMT) == S_IFLNK);
@@ -1221,12 +1222,13 @@ namespace
             fuse_file_info dinfo{};
             REQUIRE(ops->vopendir("/", &dinfo, &ctx) == 0);
             std::vector<std::string> entries;
-            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            auto filler
+                = [&entries](const char* name, const fuse_stat*, fuse_off_t, FillDirFlags) -> int
             {
-                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                entries.emplace_back(name);
                 return 0;
             };
-            REQUIRE(ops->vreaddir("/", &entries, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops->vreaddir("/", filler, 0, &dinfo, ReaddirFlags::kNone, &ctx) == 0);
             REQUIRE(ops->vreleasedir("/", &dinfo, &ctx) == 0);
             std::sort(entries.begin(), entries.end());
             CHECK(entries == std::vector<std::string>{".", "..", "good.txt"});
@@ -1363,12 +1365,13 @@ namespace
             fuse_file_info dinfo{};
             REQUIRE(ops.vopendir(path, &dinfo, &ctx) == 0);
             std::vector<std::string> names;
-            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            auto filler
+                = [&names](const char* name, const fuse_stat*, fuse_off_t, FillDirFlags) -> int
             {
-                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                names.emplace_back(name);
                 return 0;
             };
-            REQUIRE(ops.vreaddir(path, &names, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops.vreaddir(path, filler, 0, &dinfo, ReaddirFlags::kNone, &ctx) == 0);
             REQUIRE(ops.vreleasedir(path, &dinfo, &ctx) == 0);
             std::sort(names.begin(), names.end());
             return names;
@@ -1583,7 +1586,7 @@ namespace
 
             REQUIRE(ops->vmkdir("/sub", 0755, &ctx) == 0);
             const std::string moved = "/sub" + renamed;
-            REQUIRE(ops->vrename(orig.c_str(), moved.c_str(), &ctx) == 0);
+            REQUIRE(ops->vrename(orig.c_str(), moved.c_str(), RenameFlags::kNone, &ctx) == 0);
             CHECK(list_dir(*ops, "/") == std::vector<std::string>{".", "..", "sub"});
             CHECK(list_dir(*ops, "/sub")
                   == std::vector<std::string>{".", "..", "long_\xc3\xb6_renamed_filename.txt"});
@@ -1620,12 +1623,13 @@ namespace
             fuse_file_info dinfo{};
             REQUIRE(ops.vopendir(path, &dinfo, &ctx) == 0);
             std::vector<std::string> names;
-            auto filler = [](void* buf, const char* name, const fuse_stat*, fuse_off_t) -> int
+            auto filler
+                = [&names](const char* name, const fuse_stat*, fuse_off_t, FillDirFlags) -> int
             {
-                static_cast<std::vector<std::string>*>(buf)->emplace_back(name);
+                names.emplace_back(name);
                 return 0;
             };
-            REQUIRE(ops.vreaddir(path, &names, filler, 0, &dinfo, &ctx) == 0);
+            REQUIRE(ops.vreaddir(path, filler, 0, &dinfo, ReaddirFlags::kNone, &ctx) == 0);
             REQUIRE(ops.vreleasedir(path, &dinfo, &ctx) == 0);
             std::sort(names.begin(), names.end());
             return names;
@@ -1670,7 +1674,7 @@ namespace
                     }
 
                     fuse_stat st{};
-                    CHECK_THROWS_AS(ops->vgetattr("/victim.bin", &st, &ctx),
+                    CHECK_THROWS_AS(ops->vgetattr("/victim.bin", &st, nullptr, &ctx),
                                     LiteMessageVerificationException);
 
                     for (int flags :
@@ -1729,13 +1733,13 @@ namespace
                 }
 
                 fuse_stat st{};
-                CHECK_THROWS_AS(ops->vgetattr("/data.bin", &st, &ctx),
+                CHECK_THROWS_AS(ops->vgetattr("/data.bin", &st, nullptr, &ctx),
                                 LiteMessageVerificationException);
 
                 fuse_file_info finfo{};
                 finfo.flags = O_RDONLY;
                 REQUIRE(ops->vopen("/data.bin", &finfo, &ctx) == 0);
-                CHECK_THROWS_AS(ops->vfgetattr("/data.bin", &st, &finfo, &ctx),
+                CHECK_THROWS_AS(ops->vgetattr("/data.bin", &st, &finfo, &ctx),
                                 LiteMessageVerificationException);
                 char buf[32]{};
                 CHECK_THROWS_AS(ops->vread("/data.bin", buf, sizeof(buf), 0, &finfo, &ctx),
@@ -1812,7 +1816,7 @@ namespace
                 finfo.flags = O_WRONLY | O_TRUNC;
                 REQUIRE(ops->vopen("/fresh.bin", &finfo, &ctx) == 0);
                 fuse_stat st{};
-                REQUIRE(ops->vfgetattr("/fresh.bin", &st, &finfo, &ctx) == 0);
+                REQUIRE(ops->vgetattr("/fresh.bin", &st, &finfo, &ctx) == 0);
                 CHECK(st.st_size == 0);
                 REQUIRE(ops->vrelease("/fresh.bin", &finfo, &ctx) == 0);
             }
@@ -1834,9 +1838,9 @@ namespace
                 char buf[8]{};
                 CHECK(ops->vread("/fresh.bin", buf, sizeof(buf), -1, &finfo, &ctx) == -EINVAL);
                 CHECK(ops->vwrite("/fresh.bin", "abc", 3, -1, &finfo, &ctx) == -EINVAL);
-                CHECK(ops->vftruncate("/fresh.bin", -1, &finfo, &ctx) == -EINVAL);
+                CHECK(ops->vtruncate("/fresh.bin", -1, &finfo, &ctx) == -EINVAL);
                 REQUIRE(ops->vrelease("/fresh.bin", &finfo, &ctx) == 0);
-                CHECK(ops->vtruncate("/fresh.bin", -1, &ctx) == -EINVAL);
+                CHECK(ops->vtruncate("/fresh.bin", -1, nullptr, &ctx) == -EINVAL);
             }
         }
 
@@ -1881,7 +1885,7 @@ namespace
                         s->flush();
                     }
                     fuse_stat st{};
-                    CHECK_THROWS_AS(ops->vfgetattr("/open_victim.bin", &st, &finfo, &ctx),
+                    CHECK_THROWS_AS(ops->vgetattr("/open_victim.bin", &st, &finfo, &ctx),
                                     LiteMessageVerificationException);
                 }
 
@@ -1939,7 +1943,7 @@ namespace
                 finfo.flags = O_WRONLY | O_TRUNC;
                 REQUIRE(ops->vopen(existing_long, &finfo, &ctx) == 0);
                 fuse_stat st{};
-                REQUIRE(ops->vfgetattr(existing_long, &st, &finfo, &ctx) == 0);
+                REQUIRE(ops->vgetattr(existing_long, &st, &finfo, &ctx) == 0);
                 CHECK(st.st_size == 0);
                 REQUIRE(ops->vrelease(existing_long, &finfo, &ctx) == 0);
             }
