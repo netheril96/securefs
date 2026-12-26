@@ -20,7 +20,7 @@ import tempfile
 import time
 import unittest
 import uuid
-from typing import Any, Iterator, List, Optional, Protocol, Sequence, Set, Tuple, Type
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Set, Tuple, Type
 import enum
 import unicodedata
 from collections import namedtuple
@@ -3537,6 +3537,1097 @@ class OpenFlagsAndIOTestCase(unittest.TestCase):
                             self.assertGreater(sv.f_frsize, 0)
                             self.assertGreater(sv.f_blocks, 0)
                             self.assertGreater(sv.f_namemax, 0)
+
+
+def _verify_tree_readable(test_case: unittest.TestCase, root_dir: str) -> None:
+    """Recursively scans root_dir via os.scandir, verifying lstat and file readability."""
+    with os.scandir(root_dir) as it:
+        entries = list(it)
+    for entry in entries:
+        st = os.lstat(entry.path)
+        if stat.S_ISDIR(st.st_mode):
+            _verify_tree_readable(test_case, entry.path)
+        elif stat.S_ISREG(st.st_mode):
+            with open(entry.path, "rb") as f:
+                data = f.read()
+            test_case.assertEqual(len(data), st.st_size, entry.path)
+
+
+class DirectoryListingAndReaddirPlusTestCase(unittest.TestCase):
+    _MIXED_CONFIGS: Tuple[Tuple[RepoFormat, int], ...] = (
+        (RepoFormat.FULL, 0),
+        (RepoFormat.LITE, 0),
+        (RepoFormat.LITE, 32),
+    )
+
+    def test_cold_remount_large_mixed_directory(self):
+        # Expected metadata tuple: (kind, expected_size, expected_nlink, expected_imode, symlink_target)
+        for fmt, max_padding in self._MIXED_CONFIGS:
+            with self.subTest(fmt=fmt, max_padding=max_padding):
+                with make_temp_dir(
+                    prefix=f"sfs_rdp_{fmt.name}_{max_padding}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir,
+                        fmt=fmt,
+                        password="abc",
+                        max_padding=max_padding,
+                    )
+
+                    expected: Dict[
+                        str,
+                        Tuple[
+                            str,
+                            Optional[int],
+                            Optional[int],
+                            Optional[int],
+                            Optional[str],
+                        ],
+                    ] = {}
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        # 1. Exact size boundary files.
+                        boundary_sizes = (0, 1, 4096, 8192, 13000)
+                        for sz in boundary_sizes:
+                            name = f"size_{sz}.bin"
+                            path = os.path.join(mount_point, name)
+                            with open(path, "wb") as f:
+                                if sz:
+                                    f.write(_make_deterministic_bytes(sz, seed=sz + 1))
+                            mode = 0o644
+                            if sys.platform != "win32":
+                                os.chmod(path, mode)
+                            expected[name] = ("file", sz, 1, mode, None)
+
+                        # 2. 225 varied regular files to push total > 250 entries.
+                        for i in range(225):
+                            name = f"file_{i:03d}.dat"
+                            sz = (i * 37) % 5000
+                            path = os.path.join(mount_point, name)
+                            with open(path, "wb") as f:
+                                if sz:
+                                    f.write(bytes([i & 0xFF]) * sz)
+                            mode: Optional[int] = None
+                            if sys.platform != "win32" and i < 10:
+                                mode = 0o640 if (i % 2 == 0) else 0o644
+                                os.chmod(path, mode)
+                            expected[name] = ("file", sz, 1, mode, None)
+
+                        # 3. 15 subdirectories.
+                        for i in range(15):
+                            name = f"dir_{i:02d}"
+                            path = os.path.join(mount_point, name)
+                            os.mkdir(path)
+                            mode = None
+                            if sys.platform != "win32" and i < 6:
+                                mode = 0o750 if (i % 2 == 0) else 0o755
+                                os.chmod(path, mode)
+                            expected[name] = ("dir", None, None, mode, None)
+
+                        # 4. Unicode filenames.
+                        unicode_names = (
+                            "caf\u00e9_\u00fcnicode.txt",
+                            "\u65e5\u672c\u8a9e\u30d5\u30a1\u30a4\u30eb.txt",
+                            "\u043a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u0430.txt",
+                            "\U0001f510emoji_file.txt",
+                            "\u03b1\u03b2\u03b3\u03b4.txt",
+                        )
+                        for idx, uname in enumerate(unicode_names):
+                            sz = 17 + idx * 100
+                            path = os.path.join(mount_point, uname)
+                            with open(path, "wb") as f:
+                                f.write(b"u" * sz)
+                            expected[uname] = ("file", sz, 1, None, None)
+
+                        # 5. Long filenames (> 128 bytes for Lite, Windows MAX_PATH safe).
+                        if not is_freebsd():
+                            for i in range(4):
+                                lname = f"L{i:02d}_" + ("x" * 132)
+                                sz = 50 + i * 13
+                                path = os.path.join(mount_point, lname)
+                                with open(path, "wb") as f:
+                                    f.write(b"L" * sz)
+                                expected[lname] = ("file", sz, 1, None, None)
+
+                        # 6. Unix hardlinks, valid symlinks, and dangling symlinks.
+                        if sys.platform != "win32":
+                            if not is_freebsd():
+                                hl_src = os.path.join(mount_point, "hl_src.bin")
+                                hl_dst1 = os.path.join(mount_point, "hl_dst1.bin")
+                                hl_dst2 = os.path.join(mount_point, "hl_dst2.bin")
+                                with open(hl_src, "wb") as f:
+                                    f.write(b"hardlink-target-data")
+                                os.chmod(hl_src, 0o640)
+                                os.link(hl_src, hl_dst1)
+                                os.link(hl_src, hl_dst2)
+                                for hl_name in ("hl_src.bin", "hl_dst1.bin", "hl_dst2.bin"):
+                                    expected[hl_name] = ("file", 20, 3, 0o640, None)
+
+                            symlink_specs = (
+                                ("sym_file", "size_13000.bin"),
+                                ("sym_dir", "dir_00"),
+                                ("sym_unicode", "caf\u00e9_\u00fcnicode.txt"),
+                                ("sym_dangling_1", "nonexistent_target_1"),
+                                ("sym_dangling_2", "missing/nested/target_\U0001f510"),
+                            )
+                            for sname, starget in symlink_specs:
+                                os.symlink(starget, os.path.join(mount_point, sname))
+                                expected[sname] = (
+                                    "symlink",
+                                    len(starget.encode("utf-8")),
+                                    1,
+                                    None,
+                                    starget,
+                                )
+
+                    self.assertGreaterEqual(len(expected), 250)
+
+                    # Cold remount with default attr_timeout=30.
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        st_root = os.stat(mount_point)
+                        self.assertTrue(stat.S_ISDIR(st_root.st_mode))
+                        st_dotdot = os.lstat(os.path.join(mount_point, ".."))
+                        self.assertTrue(stat.S_ISDIR(st_dotdot.st_mode))
+                        if sys.platform != "win32":
+                            self.assertGreater(st_root.st_ino, 0)
+                            self.assertGreater(st_dotdot.st_ino, 0)
+
+                        seen: Set[str] = set()
+                        with os.scandir(mount_point) as it:
+                            for entry in it:
+                                seen.add(entry.name)
+                                self.assertIn(entry.name, expected)
+                                kind, exp_size, exp_nlink, exp_mode, exp_target = (
+                                    expected[entry.name]
+                                )
+
+                                est = entry.stat(follow_symlinks=False)
+                                lst = os.lstat(entry.path)
+                                self.assertEqual(est.st_mode, lst.st_mode, entry.name)
+                                self.assertEqual(est.st_size, lst.st_size, entry.name)
+                                if sys.platform != "win32":
+                                    self.assertEqual(
+                                        est.st_nlink, lst.st_nlink, entry.name
+                                    )
+                                    self.assertEqual(est.st_ino, lst.st_ino, entry.name)
+                                else:
+                                    self.assertGreaterEqual(lst.st_nlink, 1, entry.name)
+
+                                if kind == "file":
+                                    self.assertTrue(
+                                        entry.is_file(follow_symlinks=False), entry.name
+                                    )
+                                    self.assertEqual(
+                                        stat.S_IFMT(est.st_mode), stat.S_IFREG
+                                    )
+                                    self.assertEqual(est.st_size, exp_size, entry.name)
+                                    if sys.platform != "win32":
+                                        self.assertEqual(
+                                            est.st_nlink, exp_nlink, entry.name
+                                        )
+                                        if exp_mode is not None:
+                                            self.assertEqual(
+                                                stat.S_IMODE(est.st_mode),
+                                                exp_mode,
+                                                entry.name,
+                                            )
+                                elif kind == "dir":
+                                    self.assertTrue(
+                                        entry.is_dir(follow_symlinks=False), entry.name
+                                    )
+                                    self.assertEqual(
+                                        stat.S_IFMT(est.st_mode), stat.S_IFDIR
+                                    )
+                                    if sys.platform != "win32":
+                                        if fmt == RepoFormat.FULL:
+                                            self.assertEqual(
+                                                est.st_nlink, 1, entry.name
+                                            )
+                                        else:
+                                            self.assertGreaterEqual(
+                                                est.st_nlink, 2, entry.name
+                                            )
+                                        if exp_mode is not None:
+                                            self.assertEqual(
+                                                stat.S_IMODE(est.st_mode),
+                                                exp_mode,
+                                                entry.name,
+                                            )
+                                elif kind == "symlink":
+                                    self.assertTrue(entry.is_symlink(), entry.name)
+                                    self.assertEqual(
+                                        stat.S_IFMT(est.st_mode), stat.S_IFLNK
+                                    )
+                                    self.assertEqual(est.st_size, exp_size, entry.name)
+                                    self.assertEqual(est.st_nlink, 1, entry.name)
+                                    self.assertEqual(
+                                        os.readlink(entry.path), exp_target, entry.name
+                                    )
+                                else:
+                                    self.fail(f"Unexpected kind: {kind}")
+
+                        self.assertEqual(seen, set(expected.keys()))
+
+    def test_lite_corrupted_and_foreign_backing_entries_fail_closed(self):
+        with make_temp_dir(prefix="sfs_corrupt_lite_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(
+                data_dir=data_dir,
+                fmt=RepoFormat.LITE,
+                password="abc",
+                max_padding=0,
+            )
+
+            good_payload = b"good-plaintext-payload-0123456789"
+            corrupt_seed_payload = b"corrupt-me-0123456789abcdef" * 4
+            backing_map: Dict[str, str] = {}
+
+            with mounted_repo(data_dir, mount_point, password="abc"):
+                for vname, data in (
+                    ("good.txt", good_payload),
+                    ("corrupt0.txt", corrupt_seed_payload),
+                    ("corrupt10.txt", corrupt_seed_payload),
+                    ("corrupt_trail.txt", corrupt_seed_payload),
+                ):
+                    before = set(os.listdir(data_dir))
+                    with open(os.path.join(mount_point, vname), "wb") as f:
+                        f.write(data)
+                        f.flush()
+                    after = set(os.listdir(data_dir))
+                    created = after - before
+                    self.assertEqual(len(created), 1, f"Backing diff for {vname}: {created}")
+                    backing_map[vname] = os.path.join(data_dir, next(iter(created)))
+
+            # Truncate the 3 corrupted backing files to 0 B, 10 B (< 16 B ID), and 16+5 B
+            # (truncated trailing partial block < IV+MAC overhead).
+            os.truncate(backing_map["corrupt0.txt"], 0)
+            os.truncate(backing_map["corrupt10.txt"], 10)
+            os.truncate(backing_map["corrupt_trail.txt"], 16 + 5)
+
+            # Plant foreign entries directly in data_dir.
+            with open(os.path.join(data_dir, ".foreign"), "wb") as f:
+                f.write(b"foreign dotfile")
+            with open(os.path.join(data_dir, "not_valid_base32!!!"), "wb") as f:
+                f.write(b"not valid base32")
+
+            corrupt_names = ("corrupt0.txt", "corrupt10.txt", "corrupt_trail.txt")
+
+            # Remount with default attr_timeout=30 and scan via os.scandir().
+            with mounted_repo(data_dir, mount_point, password="abc"):
+                with os.scandir(mount_point) as it:
+                    entries = {e.name: e for e in it}
+
+                self.assertNotIn(".foreign", entries)
+                self.assertNotIn("not_valid_base32!!!", entries)
+                self.assertIn("good.txt", entries)
+                self.assertEqual(
+                    entries["good.txt"].stat(follow_symlinks=False).st_size,
+                    len(good_payload),
+                )
+                with open(os.path.join(mount_point, "good.txt"), "rb") as f:
+                    self.assertEqual(f.read(), good_payload)
+
+                for cname in corrupt_names:
+                    self.assertIn(cname, entries)
+                    cpath = entries[cname].path
+                    if sys.platform != "win32":
+                        with self.assertRaises(OSError) as cm_entry:
+                            entries[cname].stat(follow_symlinks=False)
+                        self.assertEqual(cm_entry.exception.errno, errno.EPERM, cname)
+
+                        with self.assertRaises(OSError) as cm_lstat:
+                            os.lstat(cpath)
+                        self.assertEqual(cm_lstat.exception.errno, errno.EPERM, cname)
+
+                        with self.assertRaises(OSError) as cm_open:
+                            open(cpath, "rb").close()
+                        self.assertEqual(cm_open.exception.errno, errno.EPERM, cname)
+                    else:
+                        with self.assertRaises(OSError):
+                            open(cpath, "rb").close()
+
+            if sys.platform != "win32":
+                # Remount with --insecure: os.lstat returns st_size == 0 on corrupted files.
+                with mounted_repo(
+                    data_dir,
+                    mount_point,
+                    password="abc",
+                    extra_args=["--insecure"],
+                ):
+                    for cname in corrupt_names:
+                        self.assertEqual(
+                            os.lstat(os.path.join(mount_point, cname)).st_size,
+                            0,
+                            cname,
+                        )
+                    with open(os.path.join(mount_point, "good.txt"), "rb") as f:
+                        self.assertEqual(f.read(), good_payload)
+            else:
+                # Windows: os.lstat fails closed on a separate --attr-timeout 0 mount.
+                with mounted_repo(
+                    data_dir,
+                    mount_point,
+                    password="abc",
+                    extra_args=["--attr-timeout", "0"],
+                ):
+                    for cname in corrupt_names:
+                        with self.assertRaises(OSError):
+                            os.lstat(os.path.join(mount_point, cname))
+
+
+class RenameAndErrorPathTestCase(unittest.TestCase):
+    _ALL_CONFIGS: Tuple[Tuple[RepoFormat, Sensitivity], ...] = (
+        (RepoFormat.FULL, Sensitivity.SENSITIVE),
+        (RepoFormat.FULL, Sensitivity.INSENSITIVE),
+        (RepoFormat.LITE, Sensitivity.SENSITIVE),
+    )
+
+    @unittest.skipIf(sys.platform == "win32", "Unix-only open-FD atomic replace test")
+    def test_atomic_overwrite_existing_and_open_file(self):
+        for fmt, case in self._ALL_CONFIGS:
+            with self.subTest(fmt=fmt, case=case):
+                with make_temp_dir(
+                    prefix=f"sfs_renopen_{fmt.name}_{case.value}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir, fmt=fmt, password="abc", case=case
+                    )
+
+                    with mounted_repo(
+                        data_dir,
+                        mount_point,
+                        password="abc",
+                        extra_args=["--use-ino", "true", "--attr-timeout", "0"],
+                    ):
+                        src = os.path.join(mount_point, "src.bin")
+                        dst = os.path.join(mount_point, "dst.bin")
+                        with open(dst, "wb") as f:
+                            f.write(b"old-dst-content")
+                        with open(src, "wb") as f:
+                            f.write(b"new-src-content")
+                        src_ino = os.lstat(src).st_ino
+
+                        fd_old = os.open(dst, os.O_RDONLY)
+                        try:
+                            os.replace(src, dst)
+                            self.assertFalse(os.path.exists(src))
+                            self.assertEqual(
+                                _read_all_pread(fd_old, 100, 0), b"old-dst-content"
+                            )
+                            self.assertEqual(os.lstat(dst).st_ino, src_ino)
+                            with open(dst, "rb") as f:
+                                self.assertEqual(f.read(), b"new-src-content")
+                        finally:
+                            os.close(fd_old)
+
+    def test_directory_rename_edge_cases(self):
+        for fmt, case in self._ALL_CONFIGS:
+            with self.subTest(fmt=fmt, case=case):
+                with make_temp_dir(
+                    prefix=f"sfs_rendir_{fmt.name}_{case.value}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir, fmt=fmt, password="abc", case=case
+                    )
+
+                    with mounted_repo(
+                        data_dir,
+                        mount_point,
+                        password="abc",
+                        extra_args=["--attr-timeout", "0"],
+                    ):
+                        # 1. dir -> empty dir (Unix only).
+                        if sys.platform != "win32":
+                            d_src = os.path.join(mount_point, "d_src")
+                            d_empty = os.path.join(mount_point, "d_empty")
+                            os.mkdir(d_src)
+                            os.mkdir(d_empty)
+                            with open(os.path.join(d_src, "moved.txt"), "wb") as f:
+                                f.write(b"moved-child")
+                            os.rename(d_src, d_empty)
+                            self.assertFalse(os.path.exists(d_src))
+                            with open(os.path.join(d_empty, "moved.txt"), "rb") as f:
+                                self.assertEqual(f.read(), b"moved-child")
+
+                        # 2. dir -> non-empty dir must fail and preserve both trees.
+                        d_a = os.path.join(mount_point, "dir_a")
+                        d_b = os.path.join(mount_point, "dir_b")
+                        os.mkdir(d_a)
+                        os.mkdir(d_b)
+                        with open(os.path.join(d_a, "a.txt"), "wb") as f:
+                            f.write(b"from-a")
+                        with open(os.path.join(d_b, "b.txt"), "wb") as f:
+                            f.write(b"from-b")
+                        with self.assertRaises(OSError) as cm_nonempty:
+                            os.rename(d_a, d_b)
+                        if sys.platform != "win32":
+                            self.assertIn(
+                                cm_nonempty.exception.errno,
+                                (errno.ENOTEMPTY, errno.EEXIST),
+                            )
+                        with open(os.path.join(d_a, "a.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"from-a")
+                        with open(os.path.join(d_b, "b.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"from-b")
+
+                        # 3. file -> dir, dir -> file, dir -> own descendant, missing source.
+                        reg = os.path.join(mount_point, "reg.txt")
+                        with open(reg, "wb") as f:
+                            f.write(b"regular")
+                        tdir = os.path.join(mount_point, "tdir")
+                        os.mkdir(tdir)
+
+                        with self.assertRaises(OSError) as cm_f2d:
+                            os.rename(reg, tdir)
+                        if sys.platform != "win32":
+                            self.assertEqual(cm_f2d.exception.errno, errno.EISDIR)
+
+                        with self.assertRaises(OSError) as cm_d2f:
+                            os.rename(tdir, reg)
+                        if sys.platform != "win32":
+                            self.assertEqual(cm_d2f.exception.errno, errno.ENOTDIR)
+
+                        parent = os.path.join(mount_point, "parent")
+                        child = os.path.join(parent, "child")
+                        os.makedirs(child)
+                        with self.assertRaises(OSError) as cm_desc:
+                            os.rename(parent, os.path.join(child, "nested"))
+                        if sys.platform != "win32":
+                            self.assertEqual(cm_desc.exception.errno, errno.EINVAL)
+
+                        with self.assertRaises(FileNotFoundError):
+                            os.rename(
+                                os.path.join(mount_point, "no_such_src"),
+                                os.path.join(mount_point, "dst_unused"),
+                            )
+
+                    # Remount and verify dir_a and dir_b children persisted intact.
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        with open(os.path.join(mount_point, "dir_a", "a.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"from-a")
+                        with open(os.path.join(mount_point, "dir_b", "b.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"from-b")
+
+    def test_full_case_insensitive_rename(self):
+        with make_temp_dir(prefix="sfs_ciren_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.FULL, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(
+                data_dir=data_dir,
+                fmt=RepoFormat.FULL,
+                password="abc",
+                case=Sensitivity.INSENSITIVE,
+            )
+
+            with mounted_repo(
+                data_dir,
+                mount_point,
+                password="abc",
+                extra_args=["--attr-timeout", "0"],
+            ):
+                foo_upper = os.path.join(mount_point, "Foo")
+                foo_lower = os.path.join(mount_point, "foo")
+                bar_lower = os.path.join(mount_point, "bar")
+                bar_upper = os.path.join(mount_point, "BAR")
+
+                with open(foo_upper, "wb") as f:
+                    f.write(b"foo-content")
+                os.rename(foo_upper, foo_lower)
+                self.assertEqual(os.listdir(mount_point), ["foo"])
+                with open(foo_lower, "rb") as f:
+                    self.assertEqual(f.read(), b"foo-content")
+
+                with open(bar_lower, "wb") as f:
+                    f.write(b"bar-content")
+                os.replace(foo_lower, bar_upper)
+                self.assertEqual(os.listdir(mount_point), ["BAR"])
+                with open(bar_upper, "rb") as f:
+                    self.assertEqual(f.read(), b"foo-content")
+
+            with mounted_repo(data_dir, mount_point, password="abc"):
+                self.assertEqual(os.listdir(mount_point), ["BAR"])
+                with open(os.path.join(mount_point, "BAR"), "rb") as f:
+                    self.assertEqual(f.read(), b"foo-content")
+
+    @unittest.skipIf(is_freebsd(), "Lite long-name rename test skipped on FreeBSD")
+    def test_lite_long_name_rename_and_db_rollback(self):
+        with make_temp_dir(prefix="sfs_lren_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.LITE, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(data_dir=data_dir, fmt=RepoFormat.LITE, password="abc")
+
+            long_a = "A" * 140
+            long_b = "B" * 140
+            long_c = "C" * 140
+            long_dir_src = "D" * 140
+            long_dir_dst = "E" * 140
+            src_child = "S" * 135
+            dst_child = "T" * 135
+
+            with mounted_repo(
+                data_dir,
+                mount_point,
+                password="abc",
+                extra_args=["--attr-timeout", "0"],
+            ):
+                p_la = os.path.join(mount_point, long_a)
+                p_lb = os.path.join(mount_point, long_b)
+                p_s1 = os.path.join(mount_point, "s1.txt")
+                p_s2 = os.path.join(mount_point, "s2.txt")
+
+                # Same-dir: long -> long overwrite.
+                with open(p_la, "wb") as f:
+                    f.write(b"from-long-a")
+                with open(p_lb, "wb") as f:
+                    f.write(b"old-long-b")
+                os.replace(p_la, p_lb)
+                self.assertFalse(os.path.exists(p_la))
+                with open(p_lb, "rb") as f:
+                    self.assertEqual(f.read(), b"from-long-a")
+
+                # Same-dir: short -> long overwrite.
+                with open(p_s1, "wb") as f:
+                    f.write(b"from-short-1")
+                os.replace(p_s1, p_lb)
+                self.assertFalse(os.path.exists(p_s1))
+                with open(p_lb, "rb") as f:
+                    self.assertEqual(f.read(), b"from-short-1")
+
+                # Same-dir: long -> short overwrite.
+                with open(p_s2, "wb") as f:
+                    f.write(b"old-short-2")
+                os.replace(p_lb, p_s2)
+                self.assertFalse(os.path.exists(p_lb))
+                with open(p_s2, "rb") as f:
+                    self.assertEqual(f.read(), b"from-short-1")
+
+                # Cross-dir: long->long, short->long, long->short overwrites.
+                sub = os.path.join(mount_point, "sub")
+                os.mkdir(sub)
+                sub_lc = os.path.join(sub, long_c)
+                sub_s3 = os.path.join(sub, "s3.txt")
+
+                with open(p_la, "wb") as f:
+                    f.write(b"xdir-long-a")
+                with open(sub_lc, "wb") as f:
+                    f.write(b"old-sub-c")
+                os.replace(p_la, sub_lc)
+                self.assertFalse(os.path.exists(p_la))
+                with open(sub_lc, "rb") as f:
+                    self.assertEqual(f.read(), b"xdir-long-a")
+
+                os.replace(p_s2, sub_lc)
+                self.assertFalse(os.path.exists(p_s2))
+                with open(sub_lc, "rb") as f:
+                    self.assertEqual(f.read(), b"from-short-1")
+
+                with open(sub_s3, "wb") as f:
+                    f.write(b"old-sub-s3")
+                os.replace(sub_lc, sub_s3)
+                self.assertFalse(os.path.exists(sub_lc))
+                with open(sub_s3, "rb") as f:
+                    self.assertEqual(f.read(), b"from-short-1")
+
+                # Long-name dir -> non-empty long-name dir (triggers .long_names.db rollback).
+                p_dsrc = os.path.join(mount_point, long_dir_src)
+                p_ddst = os.path.join(mount_point, long_dir_dst)
+                os.mkdir(p_dsrc)
+                os.mkdir(p_ddst)
+                with open(os.path.join(p_dsrc, src_child), "wb") as f:
+                    f.write(b"src-long-child")
+                with open(os.path.join(p_ddst, dst_child), "wb") as f:
+                    f.write(b"dst-long-child")
+
+                with self.assertRaises(OSError) as cm_rb:
+                    os.rename(p_dsrc, p_ddst)
+                if sys.platform != "win32":
+                    self.assertIn(
+                        cm_rb.exception.errno, (errno.ENOTEMPTY, errno.EEXIST)
+                    )
+
+                self.assertSetEqual(
+                    set(os.listdir(mount_point)), {"sub", long_dir_src, long_dir_dst}
+                )
+                self.assertEqual(os.listdir(p_dsrc), [src_child])
+                self.assertEqual(os.listdir(p_ddst), [dst_child])
+
+            # Remount and verify .long_names.db & directory listing integrity persisted.
+            with mounted_repo(data_dir, mount_point, password="abc"):
+                self.assertSetEqual(
+                    set(os.listdir(mount_point)), {"sub", long_dir_src, long_dir_dst}
+                )
+                self.assertEqual(
+                    os.listdir(os.path.join(mount_point, long_dir_src)), [src_child]
+                )
+                self.assertEqual(
+                    os.listdir(os.path.join(mount_point, long_dir_dst)), [dst_child]
+                )
+                with open(
+                    os.path.join(mount_point, long_dir_src, src_child), "rb"
+                ) as f:
+                    self.assertEqual(f.read(), b"src-long-child")
+                with open(
+                    os.path.join(mount_point, long_dir_dst, dst_child), "rb"
+                ) as f:
+                    self.assertEqual(f.read(), b"dst-long-child")
+
+    def test_rmdir_nonempty_and_lite_long_names_db_cleanup(self):
+        for fmt, case in self._ALL_CONFIGS:
+            with self.subTest(fmt=fmt, case=case):
+                with make_temp_dir(
+                    prefix=f"sfs_rmdir_{fmt.name}_{case.value}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir, fmt=fmt, password="abc", case=case
+                    )
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        d_path = os.path.join(mount_point, "nonempty_dir")
+                        os.mkdir(d_path)
+                        child_name = (
+                            "c" * 140
+                            if (fmt == RepoFormat.LITE and not is_freebsd())
+                            else "child.txt"
+                        )
+                        child_path = os.path.join(d_path, child_name)
+                        with open(child_path, "wb") as f:
+                            f.write(b"stay-alive")
+
+                        with self.assertRaises(OSError) as cm:
+                            os.rmdir(d_path)
+                        if sys.platform != "win32":
+                            self.assertIn(
+                                cm.exception.errno, (errno.ENOTEMPTY, errno.EEXIST)
+                            )
+                        with open(child_path, "rb") as f:
+                            self.assertEqual(f.read(), b"stay-alive")
+
+                        os.unlink(child_path)
+                        # Must succeed even when Lite .long_names.db exists inside backing dir.
+                        os.rmdir(d_path)
+                        self.assertEqual(os.listdir(mount_point), [])
+
+    def test_symlink_edge_cases(self):
+        configs = [
+            (fmt, case)
+            for fmt, case in self._ALL_CONFIGS
+            if (sys.platform != "win32" or fmt == RepoFormat.FULL)
+        ]
+        for fmt, case in configs:
+            with self.subTest(fmt=fmt, case=case):
+                with make_temp_dir(
+                    prefix=f"sfs_sym_{fmt.name}_{case.value}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir, fmt=fmt, password="abc", case=case
+                    )
+
+                    long_target = "dir/" * 70 + "end.txt"
+                    self.assertGreater(len(long_target), 255)
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        # 1. Dangling symlink.
+                        dangling = os.path.join(mount_point, "dangling_sym")
+                        os.symlink("does_not_exist_target", dangling)
+                        self.assertTrue(stat.S_ISLNK(os.lstat(dangling).st_mode))
+                        self.assertEqual(
+                            os.readlink(dangling), "does_not_exist_target"
+                        )
+                        with self.assertRaises(FileNotFoundError):
+                            open(dangling, "rb").close()
+
+                        # 2. Long target > 255 B (Unix).
+                        if sys.platform != "win32":
+                            long_sym = os.path.join(mount_point, "long_target_sym")
+                            os.symlink(long_target, long_sym)
+                            self.assertEqual(os.readlink(long_sym), long_target)
+
+                        # 3. readlink on regular file & dir raises EINVAL (Unix) / OSError.
+                        reg = os.path.join(mount_point, "plain.txt")
+                        with open(reg, "wb") as f:
+                            f.write(b"chain-payload")
+                        d_path = os.path.join(mount_point, "plain_dir")
+                        os.mkdir(d_path)
+                        for non_sym in (reg, d_path):
+                            with self.assertRaises(OSError) as cm:
+                                os.readlink(non_sym)
+                            if sys.platform != "win32":
+                                self.assertEqual(cm.exception.errno, errno.EINVAL)
+
+                        # 4. Symlink-to-symlink chain.
+                        sym1 = os.path.join(mount_point, "sym1")
+                        sym2 = os.path.join(mount_point, "sym2")
+                        os.symlink("plain.txt", sym1)
+                        os.symlink("sym1", sym2)
+                        self.assertEqual(os.readlink(sym2), "sym1")
+                        with open(sym2, "rb") as f:
+                            self.assertEqual(f.read(), b"chain-payload")
+
+                    # Verify long symlink target persists across remount.
+                    if sys.platform != "win32":
+                        with mounted_repo(data_dir, mount_point, password="abc"):
+                            self.assertEqual(
+                                os.readlink(
+                                    os.path.join(mount_point, "long_target_sym")
+                                ),
+                                long_target,
+                            )
+
+    @unittest.skipIf(
+        sys.platform == "win32" or xattr is None,
+        "Unix xattr-dependent edge case tests",
+    )
+    def test_xattr_edge_cases(self):
+        assert xattr is not None
+        missing_errnos = tuple(
+            e
+            for e in (getattr(errno, "ENODATA", None), getattr(errno, "ENOATTR", None))
+            if e is not None
+        )
+        big_val = _make_deterministic_bytes(4096, seed=0x4096)
+
+        for fmt, case in self._ALL_CONFIGS:
+            with self.subTest(fmt=fmt, case=case):
+                with make_temp_dir(
+                    prefix=f"sfs_xattr_{fmt.name}_{case.value}_"
+                ) as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir, fmt=fmt, password="abc", case=case
+                    )
+
+                    long_file_name = "x" * 140
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        # 1. Xattr on directory.
+                        xdir = os.path.join(mount_point, "xdir")
+                        os.mkdir(xdir)
+                        xattr.xattr(xdir).set("user.dir_key", b"dir-xattr-value")
+
+                        # 2. XATTR_CREATE, XATTR_REPLACE, missing get, 4 KiB value.
+                        xfile = os.path.join(mount_point, "xfile.bin")
+                        with open(xfile, "wb") as f:
+                            f.write(b"xattr-host")
+                        xa = xattr.xattr(xfile)
+
+                        with self.assertRaises(OSError) as cm_get:
+                            xa.get("user.missing")
+                        self.assertIn(cm_get.exception.errno, missing_errnos)
+
+                        with self.assertRaises(OSError) as cm_rep:
+                            xa.set(
+                                "user.missing", b"val", options=xattr.XATTR_REPLACE
+                            )
+                        self.assertIn(cm_rep.exception.errno, missing_errnos)
+
+                        xa.set("user.k1", b"v1", options=xattr.XATTR_CREATE)
+                        with self.assertRaises(OSError) as cm_cre:
+                            xa.set("user.k1", b"v2", options=xattr.XATTR_CREATE)
+                        self.assertEqual(cm_cre.exception.errno, errno.EEXIST)
+
+                        xa.set("user.k1", b"v2", options=xattr.XATTR_REPLACE)
+                        self.assertEqual(xa.get("user.k1"), b"v2")
+
+                        xa.set("user.big4k", big_val)
+                        self.assertEqual(xa.get("user.big4k"), big_val)
+
+                        # 3. Xattr on Lite long-name file.
+                        if fmt == RepoFormat.LITE and not is_freebsd():
+                            xlpath = os.path.join(mount_point, long_file_name)
+                            with open(xlpath, "wb") as f:
+                                f.write(b"long-xattr-host")
+                            xattr.xattr(xlpath).set(
+                                "user.long_key", b"long-xattr-val"
+                            )
+
+                    # Verify persistence across remount.
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        self.assertEqual(
+                            xattr.xattr(os.path.join(mount_point, "xdir")).get(
+                                "user.dir_key"
+                            ),
+                            b"dir-xattr-value",
+                        )
+                        xa2 = xattr.xattr(os.path.join(mount_point, "xfile.bin"))
+                        self.assertEqual(xa2.get("user.k1"), b"v2")
+                        self.assertEqual(xa2.get("user.big4k"), big_val)
+                        if fmt == RepoFormat.LITE and not is_freebsd():
+                            self.assertEqual(
+                                xattr.xattr(
+                                    os.path.join(mount_point, long_file_name)
+                                ).get("user.long_key"),
+                                b"long-xattr-val",
+                            )
+
+    @unittest.skipUnless(
+        sys.platform == "win32", "Windows-only case-insensitive Full getpath test"
+    )
+    def test_windows_case_insensitive_full_getpath(self):
+        with make_temp_dir(prefix="sfs_win_getpath_") as tmp_root:
+            data_dir = get_data_dir(RepoFormat.FULL, tmp_root)
+            mount_point = get_mount_point(tmp_root)
+            securefs_create(
+                data_dir=data_dir,
+                fmt=RepoFormat.FULL,
+                password="abc",
+                case=Sensitivity.INSENSITIVE,
+            )
+
+            with mounted_repo(data_dir, mount_point, password="abc"):
+                nested_dir = os.path.join(mount_point, "AbcDefG", "888llM")
+                os.makedirs(nested_dir)
+                with open(os.path.join(nested_dir, "System.txt"), "wb") as f:
+                    f.write(b"getpath-payload")
+
+                query = os.path.join(mount_point, "abcdefg", "888llm", "system.txt")
+                resolved = os.path.realpath(query)
+                expected_suffix = os.path.join("AbcDefG", "888llM", "System.txt")
+                self.assertTrue(
+                    resolved.endswith(expected_suffix),
+                    f"Expected realpath {resolved!r} to end with {expected_suffix!r}",
+                )
+
+
+def _parallel_dir_ops_worker(
+    shared_dir: str,
+    barrier: Any,
+    seed: str,
+    worker_idx: int,
+    use_long_names: bool,
+    iterations: int,
+) -> None:
+    o_binary = getattr(os, "O_BINARY", 0)
+    allowed_errnos: Set[int] = {
+        errno.ENOENT,
+        errno.EEXIST,
+        errno.ENOTEMPTY,
+        errno.ENOTDIR,
+        errno.EISDIR,
+    }
+    if sys.platform == "win32":
+        allowed_errnos.add(errno.EACCES)
+
+    names: List[str] = [f"item_{i:02d}" for i in range(12)]
+    if use_long_names:
+        names.extend(f"long_{i:02d}_" + ("n" * 132) for i in range(6))
+
+    rng = random.Random(f"{seed}:samedir:{worker_idx}")
+    barrier.wait(timeout=30)
+
+    for step in range(iterations):
+        op = rng.randrange(7)
+        name1 = rng.choice(names)
+        p1 = os.path.join(shared_dir, name1)
+        try:
+            if op == 0:
+                fd = os.open(p1, os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_binary, 0o644)
+                try:
+                    os.write(fd, f"w{worker_idx}-s{step}".encode())
+                finally:
+                    os.close(fd)
+            elif op == 1:
+                try:
+                    os.unlink(p1)
+                except OSError as unlink_exc:
+                    # POSIX permits EPERM when unlinking a directory on macOS/FreeBSD.
+                    if (
+                        unlink_exc.errno == errno.EPERM
+                        and (sys.platform == "darwin" or is_freebsd())
+                    ):
+                        continue
+                    raise
+            elif op == 2:
+                name2 = rng.choice(names)
+                if name2 != name1:
+                    os.replace(p1, os.path.join(shared_dir, name2))
+            elif op == 3:
+                os.mkdir(p1)
+            elif op == 4:
+                os.rmdir(p1)
+            elif op == 5:
+                os.lstat(p1)
+            else:
+                with os.scandir(shared_dir) as it:
+                    for entry in it:
+                        _ = entry.name
+        except OSError as exc:
+            if exc.errno not in allowed_errnos:
+                raise
+
+
+def _bidirectional_rename_worker(
+    dir_a: str,
+    dir_b: str,
+    barrier: Any,
+    seed: str,
+    worker_idx: int,
+    use_long_names: bool,
+    iterations: int,
+) -> None:
+    o_binary = getattr(os, "O_BINARY", 0)
+    allowed_errnos: Set[int] = {
+        errno.ENOENT,
+        errno.EEXIST,
+        errno.ENOTEMPTY,
+        errno.ENOTDIR,
+        errno.EISDIR,
+    }
+    if sys.platform == "win32":
+        allowed_errnos.add(errno.EACCES)
+
+    names: List[str] = [f"x_{i:02d}.bin" for i in range(10)]
+    if use_long_names:
+        names.extend(f"xl_{i:02d}_" + ("m" * 132) for i in range(6))
+
+    src_dir, dst_dir = (dir_a, dir_b) if (worker_idx % 2 == 0) else (dir_b, dir_a)
+    rng = random.Random(f"{seed}:bidir:{worker_idx}")
+    barrier.wait(timeout=30)
+
+    for step in range(iterations):
+        src_name = rng.choice(names)
+        dst_name = rng.choice(names)
+        src_path = os.path.join(src_dir, src_name)
+        dst_path = os.path.join(dst_dir, dst_name)
+        try:
+            os.replace(src_path, dst_path)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                # Replenish missing slot so cross-directory rename contention stays active.
+                try:
+                    fd = os.open(
+                        src_path,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_binary,
+                        0o644,
+                    )
+                    try:
+                        os.write(fd, f"bidir-w{worker_idx}-s{step}".encode())
+                    finally:
+                        os.close(fd)
+                except OSError as create_exc:
+                    if create_exc.errno not in allowed_errnos:
+                        raise
+            elif exc.errno not in allowed_errnos:
+                raise
+
+
+class DirectoryConcurrencyTestCase(unittest.TestCase):
+    def _get_seed_and_workers(self) -> Tuple[str, int]:
+        seed = os.environ.get("SECUREFS_TEST_SEED") or "20261226"
+        worker_count = 4
+        logging.info(
+            "DirectoryConcurrencyTestCase seed=%s workers=%d", seed, worker_count
+        )
+        return seed, worker_count
+
+    def _run_workers(
+        self, processes: Sequence[multiprocessing.Process], seed: str
+    ) -> None:
+        for proc in processes:
+            proc.start()
+        try:
+            deadline = time.monotonic() + 60.0
+            for idx, proc in enumerate(processes):
+                remaining = max(0.0, deadline - time.monotonic())
+                proc.join(timeout=remaining)
+                if proc.is_alive():
+                    self.fail(
+                        f"Worker {idx} (pid={proc.pid}) timed out (possible deadlock); "
+                        f"SECUREFS_TEST_SEED={seed}"
+                    )
+            for idx, proc in enumerate(processes):
+                self.assertEqual(
+                    proc.exitcode,
+                    0,
+                    f"Worker {idx} exited with code {proc.exitcode}; "
+                    f"SECUREFS_TEST_SEED={seed}",
+                )
+        finally:
+            for proc in processes:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5)
+
+    def test_same_directory_parallel_ops(self):
+        seed, worker_count = self._get_seed_and_workers()
+        for fmt in (RepoFormat.FULL, RepoFormat.LITE):
+            with self.subTest(fmt=fmt):
+                with make_temp_dir(prefix=f"sfs_dirconc_{fmt.name}_") as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(data_dir=data_dir, fmt=fmt, password="abc")
+                    use_long = fmt == RepoFormat.LITE and not is_freebsd()
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        shared_dir = os.path.join(mount_point, "shared")
+                        os.mkdir(shared_dir)
+                        barrier = multiprocessing.Barrier(worker_count)
+                        processes = [
+                            multiprocessing.Process(
+                                target=_parallel_dir_ops_worker,
+                                args=(shared_dir, barrier, seed, idx, use_long, 50),
+                            )
+                            for idx in range(worker_count)
+                        ]
+                        self._run_workers(processes, seed)
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        _verify_tree_readable(self, mount_point)
+
+    def test_bidirectional_cross_directory_concurrent_replace(self):
+        seed, worker_count = self._get_seed_and_workers()
+        # Ensure even number of workers (4 or 6) for balanced bidirectional pressure.
+        if worker_count % 2 != 0:
+            worker_count -= 1
+        for fmt in (RepoFormat.FULL, RepoFormat.LITE):
+            with self.subTest(fmt=fmt):
+                with make_temp_dir(prefix=f"sfs_bidir_{fmt.name}_") as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(data_dir=data_dir, fmt=fmt, password="abc")
+                    use_long = fmt == RepoFormat.LITE and not is_freebsd()
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        dir_a = os.path.join(mount_point, "dir_a")
+                        dir_b = os.path.join(mount_point, "dir_b")
+                        os.mkdir(dir_a)
+                        os.mkdir(dir_b)
+
+                        seed_names: List[str] = [f"x_{i:02d}.bin" for i in range(10)]
+                        if use_long:
+                            seed_names.extend(
+                                f"xl_{i:02d}_" + ("m" * 132) for i in range(6)
+                            )
+                        for idx, name in enumerate(seed_names):
+                            target_dir = dir_a if (idx % 2 == 0) else dir_b
+                            with open(os.path.join(target_dir, name), "wb") as f:
+                                f.write(f"init-{idx}".encode())
+
+                        barrier = multiprocessing.Barrier(worker_count)
+                        processes = [
+                            multiprocessing.Process(
+                                target=_bidirectional_rename_worker,
+                                args=(dir_a, dir_b, barrier, seed, idx, use_long, 25),
+                            )
+                            for idx in range(worker_count)
+                        ]
+                        self._run_workers(processes, seed)
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        _verify_tree_readable(self, mount_point)
 
 
 if __name__ == "__main__":
