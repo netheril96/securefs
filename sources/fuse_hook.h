@@ -214,6 +214,15 @@ public:
         return DelegateFuseHighLevelOps::vfsync(path, datasync, info, ctx);
     }
 
+    int vfsyncdir(const char* path,
+                  int datasync,
+                  fuse_file_info* info,
+                  const fuse_context* ctx) override
+    {
+        hook_->notify_activity();
+        return DelegateFuseHighLevelOps::vfsyncdir(path, datasync, info, ctx);
+    }
+
     int vtruncate(const char* path,
                   fuse_off_t len,
                   fuse_file_info* info,

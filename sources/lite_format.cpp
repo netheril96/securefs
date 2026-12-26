@@ -908,6 +908,7 @@ namespace
             }
         }
         void rewind() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) { under_traverser_->rewind(); }
+        void fsync() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this) { under_traverser_->fsync(); }
 
     private:
         LongNameLookupTable& lazy_get_table() ABSL_EXCLUSIVE_LOCKS_REQUIRED(*this)
@@ -1385,7 +1386,12 @@ int FuseHighLevelOps::vrename(const char* from,
                               RenameFlags flags,
                               const fuse_context* ctx)
 {
-    if (flags != RenameFlags::kNone)
+    if (flags != RenameFlags::kNone && flags != RenameFlags::kNoReplace
+        && flags != RenameFlags::kExchange)
+    {
+        return -EINVAL;
+    }
+    if (flags == RenameFlags::kNoReplace && !OSService::supports_rename_noreplace())
     {
         return -EINVAL;
     }
@@ -1393,10 +1399,42 @@ int FuseHighLevelOps::vrename(const char* from,
     auto enc_from = name_trans_->encrypt_full_path(from, &encrypted_last_component_from);
     auto enc_to = name_trans_->encrypt_full_path(to, &encrypted_last_component_to);
 
+    if (flags == RenameFlags::kExchange)
+    {
+        // RENAME_EXCHANGE requires both source and destination to already exist and swaps their
+        // backing inodes in place without changing either pathname (short or long). Both
+        // .long_names.db mappings (if any) already exist before the swap and remain identically
+        // valid afterwards, so zero .long_names.db mutations are needed (and missing targets fail
+        // with ENOENT without creating or touching any .long_names.db file).
+        // RENAME_WHITEOUT / RENAME_SECLUDE are rejected at static_rename().
+        root_->rename_exchange(enc_from, enc_to);
+        return 0;
+    }
+
+    auto do_rename = [&]()
+    {
+        if (flags == RenameFlags::kNoReplace)
+        {
+            root_->rename_noreplace(enc_from, enc_to);
+        }
+        else
+        {
+            root_->rename(enc_from, enc_to);
+        }
+    };
+
     if (encrypted_last_component_from.empty() && encrypted_last_component_to.empty())
     {
         // Neither are long name, so fast path.
-        root_->rename(enc_from, enc_to);
+        do_rename();
+        return 0;
+    }
+
+    if (flags == RenameFlags::kNoReplace && enc_from == enc_to)
+    {
+        // Same path under RENAME_NOREPLACE always fails (EEXIST / ENOENT, or EINVAL on platforms
+        // without atomic noreplace); avoid touching .long_names.db at all.
+        root_->rename_noreplace(enc_from, enc_to);
         return 0;
     }
 
@@ -1413,7 +1451,7 @@ int FuseHighLevelOps::vrename(const char* from,
         table.update_mapping_to_to_db(name_trans_->get_last_component(enc_to),
                                       encrypted_last_component_to);
     }
-    root_->rename(enc_from, enc_to);
+    do_rename();
     return 0;
 }
 int FuseHighLevelOps::vfsync(const char* path,
@@ -1425,6 +1463,23 @@ int FuseHighLevelOps::vfsync(const char* path,
     LockGuard<File> lg(*fp);
     fp->flush();
     fp->fsync();
+    return 0;
+}
+int FuseHighLevelOps::vfsyncdir(const char* path,
+                                int datasync,
+                                fuse_file_info* info,
+                                const fuse_context* ctx)
+{
+    (void)path;
+    (void)datasync;
+    (void)ctx;
+    auto dir = get_base(info)->as_dir();
+    if (!dir)
+    {
+        return -ENOTDIR;
+    }
+    LockGuard<Directory> lg(*dir);
+    dir->fsync();
     return 0;
 }
 int FuseHighLevelOps::vtruncate(const char* path,

@@ -1231,6 +1231,256 @@ namespace
             CHECK(commands_main(static_cast<int>(argv.size()), argv.data()) != 0);
             CHECK_FALSE(os->stat("second.pb", &st));
         }
+
+        SUBCASE("FUSE 3 vrename flags (kNoReplace, kExchange, invalid) and vfsyncdir")
+        {
+            auto read_file = [](FuseHighLevelOpsBase& ops,
+                                const char* path,
+                                const fuse_context& ctx) -> std::string
+            {
+                fuse_stat st{};
+                REQUIRE(ops.vgetattr(path, &st, nullptr, &ctx) == 0);
+                fuse_file_info fi{};
+                fi.flags = O_RDONLY;
+                REQUIRE(ops.vopen(path, &fi, &ctx) == 0);
+                std::string out(static_cast<size_t>(st.st_size), '\0');
+                if (!out.empty())
+                {
+                    REQUIRE(ops.vread(path, out.data(), out.size(), 0, &fi, &ctx)
+                            == static_cast<int>(out.size()));
+                }
+                REQUIRE(ops.vrelease(path, &fi, &ctx) == 0);
+                return out;
+            };
+            auto write_file = [](FuseHighLevelOpsBase& ops,
+                                 const char* path,
+                                 std::string_view data,
+                                 const fuse_context& ctx)
+            {
+                fuse_file_info fi{};
+                REQUIRE(ops.vcreate(path, 0644, &fi, &ctx) == 0);
+                if (!data.empty())
+                {
+                    REQUIRE(ops.vwrite(path, data.data(), data.size(), 0, &fi, &ctx)
+                            == static_cast<int>(data.size()));
+                }
+                REQUIRE(ops.vrelease(path, &fi, &ctx) == 0);
+            };
+
+            // 1. Case-sensitive repo: kNoReplace, kExchange, cycle detection, and vfsyncdir
+            {
+                testing::TempDir temp_dir("securefs_full_rename_flags_");
+                auto root = temp_dir.os_service();
+                auto ops = make_full_format_fuse_high_level_ops(
+                    root, make_params(false), MountOptions{});
+                auto ctx = make_ctx();
+
+                // Invalid combined / unknown flags fail with -EINVAL
+                CHECK(ops->vrename("/a", "/b", static_cast<RenameFlags>(3), &ctx) == -EINVAL);
+                CHECK(ops->vrename("/a", "/b", static_cast<RenameFlags>(4), &ctx) == -EINVAL);
+
+                // Root and oversized component guards
+                CHECK(ops->vrename("/", "/b", RenameFlags::kNoReplace, &ctx) == -EBUSY);
+                CHECK(ops->vrename("/a", "/", RenameFlags::kExchange, &ctx) == -EBUSY);
+                const std::string too_long
+                    = "/" + std::string(Directory::MAX_FILENAME_LENGTH + 1, 'x');
+                CHECK(ops->vrename("/a", too_long.c_str(), RenameFlags::kNoReplace, &ctx)
+                      == -ENAMETOOLONG);
+
+                // kNoReplace: absent dest succeeds, existing dest -> -EEXIST, same-file -> -EEXIST,
+                // missing source -> -ENOENT
+                write_file(*ops, "/src.txt", "alpha", ctx);
+                write_file(*ops, "/existing.txt", "beta", ctx);
+                CHECK(ops->vrename("/missing.txt", "/new.txt", RenameFlags::kNoReplace, &ctx)
+                      == -ENOENT);
+                CHECK(ops->vrename("/src.txt", "/existing.txt", RenameFlags::kNoReplace, &ctx)
+                      == -EEXIST);
+                CHECK(ops->vrename("/src.txt", "/src.txt", RenameFlags::kNoReplace, &ctx)
+                      == -EEXIST);
+                CHECK(read_file(*ops, "/src.txt", ctx) == "alpha");
+                CHECK(read_file(*ops, "/existing.txt", ctx) == "beta");
+
+                REQUIRE(ops->vrename("/src.txt", "/moved.txt", RenameFlags::kNoReplace, &ctx) == 0);
+                fuse_stat st{};
+                CHECK(ops->vgetattr("/src.txt", &st, nullptr, &ctx) == -ENOENT);
+                CHECK(read_file(*ops, "/moved.txt", ctx) == "alpha");
+
+                // kExchange: file <-> file
+                REQUIRE(ops->vrename("/moved.txt", "/existing.txt", RenameFlags::kExchange, &ctx)
+                        == 0);
+                CHECK(read_file(*ops, "/moved.txt", ctx) == "beta");
+                CHECK(read_file(*ops, "/existing.txt", ctx) == "alpha");
+
+                // kExchange: missing source or dest -> -ENOENT
+                CHECK(ops->vrename("/moved.txt", "/no_such.txt", RenameFlags::kExchange, &ctx)
+                      == -ENOENT);
+                CHECK(ops->vrename("/no_such.txt", "/moved.txt", RenameFlags::kExchange, &ctx)
+                      == -ENOENT);
+
+                // kExchange: file <-> dir
+                REQUIRE(ops->vmkdir("/d1", 0755, &ctx) == 0);
+                write_file(*ops, "/d1/inside.txt", "nested", ctx);
+                REQUIRE(ops->vrename("/moved.txt", "/d1", RenameFlags::kExchange, &ctx) == 0);
+                CHECK(ops->vgetattr("/moved.txt", &st, nullptr, &ctx) == 0);
+                CHECK((st.st_mode & S_IFMT) == S_IFDIR);
+                CHECK(read_file(*ops, "/moved.txt/inside.txt", ctx) == "nested");
+                CHECK(ops->vgetattr("/d1", &st, nullptr, &ctx) == 0);
+                CHECK((st.st_mode & S_IFMT) == S_IFREG);
+                CHECK(read_file(*ops, "/d1", ctx) == "beta");
+
+                // kExchange: cross-directory file <-> dir and dir <-> dir
+                REQUIRE(ops->vmkdir("/d2", 0755, &ctx) == 0);
+                REQUIRE(ops->vmkdir("/d2/sub", 0755, &ctx) == 0);
+                write_file(*ops, "/d2/sub/leaf.txt", "leaf", ctx);
+                REQUIRE(ops->vrename("/moved.txt", "/d2/sub", RenameFlags::kExchange, &ctx) == 0);
+                CHECK(read_file(*ops, "/moved.txt/leaf.txt", ctx) == "leaf");
+                CHECK(read_file(*ops, "/d2/sub/inside.txt", ctx) == "nested");
+
+                // kExchange: hardlinks pointing to the same inode -> no-op 0
+                REQUIRE(ops->vlink("/d1", "/d1_link", &ctx) == 0);
+                CHECK(ops->vrename("/d1", "/d1_link", RenameFlags::kExchange, &ctx) == 0);
+                CHECK(read_file(*ops, "/d1", ctx) == "beta");
+                CHECK(read_file(*ops, "/d1_link", ctx) == "beta");
+
+                // Multi-level directory <-> descendant cycle checks in BOTH directions -> -EINVAL
+                REQUIRE(ops->vmkdir("/anc", 0755, &ctx) == 0);
+                REQUIRE(ops->vmkdir("/anc/mid", 0755, &ctx) == 0);
+                REQUIRE(ops->vmkdir("/anc/mid/desc", 0755, &ctx) == 0);
+                write_file(*ops, "/anc/mid/file.txt", "deep", ctx);
+                CHECK(ops->vrename("/anc", "/anc/mid/desc", RenameFlags::kExchange, &ctx)
+                      == -EINVAL);
+                CHECK(ops->vrename("/anc/mid/desc", "/anc", RenameFlags::kExchange, &ctx)
+                      == -EINVAL);
+                CHECK(ops->vrename("/anc", "/anc/mid/file.txt", RenameFlags::kExchange, &ctx)
+                      == -EINVAL);
+                CHECK(ops->vrename("/anc/mid/file.txt", "/anc", RenameFlags::kExchange, &ctx)
+                      == -EINVAL);
+                CHECK(ops->vrename("/anc", "/anc/mid/new_child", RenameFlags::kNoReplace, &ctx)
+                      == -EINVAL);
+                // Tree must remain intact after rejected cycles
+                CHECK(read_file(*ops, "/anc/mid/file.txt", ctx) == "deep");
+
+                // vfsyncdir: succeeds on directory handle, returns -ENOTDIR on regular file handle
+                fuse_file_info dir_fi{};
+                REQUIRE(ops->vopendir("/anc", &dir_fi, &ctx) == 0);
+                CHECK(ops->vfsyncdir("/anc", 0, &dir_fi, &ctx) == 0);
+                CHECK(ops->vfsyncdir(nullptr, 1, &dir_fi, &ctx) == 0);
+                REQUIRE(ops->vreleasedir("/anc", &dir_fi, &ctx) == 0);
+
+                fuse_file_info file_fi{};
+                file_fi.flags = O_RDONLY;
+                REQUIRE(ops->vopen("/d1", &file_fi, &ctx) == 0);
+                CHECK(ops->vfsyncdir("/d1", 0, &file_fi, &ctx) == -ENOTDIR);
+                REQUIRE(ops->vrelease("/d1", &file_fi, &ctx) == 0);
+            }
+
+            // 2. Case-insensitive repo: "Foo" -> "foo" under kNoReplace (-EEXIST) and kExchange (0)
+            {
+                testing::TempDir temp_dir("securefs_full_ci_rename_flags_");
+                auto root = temp_dir.os_service();
+                auto ops
+                    = make_full_format_fuse_high_level_ops(root, make_params(true), MountOptions{});
+                auto ctx = make_ctx();
+
+                write_file(*ops, "/Foo", "case_data", ctx);
+                write_file(*ops, "/Bar", "bar_data", ctx);
+                CHECK(ops->vrename("/Foo", "/foo", RenameFlags::kNoReplace, &ctx) == -EEXIST);
+                CHECK(ops->vrename("/Foo", "/foo", RenameFlags::kExchange, &ctx) == 0);
+                CHECK(read_file(*ops, "/Foo", ctx) == "case_data");
+
+                // Swapping two distinct entries preserves their existing stored names while
+                // swapping their targets
+                REQUIRE(ops->vrename("/foo", "/bar", RenameFlags::kExchange, &ctx) == 0);
+                CHECK(read_file(*ops, "/Foo", ctx) == "bar_data");
+                CHECK(read_file(*ops, "/Bar", ctx) == "case_data");
+            }
+        }
+    }
+
+    TEST_CASE("Full format concurrent cross-directory rename stays acyclic and deadlock-free")
+    {
+        for (RenameFlags mode : {RenameFlags::kNone, RenameFlags::kExchange})
+        {
+            CAPTURE(static_cast<unsigned int>(mode));
+            for (int round = 0; round < 32; ++round)
+            {
+                CAPTURE(round);
+                testing::TempDir temp_dir("securefs_full_conc_cycle_");
+                auto root = temp_dir.os_service();
+                auto ops = make_full_format_fuse_high_level_ops(
+                    root, make_params(false), MountOptions{});
+                auto ctx = make_ctx();
+
+                REQUIRE(ops->vmkdir("/a", 0755, &ctx) == 0);
+                REQUIRE(ops->vmkdir("/b", 0755, &ctx) == 0);
+                auto touch = [&](const char* path)
+                {
+                    fuse_file_info fi{};
+                    REQUIRE(ops->vcreate(path, 0644, &fi, &ctx) == 0);
+                    REQUIRE(ops->vrelease(path, &fi, &ctx) == 0);
+                };
+                touch("/a/marker_a");
+                touch("/b/marker_b");
+                if (mode == RenameFlags::kExchange)
+                {
+                    REQUIRE(ops->vmkdir("/a/child", 0755, &ctx) == 0);
+                    REQUIRE(ops->vmkdir("/b/child", 0755, &ctx) == 0);
+                }
+
+                std::atomic<int> ready{0};
+                std::atomic<bool> go{false};
+                auto run_rename = [&](const char* from, const char* to) -> int
+                {
+                    ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    try
+                    {
+                        return ops->vrename(from, to, mode, &ctx);
+                    }
+                    catch (const ExceptionBase& e)
+                    {
+                        return -e.error_number();
+                    }
+                };
+
+                int rc1 = 0;
+                int rc2 = 0;
+                std::thread t1([&]() { rc1 = run_rename("/a", "/b/child"); });
+                std::thread t2([&]() { rc2 = run_rename("/b", "/a/child"); });
+                while (ready.load(std::memory_order_acquire) < 2)
+                {
+                    std::this_thread::yield();
+                }
+                go.store(true, std::memory_order_release);
+                t1.join();
+                t2.join();
+
+                // At most one conflicting cross-directory move may succeed (exactly one wins, the
+                // second observes either -ENOENT or -EINVAL — never creating a disconnected cycle).
+                const int successes = (rc1 == 0 ? 1 : 0) + (rc2 == 0 ? 1 : 0);
+                REQUIRE(successes == 1);
+                const int loser_rc = (rc1 == 0) ? rc2 : rc1;
+                CHECK((loser_rc == -ENOENT || loser_rc == -EINVAL));
+
+                // Both original subtrees' markers must remain reachable from "/".
+                fuse_stat st{};
+                if (rc1 == 0)
+                {
+                    // "/a" moved to "/b/child"
+                    CHECK(ops->vgetattr("/b/marker_b", &st, nullptr, &ctx) == 0);
+                    CHECK(ops->vgetattr("/b/child/marker_a", &st, nullptr, &ctx) == 0);
+                }
+                else
+                {
+                    // "/b" moved to "/a/child"
+                    CHECK(ops->vgetattr("/a/marker_a", &st, nullptr, &ctx) == 0);
+                    CHECK(ops->vgetattr("/a/child/marker_b", &st, nullptr, &ctx) == 0);
+                }
+            }
+        }
     }
 }    // namespace
 }    // namespace securefs::full_format

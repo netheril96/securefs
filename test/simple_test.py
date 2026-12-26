@@ -11,6 +11,7 @@ import inspect
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
@@ -4927,6 +4928,302 @@ class Fuse3NullpathOpenUnlinkedTestCase(unittest.TestCase):
                             pattern,
                             f"Expected nullpath_ok {op} call with path=(nil) and info.fh",
                         )
+
+
+def _get_rename_flag_constants() -> Optional[Tuple[int, int, int]]:
+    """Returns (noreplace_flag, exchange_flag, unsupported_flag) on Linux/macOS, else None."""
+    if sys.platform.startswith("linux"):
+        return (1, 2, 4)  # RENAME_NOREPLACE, RENAME_EXCHANGE, RENAME_WHITEOUT
+    if sys.platform == "darwin":
+        return (4, 2, 1)  # RENAME_EXCL, RENAME_SWAP, RENAME_SECLUDE
+    return None
+
+
+def _rename_with_flags(src: str, dst: str, flags: int) -> None:
+    libc = _load_libc()
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    ctypes.set_errno(0)
+    if sys.platform == "darwin":
+        fn = libc.renameatx_np
+        fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        fn.restype = ctypes.c_int
+        rc = fn(-2, src_b, -2, dst_b, flags)
+    elif sys.platform.startswith("linux"):
+        if hasattr(libc, "renameat2"):
+            fn = libc.renameat2
+            fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            fn.restype = ctypes.c_int
+            rc = fn(-100, src_b, -100, dst_b, flags)
+        else:
+            arch = platform.machine().lower()
+            sysno_map = {
+                "x86_64": 316,
+                "amd64": 316,
+                "aarch64": 276,
+                "arm64": 276,
+            }
+            if arch not in sysno_map:
+                raise unittest.SkipTest(
+                    f"Unsupported Linux architecture for SYS_renameat2: {arch}"
+                )
+            syscall_fn = libc.syscall
+            syscall_fn.argtypes = [
+                ctypes.c_long,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            syscall_fn.restype = ctypes.c_long
+            rc = syscall_fn(sysno_map[arch], -100, src_b, -100, dst_b, flags)
+    else:
+        raise unittest.SkipTest(f"rename with flags unsupported on {sys.platform}")
+
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), src, None, dst)
+
+
+@unittest.skipUnless(
+    sys.platform != "win32"
+    and get_libfuse_version() is not None
+    and get_libfuse_version() >= 300,
+    "FUSE 3 rename flags and fsyncdir integration tests",
+)
+class Fuse3RenameFlagsAndFsyncdirTestCase(unittest.TestCase):
+    def _assert_rename_errno(
+        self, src: str, dst: str, flags: int, expected: Tuple[int, ...]
+    ) -> None:
+        with self.assertRaises(OSError) as cm:
+            _rename_with_flags(src, dst, flags)
+        self.assertIn(
+            cm.exception.errno,
+            expected,
+            f"Unexpected errno {cm.exception.errno} for rename({src}, {dst}, {flags})",
+        )
+
+    def test_rename_flags_full_and_lite(self):
+        flag_consts = _get_rename_flag_constants()
+        if flag_consts is None:
+            self.skipTest("Platform lacks atomic rename flags")
+        noreplace, exchange, unsupported = flag_consts
+
+        configs = [
+            ("FULL_SENSITIVE", RepoFormat.FULL, Sensitivity.SENSITIVE, False),
+            ("FULL_INSENSITIVE", RepoFormat.FULL, Sensitivity.INSENSITIVE, False),
+            ("LITE_LONG", RepoFormat.LITE, Sensitivity.SENSITIVE, True),
+        ]
+
+        for label, fmt, case_sens, test_long_names in configs:
+            with self.subTest(config=label):
+                with make_temp_dir(prefix=f"sfs_fuse3_ren_{label}_") as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    securefs_create(
+                        data_dir=data_dir,
+                        fmt=fmt,
+                        password="abc",
+                        case=case_sens,
+                    )
+
+                    long_a = "a" * 140 + ".txt"
+                    long_b = "b" * 140 + ".txt"
+                    long_c = "c" * 140 + ".txt"
+                    long_missing = "z" * 140 + ".txt"
+
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        src = os.path.join(mount_point, "src.txt")
+                        dst = os.path.join(mount_point, "dst.txt")
+                        moved = os.path.join(mount_point, "moved.txt")
+                        missing = os.path.join(mount_point, "no_such.txt")
+
+                        with open(src, "wb") as f:
+                            f.write(b"alpha")
+                        with open(dst, "wb") as f:
+                            f.write(b"beta")
+
+                        # RENAME_NOREPLACE: existing -> EEXIST, same-path -> EEXIST, missing -> ENOENT, absent -> ok
+                        self._assert_rename_errno(src, dst, noreplace, (errno.EEXIST,))
+                        self._assert_rename_errno(src, src, noreplace, (errno.EEXIST,))
+                        self._assert_rename_errno(
+                            missing, moved, noreplace, (errno.ENOENT,)
+                        )
+                        _rename_with_flags(src, moved, noreplace)
+                        self.assertFalse(os.path.exists(src))
+                        with open(moved, "rb") as f:
+                            self.assertEqual(f.read(), b"alpha")
+
+                        # RENAME_EXCHANGE: file <-> file
+                        _rename_with_flags(moved, dst, exchange)
+                        with open(moved, "rb") as f:
+                            self.assertEqual(f.read(), b"beta")
+                        with open(dst, "rb") as f:
+                            self.assertEqual(f.read(), b"alpha")
+
+                        # RENAME_EXCHANGE: file <-> dir, dir <-> dir, cross-dir
+                        d1 = os.path.join(mount_point, "d1")
+                        d2 = os.path.join(mount_point, "d2")
+                        d2_sub = os.path.join(d2, "sub")
+                        os.mkdir(d1)
+                        os.mkdir(d2)
+                        os.mkdir(d2_sub)
+                        with open(os.path.join(d1, "in_d1.txt"), "wb") as f:
+                            f.write(b"d1_data")
+                        with open(os.path.join(d2_sub, "in_sub.txt"), "wb") as f:
+                            f.write(b"sub_data")
+
+                        _rename_with_flags(moved, d1, exchange)
+                        self.assertTrue(os.path.isdir(moved))
+                        self.assertTrue(os.path.isfile(d1))
+                        with open(os.path.join(moved, "in_d1.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"d1_data")
+                        with open(d1, "rb") as f:
+                            self.assertEqual(f.read(), b"beta")
+
+                        _rename_with_flags(moved, d2_sub, exchange)
+                        with open(os.path.join(moved, "in_sub.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"sub_data")
+                        with open(os.path.join(d2_sub, "in_d1.txt"), "rb") as f:
+                            self.assertEqual(f.read(), b"d1_data")
+
+                        # Missing target -> ENOENT; dir <-> descendant -> EINVAL
+                        self._assert_rename_errno(
+                            dst, missing, exchange, (errno.ENOENT,)
+                        )
+                        self._assert_rename_errno(
+                            d2, d2_sub, exchange, (errno.EINVAL,)
+                        )
+                        self._assert_rename_errno(
+                            d2_sub, d2, exchange, (errno.EINVAL,)
+                        )
+
+                        # Conflicting & declined flags
+                        self._assert_rename_errno(
+                            dst, d1, noreplace | exchange, (errno.EINVAL,)
+                        )
+                        unsupported_errnos = (
+                            (errno.EINVAL,)
+                            if (sys.platform == "darwin" or os.geteuid() == 0)
+                            else (errno.EINVAL, errno.EPERM)
+                        )
+                        self._assert_rename_errno(
+                            dst,
+                            os.path.join(mount_point, "wo_dst"),
+                            unsupported,
+                            unsupported_errnos,
+                        )
+
+                        # Full case-insensitive "Foo" -> "foo"
+                        if case_sens == Sensitivity.INSENSITIVE:
+                            foo_upper = os.path.join(mount_point, "Foo")
+                            foo_lower = os.path.join(mount_point, "foo")
+                            with open(foo_upper, "wb") as f:
+                                f.write(b"case_payload")
+                            self._assert_rename_errno(
+                                foo_upper, foo_lower, noreplace, (errno.EEXIST,)
+                            )
+                            _rename_with_flags(foo_upper, foo_lower, exchange)
+                            with open(foo_upper, "rb") as f:
+                                self.assertEqual(f.read(), b"case_payload")
+
+                        # Lite long names (~140 chars): rollback on EEXIST + short<->long & long<->long exchange
+                        if test_long_names:
+                            pa = os.path.join(mount_point, long_a)
+                            pb = os.path.join(mount_point, long_b)
+                            pc = os.path.join(mount_point, long_c)
+                            pmiss = os.path.join(mount_point, long_missing)
+                            with open(pa, "wb") as f:
+                                f.write(b"long_a_data")
+                            with open(pb, "wb") as f:
+                                f.write(b"long_b_data")
+
+                            self._assert_rename_errno(
+                                pa, pb, noreplace, (errno.EEXIST,)
+                            )
+                            _rename_with_flags(pa, pc, noreplace)
+                            self.assertFalse(os.path.exists(pa))
+
+                            # short <-> long exchange
+                            _rename_with_flags(dst, pb, exchange)
+                            with open(dst, "rb") as f:
+                                self.assertEqual(f.read(), b"long_b_data")
+                            with open(pb, "rb") as f:
+                                self.assertEqual(f.read(), b"alpha")
+
+                            # long <-> long exchange
+                            _rename_with_flags(pb, pc, exchange)
+                            with open(pb, "rb") as f:
+                                self.assertEqual(f.read(), b"long_a_data")
+                            with open(pc, "rb") as f:
+                                self.assertEqual(f.read(), b"alpha")
+
+                            # missing long-name target -> ENOENT without creating stale DB rows
+                            self._assert_rename_errno(
+                                dst, pmiss, exchange, (errno.ENOENT,)
+                            )
+
+                    # Cold remount: verify persisted state (and Lite .long_names.db integrity)
+                    with mounted_repo(data_dir, mount_point, password="abc"):
+                        if test_long_names:
+                            names = set(os.listdir(mount_point))
+                            self.assertIn(long_b, names)
+                            self.assertIn(long_c, names)
+                            self.assertNotIn(long_a, names)
+                            self.assertNotIn(long_missing, names)
+                            with open(os.path.join(mount_point, long_b), "rb") as f:
+                                self.assertEqual(f.read(), b"long_a_data")
+                            with open(os.path.join(mount_point, long_c), "rb") as f:
+                                self.assertEqual(f.read(), b"alpha")
+                        else:
+                            with open(os.path.join(mount_point, "dst.txt"), "rb") as f:
+                                self.assertEqual(f.read(), b"alpha")
+
+    def test_fsyncdir_with_trace(self):
+        for fmt in (RepoFormat.FULL, RepoFormat.LITE):
+            with self.subTest(fmt=fmt.name):
+                with make_temp_dir(prefix=f"sfs_fuse3_fsyncdir_{fmt.name}_") as tmp_root:
+                    data_dir = get_data_dir(fmt, tmp_root)
+                    mount_point = get_mount_point(tmp_root)
+                    trace_log = os.path.join(tmp_root, "fsyncdir_trace.log")
+                    securefs_create(data_dir=data_dir, fmt=fmt, password="abc")
+
+                    with mounted_repo(
+                        data_dir,
+                        mount_point,
+                        password="abc",
+                        extra_args=["--trace", "--log", trace_log],
+                    ):
+                        sub = os.path.join(mount_point, "sync_sub")
+                        os.mkdir(sub)
+                        with open(os.path.join(sub, "f.txt"), "wb") as f:
+                            f.write(b"durable")
+                        for dpath in (mount_point, sub):
+                            dfd = os.open(dpath, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(dfd)
+                            finally:
+                                os.close(dfd)
+
+                    with open(trace_log, "r", encoding="utf-8", errors="replace") as f:
+                        log_text = f.read()
+                    self.assertRegex(
+                        log_text,
+                        r"\[fsyncdir:\d+\]\s+Function ends with arguments .* and return code 0",
+                    )
 
 
 if __name__ == "__main__":

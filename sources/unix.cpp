@@ -42,6 +42,9 @@
 #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__)
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
 #endif
 
 #include <signal.h>
@@ -346,6 +349,12 @@ public:
         if (::futimens(dir_fd(), ts) < 0)
             THROW_POSIX_EXCEPTION(errno, "futimens");
     }
+
+    void fsync() override
+    {
+        if (::fsync(dir_fd()) < 0)
+            THROW_POSIX_EXCEPTION(errno, "fsync");
+    }
 };
 
 bool OSService::is_absolute(std::string_view path) { return path.size() > 0 && path[0] == '/'; }
@@ -481,6 +490,84 @@ void OSService::rename(const std::string& a, const std::string& b) const
     if (rc < 0)
         THROW_POSIX_EXCEPTION(
             errno, absl::StrFormat("Renaming from %s to %s", norm_path(a), norm_path(b)));
+}
+
+bool OSService::supports_rename_noreplace() noexcept
+{
+#if (defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE))                    \
+    || (defined(__APPLE__) && defined(RENAME_EXCL))
+    return true;
+#else
+    return false;
+#endif
+}
+
+void OSService::rename_noreplace(const std::string& a, const std::string& b) const
+{
+#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    long rc = ::syscall(SYS_renameat2, m_dir_fd, a.c_str(), m_dir_fd, b.c_str(), RENAME_NOREPLACE);
+    if (rc < 0)
+    {
+        int err = errno;
+        if (err == ENOSYS || err == EINVAL || err == ENOTSUP || err == EOPNOTSUPP)
+        {
+            throwVFSException(EINVAL);
+        }
+        THROW_POSIX_EXCEPTION(
+            err, absl::StrFormat("Renaming (noreplace) from %s to %s", norm_path(a), norm_path(b)));
+    }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    int rc = ::renameatx_np(m_dir_fd, a.c_str(), m_dir_fd, b.c_str(), RENAME_EXCL);
+    if (rc < 0)
+    {
+        int err = errno;
+        if (err == ENOSYS || err == EINVAL || err == ENOTSUP || err == EOPNOTSUPP)
+        {
+            throwVFSException(EINVAL);
+        }
+        THROW_POSIX_EXCEPTION(
+            err, absl::StrFormat("Renaming (noreplace) from %s to %s", norm_path(a), norm_path(b)));
+    }
+#else
+    (void)a;
+    (void)b;
+    // Never fall back to a non-atomic stat()+rename() sequence.
+    throwVFSException(EINVAL);
+#endif
+}
+
+void OSService::rename_exchange(const std::string& a, const std::string& b) const
+{
+#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_EXCHANGE)
+    long rc = ::syscall(SYS_renameat2, m_dir_fd, a.c_str(), m_dir_fd, b.c_str(), RENAME_EXCHANGE);
+    if (rc < 0)
+    {
+        int err = errno;
+        if (err == ENOSYS || err == EINVAL || err == ENOTSUP || err == EOPNOTSUPP)
+        {
+            throwVFSException(EINVAL);
+        }
+        THROW_POSIX_EXCEPTION(
+            err, absl::StrFormat("Renaming (exchange) from %s to %s", norm_path(a), norm_path(b)));
+    }
+#elif defined(__APPLE__) && defined(RENAME_SWAP)
+    int rc = ::renameatx_np(m_dir_fd, a.c_str(), m_dir_fd, b.c_str(), RENAME_SWAP);
+    if (rc < 0)
+    {
+        int err = errno;
+        if (err == ENOSYS || err == EINVAL || err == ENOTSUP || err == EOPNOTSUPP)
+        {
+            throwVFSException(EINVAL);
+        }
+        THROW_POSIX_EXCEPTION(
+            err, absl::StrFormat("Renaming (exchange) from %s to %s", norm_path(a), norm_path(b)));
+    }
+#else
+    (void)a;
+    (void)b;
+    // Never fall back to a non-atomic temp-name swap.
+    throwVFSException(EINVAL);
+#endif
 }
 
 bool OSService::stat(const std::string& path, fuse_stat* stat) const

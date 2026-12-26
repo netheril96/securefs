@@ -2401,6 +2401,176 @@ namespace
                 REQUIRE(ops->vreleasedir("/", &dir_fi, &ctx) == 0);
             }
         }
+
+        SUBCASE("FUSE 3 vrename flags (kNoReplace, kExchange, invalid) with long names and "
+                "vfsyncdir")
+        {
+            testing::TempDir temp_dir("securefs_lite_rename_flags_");
+            auto root = temp_dir.os_service();
+            auto params = make_params(0);
+            params.mutable_lite_format_params()->set_long_name_threshold(128);
+            params.mutable_lite_format_params()->set_long_name_suffix("...");
+            auto ops = make_lite_format_fuse_high_level_ops(root, params, MountOptions{});
+            fuse_context ctx{};
+
+            auto write_file = [&](const std::string& vpath, std::string_view data)
+            {
+                fuse_file_info fi{};
+                REQUIRE(ops->vcreate(vpath.c_str(), 0644, &fi, &ctx) == 0);
+                if (!data.empty())
+                {
+                    REQUIRE(ops->vwrite(vpath.c_str(), data.data(), data.size(), 0, &fi, &ctx)
+                            == static_cast<int>(data.size()));
+                }
+                REQUIRE(ops->vrelease(vpath.c_str(), &fi, &ctx) == 0);
+            };
+#ifndef __FreeBSD__
+            auto read_file = [&](const std::string& vpath) -> std::string
+            {
+                fuse_stat st{};
+                REQUIRE(ops->vgetattr(vpath.c_str(), &st, nullptr, &ctx) == 0);
+                fuse_file_info fi{};
+                fi.flags = O_RDONLY;
+                REQUIRE(ops->vopen(vpath.c_str(), &fi, &ctx) == 0);
+                std::string out(static_cast<size_t>(st.st_size), '\0');
+                if (!out.empty())
+                {
+                    REQUIRE(ops->vread(vpath.c_str(), out.data(), out.size(), 0, &fi, &ctx)
+                            == static_cast<int>(out.size()));
+                }
+                REQUIRE(ops->vrelease(vpath.c_str(), &fi, &ctx) == 0);
+                return out;
+            };
+#endif
+            auto expect_vrename_errno = [&](const std::string& from,
+                                            const std::string& to,
+                                            RenameFlags flags,
+                                            int expected_errno)
+            {
+                try
+                {
+                    int rc = ops->vrename(from.c_str(), to.c_str(), flags, &ctx);
+                    CHECK(rc == -expected_errno);
+                }
+                catch (const ExceptionBase& e)
+                {
+                    CHECK(e.error_number() == expected_errno);
+                }
+            };
+
+            // Invalid / combined flags rejected immediately with -EINVAL
+            CHECK(ops->vrename("/a", "/b", static_cast<RenameFlags>(3), &ctx) == -EINVAL);
+            CHECK(ops->vrename("/a", "/b", static_cast<RenameFlags>(4), &ctx) == -EINVAL);
+
+            const std::string long_a = std::string(140, 'a') + ".txt";
+            const std::string long_b = std::string(140, 'b') + ".txt";
+#ifndef __FreeBSD__
+            const std::string long_c = std::string(140, 'c') + ".txt";
+#endif
+
+            write_file("/short_a.txt", "short-a");
+            write_file("/short_b.txt", "short-b");
+            write_file("/" + long_a, "long-a");
+            write_file("/" + long_b, "long-b");
+
+            // 1. kNoReplace
+#ifdef __FreeBSD__
+            expect_vrename_errno("/short_a.txt", "/short_new.txt", RenameFlags::kNoReplace, EINVAL);
+#else
+            expect_vrename_errno("/short_a.txt", "/short_b.txt", RenameFlags::kNoReplace, EEXIST);
+            expect_vrename_errno("/short_a.txt", "/short_a.txt", RenameFlags::kNoReplace, EEXIST);
+            expect_vrename_errno("/missing.txt", "/short_new.txt", RenameFlags::kNoReplace, ENOENT);
+            REQUIRE(ops->vrename("/short_a.txt", "/short_moved.txt", RenameFlags::kNoReplace, &ctx)
+                    == 0);
+            CHECK(read_file("/short_moved.txt") == "short-a");
+
+            // Long-name kNoReplace collision must roll back .long_names.db cleanly
+            expect_vrename_errno("/" + long_a, "/" + long_b, RenameFlags::kNoReplace, EEXIST);
+            expect_vrename_errno("/" + long_a, "/" + long_a, RenameFlags::kNoReplace, EEXIST);
+            CHECK(read_file("/" + long_a) == "long-a");
+            CHECK(read_file("/" + long_b) == "long-b");
+            auto listing_after_eexist = list_dir(*ops, "/");
+            CHECK(std::find(listing_after_eexist.begin(), listing_after_eexist.end(), long_a)
+                  != listing_after_eexist.end());
+            CHECK(std::find(listing_after_eexist.begin(), listing_after_eexist.end(), long_b)
+                  != listing_after_eexist.end());
+
+            // Long-name kNoReplace to absent destination succeeds
+            REQUIRE(
+                ops->vrename(
+                    ("/" + long_a).c_str(), ("/" + long_c).c_str(), RenameFlags::kNoReplace, &ctx)
+                == 0);
+            CHECK(read_file("/" + long_c) == "long-a");
+            fuse_stat st{};
+            CHECK(ops->vgetattr(("/" + long_a).c_str(), &st, nullptr, &ctx) == -ENOENT);
+#endif
+
+            // 2. kExchange
+#if defined(__FreeBSD__) || defined(_WIN32)
+            expect_vrename_errno("/short_b.txt", "/" + long_b, RenameFlags::kExchange, EINVAL);
+#else
+            // file <-> file (short <-> short)
+            REQUIRE(ops->vrename("/short_moved.txt", "/short_b.txt", RenameFlags::kExchange, &ctx)
+                    == 0);
+            CHECK(read_file("/short_moved.txt") == "short-b");
+            CHECK(read_file("/short_b.txt") == "short-a");
+
+            // short <-> long (zero .long_names.db mutations; both remain listed & readable)
+            REQUIRE(
+                ops->vrename("/short_b.txt", ("/" + long_b).c_str(), RenameFlags::kExchange, &ctx)
+                == 0);
+            CHECK(read_file("/short_b.txt") == "long-b");
+            CHECK(read_file("/" + long_b) == "short-a");
+
+            // long <-> long
+            REQUIRE(
+                ops->vrename(
+                    ("/" + long_b).c_str(), ("/" + long_c).c_str(), RenameFlags::kExchange, &ctx)
+                == 0);
+            CHECK(read_file("/" + long_b) == "long-a");
+            CHECK(read_file("/" + long_c) == "short-a");
+
+            // file <-> dir and cross-dir exchange
+            REQUIRE(ops->vmkdir("/ex_d1", 0755, &ctx) == 0);
+            write_file("/ex_d1/inner.txt", "inside");
+            REQUIRE(ops->vmkdir("/ex_d2", 0755, &ctx) == 0);
+            write_file("/ex_d2/other.txt", "other");
+            REQUIRE(ops->vrename("/short_moved.txt", "/ex_d1", RenameFlags::kExchange, &ctx) == 0);
+            CHECK(read_file("/short_moved.txt/inner.txt") == "inside");
+            CHECK(read_file("/ex_d1") == "short-b");
+            REQUIRE(ops->vrename("/ex_d1", "/ex_d2/other.txt", RenameFlags::kExchange, &ctx) == 0);
+            CHECK(read_file("/ex_d1") == "other");
+            CHECK(read_file("/ex_d2/other.txt") == "short-b");
+
+            // Missing short and missing long-name target -> ENOENT with zero stale .long_names.db
+            // rows
+            const std::string long_missing = std::string(140, 'z') + ".txt";
+            expect_vrename_errno("/short_b.txt", "/does_not_exist", RenameFlags::kExchange, ENOENT);
+            expect_vrename_errno(
+                "/short_b.txt", "/" + long_missing, RenameFlags::kExchange, ENOENT);
+            auto listing_final = list_dir(*ops, "/");
+            CHECK(std::find(listing_final.begin(), listing_final.end(), long_missing)
+                  == listing_final.end());
+            CHECK(std::find(listing_final.begin(), listing_final.end(), long_b)
+                  != listing_final.end());
+            CHECK(std::find(listing_final.begin(), listing_final.end(), long_c)
+                  != listing_final.end());
+#endif
+
+            // 3. vfsyncdir: succeeds on open directory, returns -ENOTDIR on open regular file
+            REQUIRE(ops->vmkdir("/sync_dir", 0755, &ctx) == 0);
+            fuse_file_info dir_fi{};
+            REQUIRE(ops->vopendir("/sync_dir", &dir_fi, &ctx) == 0);
+            CHECK(ops->vfsyncdir("/sync_dir", 0, &dir_fi, &ctx) == 0);
+            CHECK(ops->vfsyncdir(nullptr, 1, &dir_fi, &ctx) == 0);
+            REQUIRE(ops->vreleasedir("/sync_dir", &dir_fi, &ctx) == 0);
+
+            fuse_file_info file_fi{};
+            file_fi.flags = O_RDONLY;
+            REQUIRE(ops->vopen("/short_b.txt", &file_fi, &ctx) == 0);
+            CHECK(ops->vfsyncdir("/short_b.txt", 0, &file_fi, &ctx) == -ENOTDIR);
+            REQUIRE(ops->vrelease("/short_b.txt", &file_fi, &ctx) == 0);
+        }
     }
 }    // namespace
 }    // namespace securefs::lite_format
