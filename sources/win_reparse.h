@@ -1,9 +1,9 @@
 #pragma once
 
 #include "myutils.h"
+#include "unicode_facade.h"
 
 #include <absl/types/span.h>
-#include <uni_algo/conv.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -67,7 +67,7 @@ inline std::optional<std::string> parse_symlink_reparse_target(absl::Span<const 
     {
         utf16_target[i] = static_cast<char16_t>(from_little_endian<uint16_t>(path_bytes + i * 2));
     }
-    return una::utf16to8(utf16_target);
+    return unicode::utf16_to_utf8(utf16_target);
 }
 
 inline bool is_strict_windows_absolute_path(std::string_view p) noexcept

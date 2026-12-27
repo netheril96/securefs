@@ -9,6 +9,7 @@
 #include "params.pb.h"
 #include "platform.h"
 #include "tags.h"
+#include "unicode_facade.h"
 #include "xattr_name.h"
 
 #include <absl/base/thread_annotations.h>
@@ -22,8 +23,6 @@
 #include <cryptopp/blake2.h>
 #include <cryptopp/sha.h>
 #include <cstdio>
-#include <uni_algo/case.h>
-#include <uni_algo/norm.h>
 
 #include <algorithm>
 #include <array>
@@ -635,12 +634,12 @@ namespace
                 std::string_view subject = path;
                 if (nfc_)
                 {
-                    normed_string = una::norm::to_nfc_utf8(subject);
+                    normed_string = unicode::to_nfc_utf8(subject);
                     subject = normed_string;
                 }
                 if (case_fold_)
                 {
-                    normed_string = una::cases::to_casefold_utf8(subject);
+                    normed_string = unicode::to_casefold_utf8(subject);
                     subject = normed_string;
                 }
                 return delegate_->encrypt_full_path(normed_string, out_encrypted_last_component);

@@ -1,9 +1,9 @@
 #include "myutils.h"
+#include "unicode_facade.h"
 #include "win_reparse.h"
 
 #include <absl/types/span.h>
 #include <doctest/doctest.h>
-#include <uni_algo/conv.h>
 
 #include <cstdint>
 #include <string>
@@ -41,7 +41,7 @@ namespace
 
     std::vector<byte> encode_utf16le(std::string_view utf8)
     {
-        std::u16string u16 = una::utf8to16<char, char16_t>(utf8);
+        std::u16string u16 = unicode::utf8_to_utf16(utf8);
         std::vector<byte> out(u16.size() * 2, 0);
         for (size_t i = 0; i < u16.size(); ++i)
         {

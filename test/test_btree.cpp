@@ -4,6 +4,7 @@
 #include "memory_streams.h"
 #include "myutils.h"
 #include "test_common.h"
+#include "unicode_facade.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +20,6 @@
 #include <absl/strings/str_format.h>
 #include <cryptopp/rng.h>
 #include <doctest/doctest.h>
-#include <uni_algo/all.h>
 
 namespace securefs
 {
@@ -34,12 +34,12 @@ namespace
         while (buffer.size() < length)
         {
             char32_t value = dist(mt);
-            if (una::codepoint::prop(value).Graphic())
+            if (unicode::is_graphic_codepoint(value))
             {
                 buffer.push_back(value);
             }
         }
-        return una::utf32to8({buffer.data(), buffer.size()});
+        return unicode::utf32_to_utf8({buffer.data(), buffer.size()});
     }
 
     struct EventCounts
