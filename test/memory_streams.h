@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -49,11 +51,25 @@ public:
         {
             return;
         }
-        if (offset + length > data_.size())
+        if (length > std::numeric_limits<size_t>::max()
+            || offset > std::numeric_limits<size_t>::max() - length)
         {
-            data_.resize(offset + length, 0);
+            throw std::length_error("MemoryStream write offset+length overflow");
         }
-        std::memcpy(data_.data() + offset, input, length);
+        const auto* src = static_cast<const byte*>(input);
+        const auto off = static_cast<size_t>(offset);
+        const auto len = static_cast<size_t>(length);
+        const size_t end = off + len;
+        if (off == 0 && end >= data_.size())
+        {
+            data_.assign(src, src + len);
+            return;
+        }
+        if (end > data_.size())
+        {
+            data_.resize(end, 0);
+        }
+        std::memcpy(data_.data() + off, src, len);
     }
 
     length_type size() const override { return data_.size(); }
@@ -108,11 +124,25 @@ public:
         {
             return;
         }
-        if (offset + length > data_.size())
+        if (length > std::numeric_limits<size_t>::max()
+            || offset > std::numeric_limits<size_t>::max() - length)
         {
-            data_.resize(offset + length, 0);
+            throw std::length_error("MemoryFileStream write offset+length overflow");
         }
-        std::memcpy(data_.data() + offset, input, length);
+        const auto* src = static_cast<const byte*>(input);
+        const auto off = static_cast<size_t>(offset);
+        const auto len = static_cast<size_t>(length);
+        const size_t end = off + len;
+        if (off == 0 && end >= data_.size())
+        {
+            data_.assign(src, src + len);
+            return;
+        }
+        if (end > data_.size())
+        {
+            data_.resize(end, 0);
+        }
+        std::memcpy(data_.data() + off, src, len);
     }
 
     length_type size() const override { return data_.size(); }

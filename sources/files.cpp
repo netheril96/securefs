@@ -312,7 +312,7 @@ ssize_t FileBase::getxattr(const char* name, char* value, size_t size)
 
     byte meta[XATTR_IV_LENGTH + XATTR_MAC_LENGTH];
     if (m_meta_stream->getxattr(wrapped_name.c_str(), meta, array_length(meta))
-        != array_length(meta))
+        != static_cast<ssize_t>(array_length(meta)))
         throwVFSException(EIO);
 
     auto name_len = wrapped_name.size();

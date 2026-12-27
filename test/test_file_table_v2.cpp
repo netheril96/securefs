@@ -2,6 +2,7 @@
 #include "exceptions.h"
 #include "file_table_v2.h"
 #include "files.h"
+#include "lock_guard.h"
 #include "memory_streams.h"
 #include "mystring.h"
 #include "myutils.h"
@@ -47,19 +48,19 @@ namespace
     public:
         void set_readonly(bool ro)
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             readonly_ = ro;
         }
 
         void set_forced_open_errno(int err)
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             forced_open_errno_ = err;
         }
 
         FileStreamPtrPair open(const id_type& id) override
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             ++open_counts_[id];
             if (forced_open_errno_ != 0)
             {
@@ -75,7 +76,7 @@ namespace
 
         FileStreamPtrPair create(const id_type& id) override
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             if (readonly_)
             {
                 throwVFSException(EROFS);
@@ -93,41 +94,41 @@ namespace
 
         void unlink(const id_type& id) noexcept override
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             ++unlink_counts_[id];
             entries_.erase(id);
         }
 
         bool is_empty_repo() const override
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             return entries_.empty();
         }
 
         int open_count(const id_type& id) const
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             auto it = open_counts_.find(id);
             return it == open_counts_.end() ? 0 : it->second;
         }
 
         int create_count(const id_type& id) const
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             auto it = create_counts_.find(id);
             return it == create_counts_.end() ? 0 : it->second;
         }
 
         int unlink_count(const id_type& id) const
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             auto it = unlink_counts_.find(id);
             return it == unlink_counts_.end() ? 0 : it->second;
         }
 
         std::shared_ptr<testing::MemoryFileStream> data_stream(const id_type& id) const
         {
-            absl::MutexLock lock(mu_);
+            LockGuard<absl::Mutex> lock(mu_);
             auto it = entries_.find(id);
             return it == entries_.end() ? nullptr : it->second.data;
         }

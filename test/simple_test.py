@@ -1625,6 +1625,7 @@ class CLIContractTestCase(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("securefs", res.stdout)
+        self.assertRegex(res.stdout, r"(?m)^Unicode: (uni-algo|ICU [0-9]+)")
 
     def test_doc(self):
         res = subprocess.run(

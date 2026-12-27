@@ -1,3 +1,4 @@
+#include "lock_guard.h"
 #include "resettable_timer.h"
 
 #include <absl/base/thread_annotations.h>
@@ -22,26 +23,26 @@ namespace
 
         void record()
         {
-            absl::MutexLock l(mu);
+            LockGuard<absl::Mutex> l(mu);
             ++count;
             last_fired_at = absl::Now();
         }
 
         int get() const
         {
-            absl::MutexLock l(mu);
+            LockGuard<absl::Mutex> l(mu);
             return count;
         }
 
         absl::Time get_last_fired_at() const
         {
-            absl::MutexLock l(mu);
+            LockGuard<absl::Mutex> l(mu);
             return last_fired_at;
         }
 
         bool wait_for_count(int expected, absl::Duration timeout = absl::Seconds(5))
         {
-            absl::MutexLock l(mu);
+            LockGuard<absl::Mutex> l(mu);
             struct State
             {
                 const CallbackTracker* self;

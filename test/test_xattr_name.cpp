@@ -47,7 +47,7 @@ namespace
             const std::vector<std::string> names = {
                 "a",
                 "user.mime_type",
-                u8"user.属性_🔐_naïve",
+                "user.属性_🔐_naïve",
                 std::string(300, 'x'),
             };
             for (const auto& name : names)

@@ -221,7 +221,8 @@ class PODArray
 {
 private:
     static_assert(Size > 0, "PODArray size must be positive");
-    static_assert(std::is_pod<T>::value, "Only POD types are supported");
+    static_assert(std::is_standard_layout_v<T> && std::is_trivial_v<T>,
+                  "Only POD types are supported");
 
     alignas(detail::pod_array_alignment(alignof(T), sizeof(T) * Size)) T m_data[Size];
 

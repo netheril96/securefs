@@ -19,6 +19,7 @@
 #include "params_io.h"
 #include "platform.h"
 #include "tags.h"
+#include "unicode_facade.h"
 
 #include <absl/strings/escaping.h>
 #include <absl/strings/match.h>
@@ -930,6 +931,7 @@ public:
 #else
         absl::PrintF("libfuse %d\n", ::fuse_version());
 #endif
+        absl::PrintF("Unicode: %s\n", unicode::backend_version());
 
 #ifdef CRYPTOPP_DISABLE_ASM
         fputs("\nBuilt without hardware acceleration\n", stdout);

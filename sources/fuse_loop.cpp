@@ -7,6 +7,7 @@
 #include <csignal>
 #include <fuse/winfsp_fuse.h>
 #else
+#include "lock_guard.h"
 #include "logger.h"
 #include "myutils.h"
 
@@ -52,7 +53,7 @@ namespace
         }
         else
         {
-            absl::MutexLock lock(g_fuse_exit_mu);
+            LockGuard<absl::Mutex> lock(g_fuse_exit_mu);
             if (g_active_fuse != nullptr)
             {
                 fuse_exit(g_active_fuse);
@@ -150,7 +151,7 @@ int my_fuse_main(int argc, char** argv, fuse_operations* op, void* user_data)
         }
 
         {
-            absl::MutexLock lock(g_fuse_exit_mu);
+            LockGuard<absl::Mutex> lock(g_fuse_exit_mu);
             g_active_fuse = fuse;
             g_main_thread = pthread_self();
         }
@@ -159,7 +160,7 @@ int my_fuse_main(int argc, char** argv, fuse_operations* op, void* user_data)
         // race teardown.
         DEFER({
             {
-                absl::MutexLock lock(g_fuse_exit_mu);
+                LockGuard<absl::Mutex> lock(g_fuse_exit_mu);
                 g_active_fuse = nullptr;
             }
             // Flush any queued unblocked SIGINT from IdleShutdownHook's pthread_kill to

@@ -1,4 +1,5 @@
 #include "resettable_timer.h"
+#include "lock_guard.h"
 
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
@@ -17,7 +18,7 @@ ResettableTimer::~ResettableTimer()
     {
         // Move work_thread_ out under mu_ while marking is_exiting_ = true: satisfies
         // -Wthread-safety and makes any concurrent or re-entrant setTimePoint() a safe no-op.
-        absl::MutexLock ml(mu_);
+        LockGuard<absl::Mutex> ml(mu_);
         is_exiting_ = true;
         thread_to_join = std::move(work_thread_);
     }
@@ -29,7 +30,7 @@ ResettableTimer::~ResettableTimer()
 
 void ResettableTimer::setTimePoint(absl::Time trigger_time)
 {
-    absl::MutexLock ml(mu_);
+    LockGuard<absl::Mutex> ml(mu_);
     if (is_exiting_)
     {
         return;
@@ -47,7 +48,7 @@ void ResettableTimer::workerLoop()
     while (true)
     {
         {
-            absl::MutexLock ml(mu_);
+            LockGuard<absl::Mutex> ml(mu_);
             while (!is_exiting_)
             {
                 if (!trigger_time_.has_value())

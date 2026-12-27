@@ -2,6 +2,7 @@
 #include "fuse_high_level_ops_base.h"
 #include "fuse_hook.h"
 #include "fuse_tracer_v2.h"
+#include "lock_guard.h"
 #include "logger.h"
 #include "myutils.h"
 #include "platform.h"
@@ -479,26 +480,26 @@ namespace
 
             void fire()
             {
-                absl::MutexLock l(mu);
+                LockGuard<absl::Mutex> l(mu);
                 ++count;
                 last_fired_at = absl::Now();
             }
 
             int get() const
             {
-                absl::MutexLock l(mu);
+                LockGuard<absl::Mutex> l(mu);
                 return count;
             }
 
             absl::Time get_last_fired_at() const
             {
-                absl::MutexLock l(mu);
+                LockGuard<absl::Mutex> l(mu);
                 return last_fired_at;
             }
 
             bool wait_for_count(int expected, absl::Duration timeout = absl::Seconds(5))
             {
-                absl::MutexLock l(mu);
+                LockGuard<absl::Mutex> l(mu);
                 struct State
                 {
                     const ShutdownTracker* self;
