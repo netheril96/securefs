@@ -1,0 +1,64 @@
+# Containerized Debian apt-only build and test image (zero vcpkg).
+#
+# Supported suites: Debian testing (forky) and unstable (sid), which ship
+# Abseil >= 20250814 (ABSL_OPTION_USE_STD_STRING_VIEW=1), C++20-capable GCC,
+# libtclap-dev, and libicu-dev. Frozen Debian 13 (trixie) is unsupported
+# because its libabsl-dev 20240722 hardcodes ABSL_OPTION_USE_STD_STRING_VIEW=0.
+
+ARG DEBIAN_BASE=docker.io/library/debian:sid-slim
+FROM ${DEBIAN_BASE} AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        g++ \
+        cmake \
+        ninja-build \
+        pkg-config \
+        libabsl-dev \
+        libcrypto++-dev \
+        libargon2-dev \
+        libsqlite3-dev \
+        libprotobuf-dev \
+        protobuf-compiler \
+        libtclap-dev \
+        doctest-dev \
+        libicu-dev \
+        libfuse3-dev \
+        fuse3 \
+        python3 \
+        python3-xattr && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY . /src
+
+WORKDIR /build
+
+RUN cmake -S /src -B /build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSECUREFS_USE_VCPKG=OFF \
+        -DSECUREFS_ENABLE_UNIT_TEST=ON \
+        -DSECUREFS_ENABLE_INTEGRATION_TEST=ON \
+        -DSECUREFS_WERROR=ON && \
+    cmake --build /build
+
+# Post-build sanity checks: verify ICU backend, libfuse3, and dynamic linkage
+# against Debian system libraries (without pulling in libicui18n or uni-algo).
+RUN bash -euo pipefail -c ' \
+    version_out="$(/build/securefs version)"; \
+    printf "%s\n" "$version_out"; \
+    grep -Eq "^Unicode: ICU [0-9]+" <<< "$version_out"; \
+    grep -Eq "^libfuse 3[0-9]{2}$" <<< "$version_out"; \
+    ! grep -qi "uni-algo" <<< "$version_out"; \
+    ldd_out="$(ldd /build/securefs)"; \
+    printf "%s\n" "$ldd_out"; \
+    grep -Fq "libicuuc.so" <<< "$ldd_out"; \
+    ! grep -Fq "libicui18n.so" <<< "$ldd_out"; \
+    grep -Fq "libfuse3.so" <<< "$ldd_out"; \
+    grep -Fq "libprotobuf.so" <<< "$ldd_out"; \
+    grep -Fq "libcrypto++.so" <<< "$ldd_out"; \
+    grep -Fq "libargon2.so" <<< "$ldd_out"; \
+    grep -Fq "libsqlite3.so" <<< "$ldd_out"; \
+    grep -Fq "libabsl_" <<< "$ldd_out" \
+'

@@ -122,6 +122,31 @@ If you modify `vcpkg.json`, either rebuild the image (`./scripts/podman-dev.sh b
 
 ---
 
+## Debian APT Build & Testing (`Containerfile.debian`)
+
+[`Containerfile.debian`](../Containerfile.debian) builds and tests `securefs` strictly against Debian system `apt` packages (`-DSECUREFS_USE_VCPKG=OFF -DSECUREFS_WERROR=ON`, zero `vcpkg`), linking dynamically against Debian's `libicuuc` (`ICU::uc`), `libfuse3`, `libprotobuf`, `libcrypto++`, `libargon2`, `libsqlite3`, and `libabsl`.
+
+- **Supported suites**: Debian `testing` (`forky`) and `sid` (`Abseil >= 20250814` with `ABSL_OPTION_USE_STD_STRING_VIEW=1`, C++20-capable `g++`, `libtclap-dev`, and `libicu-dev`). Frozen Debian 13 (`trixie`) is unsupported because its `libabsl-dev 20240722` hardcodes `ABSL_OPTION_USE_STD_STRING_VIEW=0`.
+- **Unicode backend**: `SECUREFS_UNICODE_BACKEND` defaults to `AUTO` (`UNI_ALGO` when `SECUREFS_USE_VCPKG=ON`, `ICU` when `SECUREFS_USE_VCPKG=OFF`) and can be explicitly overridden to `UNI_ALGO` or `ICU`.
+
+### Quick Start with `scripts/podman-debian.sh`
+
+```bash
+# Build, run unit tests, and run FUSE 3 integration tests on debian:sid-slim (default)
+./scripts/podman-debian.sh test-all
+
+# Run the full suite against Debian testing (forky)
+DEBIAN_BASE=docker.io/library/debian:testing-slim ./scripts/podman-debian.sh test-all
+
+# Individual stages
+./scripts/podman-debian.sh build
+./scripts/podman-debian.sh test
+./scripts/podman-debian.sh test-integration
+./scripts/podman-debian.sh shell
+```
+
+---
+
 ## Direct Podman and Docker Commands
 
 If you prefer using container commands directly:
