@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.12 FATAL_ERROR)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT CMAKE_CXX_STANDARD)
-    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD 20)
 endif()
 
 option(
@@ -20,6 +20,13 @@ option(SECUREFS_ENABLE_MIMALLOC "Enable linking with mimalloc." OFF)
 option(SECUREFS_ENABLE_JEMALLOC "Enable linking with jemalloc." OFF)
 option(SECUREFS_ADDRESS_SANITIZE "Enable address sanitizer" OFF)
 option(SECUREFS_WERROR "Treat compiler warnings as errors" OFF)
+set(SECUREFS_UNICODE_BACKEND
+    "AUTO"
+    CACHE
+        STRING
+        "Unicode backend: AUTO (UNI_ALGO with vcpkg, ICU without), UNI_ALGO, or ICU"
+)
+set_property(CACHE SECUREFS_UNICODE_BACKEND PROPERTY STRINGS AUTO UNI_ALGO ICU)
 if(POLICY CMP0092)
     cmake_policy(SET CMP0092 NEW)
 endif()
@@ -119,13 +126,56 @@ securefs_apply_warnings(securefs)
 find_package(Threads REQUIRED)
 target_link_libraries(securefs-static PUBLIC Threads::Threads)
 find_path(TCLAP_INCLUDE_DIRS "tclap/Arg.h")
-target_include_directories(securefs-static PUBLIC SYSTEM ${TCLAP_INCLUDE_DIRS})
+if(NOT TCLAP_INCLUDE_DIRS)
+    message(FATAL_ERROR "Could not find TCLAP headers (tclap/Arg.h)")
+endif()
+target_include_directories(securefs-static SYSTEM PUBLIC ${TCLAP_INCLUDE_DIRS})
+# Requires Abseil >= 20250814 (with ABSL_OPTION_USE_STD_STRING_VIEW=1 so
+# absl::string_view aliases std::string_view).
 find_package(absl CONFIG REQUIRED)
-find_package(uni-algo CONFIG REQUIRED)
-find_package(Protobuf CONFIG REQUIRED)
-target_link_libraries(securefs-static PRIVATE uni-algo::uni-algo)
-target_compile_definitions(securefs-static
-                           PRIVATE SECUREFS_UNICODE_BACKEND_UNI_ALGO=1)
+
+string(TOUPPER "${SECUREFS_UNICODE_BACKEND}" SECUREFS_UNICODE_BACKEND_UPPER)
+if(SECUREFS_UNICODE_BACKEND_UPPER STREQUAL "AUTO")
+    if(SECUREFS_USE_VCPKG)
+        set(SECUREFS_RESOLVED_UNICODE_BACKEND "UNI_ALGO")
+    else()
+        set(SECUREFS_RESOLVED_UNICODE_BACKEND "ICU")
+    endif()
+elseif(SECUREFS_UNICODE_BACKEND_UPPER STREQUAL "UNI_ALGO"
+       OR SECUREFS_UNICODE_BACKEND_UPPER STREQUAL "ICU")
+    set(SECUREFS_RESOLVED_UNICODE_BACKEND "${SECUREFS_UNICODE_BACKEND_UPPER}")
+else()
+    message(
+        FATAL_ERROR
+            "Invalid SECUREFS_UNICODE_BACKEND='${SECUREFS_UNICODE_BACKEND}'. "
+            "Expected AUTO, UNI_ALGO, or ICU.")
+endif()
+
+if(SECUREFS_RESOLVED_UNICODE_BACKEND STREQUAL "UNI_ALGO")
+    find_package(uni-algo CONFIG REQUIRED)
+    target_link_libraries(securefs-static PRIVATE uni-algo::uni-algo)
+    target_compile_definitions(securefs-static
+                               PRIVATE SECUREFS_UNICODE_BACKEND_UNI_ALGO=1)
+else()
+    find_package(ICU REQUIRED COMPONENTS uc)
+    target_link_libraries(securefs-static PRIVATE ICU::uc)
+    target_compile_definitions(securefs-static
+                               PRIVATE SECUREFS_UNICODE_BACKEND_ICU=1)
+endif()
+
+if(SECUREFS_USE_VCPKG)
+    find_package(Protobuf CONFIG REQUIRED)
+else()
+    find_package(Protobuf CONFIG QUIET)
+    if(NOT Protobuf_FOUND)
+        find_package(Protobuf REQUIRED)
+    endif()
+endif()
+if(NOT TARGET protobuf::protoc)
+    message(FATAL_ERROR "Protobuf compiler target protobuf::protoc not found. "
+                        "Please install protobuf-compiler.")
+endif()
+
 target_link_libraries(
     securefs-static
     PUBLIC absl::base
@@ -137,13 +187,36 @@ target_link_libraries(
            absl::str_format
            absl::span
            absl::failure_signal_handler)
-add_library(securefs-proto OBJECT protos/params.proto)
-target_link_libraries(securefs-proto PUBLIC protobuf::libprotobuf)
-set(PROTO_BINARY_DIR "${SECUREFS_GENERATED_DIR}")
-target_include_directories(securefs-proto SYSTEM
-                           PUBLIC "$<BUILD_INTERFACE:${PROTO_BINARY_DIR}>")
-protobuf_generate(TARGET securefs-proto IMPORT_DIRS "protos" PROTOC_OUT_DIR
-                  "${PROTO_BINARY_DIR}")
+
+# Keep generated proto headers in a dedicated subdirectory exposed strictly via
+# SYSTEM (-isystem) so SECUREFS_GENERATED_DIR's non-SYSTEM -I does not shadow
+# -isystem and cause -Werror failures on Debian's protoc 3.21 generated headers.
+set(PROTO_BINARY_DIR "${SECUREFS_GENERATED_DIR}/proto")
+file(MAKE_DIRECTORY "${PROTO_BINARY_DIR}")
+if(COMMAND protobuf_generate)
+    add_library(securefs-proto OBJECT protos/params.proto)
+    target_link_libraries(securefs-proto PUBLIC protobuf::libprotobuf)
+    target_include_directories(securefs-proto SYSTEM
+                               PUBLIC "$<BUILD_INTERFACE:${PROTO_BINARY_DIR}>")
+    protobuf_generate(TARGET securefs-proto IMPORT_DIRS "protos" PROTOC_OUT_DIR
+                      "${PROTO_BINARY_DIR}")
+else()
+    set(SECUREFS_PROTO_SRCS "${PROTO_BINARY_DIR}/params.pb.cc")
+    set(SECUREFS_PROTO_HDRS "${PROTO_BINARY_DIR}/params.pb.h")
+    add_custom_command(
+        OUTPUT "${SECUREFS_PROTO_SRCS}" "${SECUREFS_PROTO_HDRS}"
+        COMMAND
+            protobuf::protoc --cpp_out "${PROTO_BINARY_DIR}" -I
+            "${CMAKE_SOURCE_DIR}/protos"
+            "${CMAKE_SOURCE_DIR}/protos/params.proto"
+        DEPENDS "${CMAKE_SOURCE_DIR}/protos/params.proto"
+        COMMENT "Generating C++ protobuf sources for params.proto")
+    add_library(securefs-proto OBJECT "${SECUREFS_PROTO_SRCS}"
+                                      "${SECUREFS_PROTO_HDRS}")
+    target_link_libraries(securefs-proto PUBLIC protobuf::libprotobuf)
+    target_include_directories(securefs-proto SYSTEM
+                               PUBLIC "$<BUILD_INTERFACE:${PROTO_BINARY_DIR}>")
+endif()
 target_link_libraries(securefs-static PUBLIC securefs-proto)
 if(SECUREFS_USE_VCPKG)
     find_package(cryptopp CONFIG REQUIRED)
@@ -156,7 +229,10 @@ else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(ARGON2 libargon2 REQUIRED)
     pkg_check_modules(SQLITE sqlite3 REQUIRED)
-    pkg_check_modules(CRYPTOPP libcryptopp REQUIRED)
+    pkg_check_modules(CRYPTOPP libcryptopp)
+    if(NOT CRYPTOPP_FOUND)
+        pkg_check_modules(CRYPTOPP libcrypto++ REQUIRED)
+    endif()
 
     target_include_directories(
         securefs-static SYSTEM

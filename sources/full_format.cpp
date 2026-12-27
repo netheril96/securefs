@@ -1,6 +1,7 @@
 #include "full_format.h"
 #include "exceptions.h"
 #include "files.h"
+#include "lock_guard.h"
 #include "logger.h"
 #include "myutils.h"
 #include "platform.h"
@@ -417,7 +418,7 @@ int FuseHighLevelOps::vrename(const char* from,
     // cross_dir_rename_mu_ -> FileTable shard mutexes -> FileBase::m_lock) so concurrent opposite
     // directory moves (e.g. "/a" -> "/b/x" vs "/b" -> "/a/y") cannot race ancestor checks and
     // create a disconnected directory cycle. Same-directory renames bypass this mutex.
-    std::optional<absl::MutexLock> cross_dir_lock;
+    std::optional<LockGuard<absl::Mutex>> cross_dir_lock;
     if (parent_dir_prefix(from) != parent_dir_prefix(to))
     {
         cross_dir_lock.emplace(cross_dir_rename_mu_);

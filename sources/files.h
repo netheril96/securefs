@@ -2,6 +2,7 @@
 
 #include "crypto.h"
 #include "exceptions.h"
+#include "lock_guard.h"
 #include "myutils.h"
 #include "object.h"
 #include "platform.h"
@@ -211,13 +212,13 @@ public:
 
     id_type get_parent_id() const noexcept
     {
-        absl::MutexLock lock(parent_id_mutex);
+        LockGuard<absl::Mutex> lock(parent_id_mutex);
         return parent_id;
     }
 
     void set_parent_id(const id_type& value) noexcept
     {
-        absl::MutexLock lock(parent_id_mutex);
+        LockGuard<absl::Mutex> lock(parent_id_mutex);
         parent_id = value;
     }
 

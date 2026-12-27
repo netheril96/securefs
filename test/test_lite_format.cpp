@@ -66,8 +66,8 @@ namespace
 
         auto t = make_name_translator(*case_fold_flags,
                                       StrongType<key_type, tNameMasterKey>(key_type(-1)));
-        CHECK(t->encrypt_full_path(u8"/abCDe/ß", nullptr)
-              == t->encrypt_full_path(u8"/ABCde/ss", nullptr));
+        CHECK(t->encrypt_full_path("/abCDe/ß", nullptr)
+              == t->encrypt_full_path("/ABCde/ss", nullptr));
     }
 
     TEST_CASE("Unicode normalizing name translator")
