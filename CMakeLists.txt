@@ -123,10 +123,12 @@ target_include_directories(securefs-static PUBLIC SYSTEM ${TCLAP_INCLUDE_DIRS})
 find_package(absl CONFIG REQUIRED)
 find_package(uni-algo CONFIG REQUIRED)
 find_package(Protobuf CONFIG REQUIRED)
+target_link_libraries(securefs-static PRIVATE uni-algo::uni-algo)
+target_compile_definitions(securefs-static
+                           PRIVATE SECUREFS_UNICODE_BACKEND_UNI_ALGO=1)
 target_link_libraries(
     securefs-static
-    PUBLIC uni-algo::uni-algo
-           absl::base
+    PUBLIC absl::base
            absl::time
            absl::synchronization
            absl::inlined_vector

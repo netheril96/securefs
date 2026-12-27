@@ -1,8 +1,7 @@
 #include "mystring.h"
 #include "exceptions.h"
 #include "myutils.h"
-
-#include <uni_algo/all.h>
+#include "unicode_facade.h"
 
 #include <array>
 #include <cstdint>
@@ -306,7 +305,7 @@ bool is_ascii(std::string_view str)
 int binary_compare(std::string_view a, std::string_view b) { return a.compare(b); }
 int case_insensitive_compare(std::string_view a, std::string_view b)
 {
-    return una::caseless::compare_utf8(a, b);
+    return unicode::caseless_compare_utf8(a, b);
 }
 int uni_norm_insensitive_compare(std::string_view a, std::string_view b)
 {
@@ -315,15 +314,15 @@ int uni_norm_insensitive_compare(std::string_view a, std::string_view b)
         // Fast path. No normalization needed.
         return a.compare(b);
     }
-    return una::norm::to_nfd_utf8(a).compare(una::norm::to_nfd_utf8(b));
+    return unicode::to_nfd_utf8(a).compare(unicode::to_nfd_utf8(b));
 }
 int case_uni_norm_insensitve_compare(std::string_view a, std::string_view b)
 {
     if (is_ascii(a) && is_ascii(b))
     {
         // Fast path. No normalization needed.
-        return una::caseless::compare_utf8(a, b);
+        return unicode::caseless_compare_utf8(a, b);
     }
-    return una::caseless::compare_utf8(una::norm::to_nfd_utf8(a), una::norm::to_nfd_utf8(b));
+    return unicode::caseless_compare_utf8(unicode::to_nfd_utf8(a), unicode::to_nfd_utf8(b));
 }
 }    // namespace securefs

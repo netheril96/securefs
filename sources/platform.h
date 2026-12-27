@@ -10,8 +10,6 @@
 #include <absl/types/span.h>
 #include <cerrno>
 
-#include <uni_algo/conv.h>
-
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,6 +27,8 @@
 #endif
 
 #ifdef _WIN32
+#include "unicode_facade.h"
+
 #include <Windows.h>
 
 typedef ptrdiff_t ssize_t;
@@ -155,8 +155,18 @@ using native_string_type = std::string;
 #endif
 
 #ifdef _WIN32
-inline std::wstring widen_string(std::string_view view) { return una::utf8to16(view); }
-inline std::string narrow_string(std::wstring_view view) { return una::utf16to8(view); }
+inline std::wstring widen_string(std::string_view view)
+{
+    static_assert(sizeof(wchar_t) == sizeof(char16_t));
+    std::u16string u16 = unicode::utf8_to_utf16(view);
+    return std::wstring(u16.begin(), u16.end());
+}
+inline std::string narrow_string(std::wstring_view view)
+{
+    static_assert(sizeof(wchar_t) == sizeof(char16_t));
+    std::u16string u16(view.begin(), view.end());
+    return unicode::utf16_to_utf8(u16);
+}
 [[noreturn]] void throw_windows_exception(const wchar_t* func_name);
 void windows_init(void);
 void filetime_to_unix_time(const FILETIME* ft, fuse_timespec* out);

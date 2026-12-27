@@ -4,10 +4,10 @@
 #include "myutils.h"
 #include "platform.h"
 #include "test_common.h"
+#include "unicode_facade.h"
 #include <doctest/doctest.h>
 
 #include <cryptopp/base32.h>
-#include <uni_algo/all.h>
 
 #include <array>
 #include <cstdint>
@@ -521,13 +521,12 @@ TEST_CASE("string comparison functions")
         {
             for (const auto& b : ascii_samples)
             {
-                const int norm_expected
-                    = una::norm::to_nfd_utf8(a).compare(una::norm::to_nfd_utf8(b));
+                const int norm_expected = unicode::to_nfd_utf8(a).compare(unicode::to_nfd_utf8(b));
                 CHECK(sign_of(uni_norm_insensitive_compare(a, b)) == sign_of(norm_expected));
                 CHECK(sign_of(uni_norm_insensitive_compare(a, b)) == sign_of(binary_compare(a, b)));
 
-                const int case_norm_expected = una::caseless::compare_utf8(
-                    una::norm::to_nfd_utf8(a), una::norm::to_nfd_utf8(b));
+                const int case_norm_expected = unicode::caseless_compare_utf8(
+                    unicode::to_nfd_utf8(a), unicode::to_nfd_utf8(b));
                 CHECK(sign_of(case_uni_norm_insensitve_compare(a, b))
                       == sign_of(case_norm_expected));
                 CHECK(sign_of(case_uni_norm_insensitve_compare(a, b))
@@ -902,6 +901,304 @@ TEST_CASE("myutils bit/hash/key helpers")
         {
             CHECK(big_endian_modulo(seq16, mod) == ref_mod(seq16.data(), seq16.size(), mod));
             CHECK(big_endian_modulo(seq32, mod) == ref_mod(seq32.data(), seq32.size(), mod));
+        }
+    }
+}
+
+TEST_CASE("unicode facade conversions, normalization, case folding, and adversarial inputs")
+{
+    namespace uni = securefs::unicode;
+
+    auto sign_of = [](int v) -> int { return (v > 0) - (v < 0); };
+
+    SUBCASE("backend_version reports active backend")
+    {
+        const std::string version = uni::backend_version();
+        CHECK_FALSE(version.empty());
+        const bool known_backend = (version == "uni-algo") || (version.rfind("ICU ", 0) == 0);
+        CHECK(known_backend);
+    }
+
+    SUBCASE("default-constructed empty views (data() == nullptr, size() == 0)")
+    {
+        const std::string_view empty_u8{};
+        const std::u16string_view empty_u16{};
+        const std::u32string_view empty_u32{};
+        REQUIRE(empty_u8.data() == nullptr);
+        REQUIRE(empty_u8.empty());
+        REQUIRE(empty_u16.data() == nullptr);
+        REQUIRE(empty_u16.empty());
+        REQUIRE(empty_u32.data() == nullptr);
+        REQUIRE(empty_u32.empty());
+
+        CHECK(uni::utf8_to_utf16(empty_u8).empty());
+        CHECK(uni::utf16_to_utf8(empty_u16).empty());
+        CHECK(uni::utf32_to_utf8(empty_u32).empty());
+        CHECK(uni::to_nfc_utf8(empty_u8).empty());
+        CHECK(uni::to_nfd_utf8(empty_u8).empty());
+        CHECK(uni::to_casefold_utf8(empty_u8).empty());
+        CHECK(uni::caseless_compare_utf8(empty_u8, empty_u8) == 0);
+        CHECK(uni::caseless_compare_utf8(empty_u8, "a") < 0);
+        CHECK(uni::caseless_compare_utf8("a", empty_u8) > 0);
+    }
+
+    SUBCASE("UTF-8 <-> UTF-16 and UTF-32 -> UTF-8 round-trips (ASCII, BMP, supplementary)")
+    {
+        // ASCII
+        const std::string ascii = "hello, securefs 0123!";
+        const std::u16string ascii_u16 = uni::utf8_to_utf16(ascii);
+        CHECK(ascii_u16 == u"hello, securefs 0123!");
+        CHECK(uni::utf16_to_utf8(ascii_u16) == ascii);
+
+        // BMP: 'é' (U+00E9), '日' (U+65E5), '€' (U+20AC)
+        const std::string bmp = "caf\xC3\xA9 \xE6\x97\xA5\xE2\x82\xAC";
+        const std::u16string bmp_expected = {u'c', u'a', u'f', 0x00E9, u' ', 0x65E5, 0x20AC};
+        CHECK(uni::utf8_to_utf16(bmp) == bmp_expected);
+        CHECK(uni::utf16_to_utf8(bmp_expected) == bmp);
+
+        // Supplementary: Deseret '𐐀' (U+10400 -> D801 DC00), emoji '🔐' (U+1F510 -> D83D DD10),
+        // '🚀' (U+1F680 -> D83D DE80)
+        const std::string supp = "\xF0\x90\x90\x80\xF0\x9F\x94\x90\xF0\x9F\x9A\x80";
+        const std::u16string supp_expected = {0xD801, 0xDC00, 0xD83D, 0xDD10, 0xD83D, 0xDE80};
+        CHECK(uni::utf8_to_utf16(supp) == supp_expected);
+        CHECK(uni::utf16_to_utf8(supp_expected) == supp);
+
+        // UTF-32 -> UTF-8 covering ASCII, BMP, and supplementary planes
+        const std::u32string u32 = {U'A', 0x00E9, 0x65E5, 0x10400, 0x1F510};
+        const std::string u32_expected = "A\xC3\xA9\xE6\x97\xA5\xF0\x90\x90\x80\xF0\x9F\x94\x90";
+        CHECK(uni::utf32_to_utf8(u32) == u32_expected);
+    }
+
+    SUBCASE("embedded NUL preservation across all facade functions")
+    {
+        const std::string_view nul_u8("a\0b", 3);
+        const std::u16string nul_u16(u"a\0b", 3);
+        const std::u32string nul_u32(U"a\0b", 3);
+
+        CHECK(uni::utf8_to_utf16(nul_u8) == nul_u16);
+        CHECK(uni::utf16_to_utf8(nul_u16) == nul_u8);
+        CHECK(uni::utf32_to_utf8(nul_u32) == nul_u8);
+
+        const std::string_view single_nul("\0", 1);
+        CHECK(uni::utf8_to_utf16(single_nul) == std::u16string(u"\0", 1));
+        CHECK(uni::utf16_to_utf8(std::u16string_view(u"\0", 1)) == single_nul);
+        CHECK(uni::utf32_to_utf8(std::u32string_view(U"\0", 1)) == single_nul);
+
+        // NFC & NFD across embedded NUL
+        const std::string_view nfd_with_nul("e\xCC\x81\0"
+                                            "e\xCC\x81",
+                                            7);
+        const std::string_view nfc_with_nul("\xC3\xA9\0\xC3\xA9", 5);
+        CHECK(uni::to_nfc_utf8(nfd_with_nul) == nfc_with_nul);
+        CHECK(uni::to_nfd_utf8(nfc_with_nul) == nfd_with_nul);
+
+        // Case folding across embedded NUL
+        CHECK(uni::to_casefold_utf8(std::string_view("A\0B", 3)) == std::string("a\0b", 3));
+        CHECK(uni::to_casefold_utf8(std::string_view("\xC3\x9F\0A", 4)) == std::string("ss\0a", 4));
+
+        // Caseless compare must not truncate at NUL
+        const std::string_view a_nul_b("a\0b", 3);
+        const std::string_view A_nul_B("A\0B", 3);
+        const std::string_view a_nul_c("a\0c", 3);
+        const std::string_view just_a("a", 1);
+
+        CHECK(uni::caseless_compare_utf8(a_nul_b, A_nul_B) == 0);
+        CHECK(uni::caseless_compare_utf8(a_nul_b, a_nul_c) < 0);
+        CHECK(uni::caseless_compare_utf8(a_nul_c, a_nul_b) > 0);
+        CHECK(uni::caseless_compare_utf8(just_a, a_nul_b) < 0);
+        CHECK(uni::caseless_compare_utf8(a_nul_b, just_a) > 0);
+    }
+
+    SUBCASE("noncharacters, surrogate/range boundaries, and Pi/Pf punctuation")
+    {
+        const std::string kReplacement = "\xEF\xBF\xBD";
+
+        // Valid Unicode scalar values (including noncharacters and surrogate-adjacent boundaries)
+        // must encode directly to their UTF-8 byte sequences.
+        CHECK(uni::utf32_to_utf8(std::u32string{0xD7FF}) == "\xED\x9F\xBF");
+        CHECK(uni::utf32_to_utf8(std::u32string{0xE000}) == "\xEE\x80\x80");
+        CHECK(uni::utf32_to_utf8(std::u32string{0xFDD0}) == "\xEF\xB7\x90");
+        CHECK(uni::utf32_to_utf8(std::u32string{0xFDEF}) == "\xEF\xB7\xAF");
+        CHECK(uni::utf32_to_utf8(std::u32string{0xFFFE}) == "\xEF\xBF\xBE");
+        CHECK(uni::utf32_to_utf8(std::u32string{0xFFFF}) == "\xEF\xBF\xBF");
+        CHECK(uni::utf32_to_utf8(std::u32string{0x10FFFF}) == "\xF4\x8F\xBF\xBF");
+
+        // Surrogates and out-of-range values must substitute U+FFFD.
+        CHECK(uni::utf32_to_utf8(std::u32string{0xD800}) == kReplacement);
+        CHECK(uni::utf32_to_utf8(std::u32string{0xDFFF}) == kReplacement);
+        CHECK(uni::utf32_to_utf8(std::u32string{0x110000}) == kReplacement);
+        CHECK(uni::utf32_to_utf8(std::u32string{0xFFFFFFFF}) == kReplacement);
+
+        // is_graphic_codepoint: noncharacters, controls, surrogates, private-use, and out-of-range
+        for (char32_t cp : {char32_t{0x0000},
+                            char32_t{0x0009},
+                            char32_t{0x000A},
+                            char32_t{0x001F},
+                            char32_t{0x007F},
+                            char32_t{0x0085},
+                            char32_t{0x2028},
+                            char32_t{0x2029},
+                            char32_t{0xD7FF},
+                            char32_t{0xD800},
+                            char32_t{0xDFFF},
+                            char32_t{0xE000},
+                            char32_t{0xFDD0},
+                            char32_t{0xFDEF},
+                            char32_t{0xFFFE},
+                            char32_t{0xFFFF},
+                            char32_t{0x10FFFF},
+                            char32_t{0x110000},
+                            char32_t{0xFFFFFFFF}})
+        {
+            CAPTURE(static_cast<uint32_t>(cp));
+            CHECK_FALSE(uni::is_graphic_codepoint(cp));
+        }
+
+        // is_graphic_codepoint: space (Zs), letters (L), digits (N), marks (M), symbols (S),
+        // and punctuation including Pi ('«' U+00AB) / Pf ('»' U+00BB)
+        for (char32_t cp : {char32_t{0x0020},
+                            char32_t{0x00A0},
+                            char32_t{U'A'},
+                            char32_t{0x00E9},
+                            char32_t{0x65E5},
+                            char32_t{0x10400},
+                            char32_t{U'0'},
+                            char32_t{0x0660},
+                            char32_t{0x0301},
+                            char32_t{U'+'},
+                            char32_t{0x20AC},
+                            char32_t{0x1F510},
+                            char32_t{0x00AB},
+                            char32_t{0x00BB}})
+        {
+            CAPTURE(static_cast<uint32_t>(cp));
+            CHECK(uni::is_graphic_codepoint(cp));
+        }
+    }
+
+    SUBCASE("overlong UTF-8, truncated sequences, and unpaired UTF-16 surrogates (maximal subpart)")
+    {
+        const std::string kR1 = "\xEF\xBF\xBD";
+        const std::string kR2 = kR1 + kR1;
+        const std::string kR3 = kR2 + kR1;
+        const std::string kR4 = kR3 + kR1;
+        const std::u16string kU16R1 = {0xFFFD};
+        const std::u16string kU16R2 = {0xFFFD, 0xFFFD};
+        const std::u16string kU16R3 = {0xFFFD, 0xFFFD, 0xFFFD};
+        const std::u16string kU16R4 = {0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD};
+
+        // Overlong UTF-8 sequences: each byte is a maximal subpart of length 1.
+        CHECK(uni::utf8_to_utf16("\xC0\xAF") == kU16R2);
+        CHECK(uni::utf8_to_utf16("\xE0\x80\xAF") == kU16R3);
+        CHECK(uni::utf8_to_utf16("\xF0\x80\x80\xAF") == kU16R4);
+
+        CHECK(uni::to_nfc_utf8("\xC0\xAF") == kR2);
+        CHECK(uni::to_nfc_utf8("\xE0\x80\xAF") == kR3);
+        CHECK(uni::to_nfc_utf8("\xF0\x80\x80\xAF") == kR4);
+        CHECK(uni::to_nfd_utf8("\xC0\xAF") == kR2);
+        CHECK(uni::to_nfd_utf8("\xE0\x80\xAF") == kR3);
+        CHECK(uni::to_nfd_utf8("\xF0\x80\x80\xAF") == kR4);
+        CHECK(uni::to_casefold_utf8("\xC0\xAF") == kR2);
+        CHECK(uni::to_casefold_utf8("\xE0\x80\xAF") == kR3);
+        CHECK(uni::to_casefold_utf8("\xF0\x80\x80\xAF") == kR4);
+
+        // Truncated valid multi-byte prefixes: entire prefix is a single maximal subpart -> 1 FFFD.
+        CHECK(uni::utf8_to_utf16("\xC2") == kU16R1);
+        CHECK(uni::utf8_to_utf16("\xE2\x82") == kU16R1);
+        CHECK(uni::utf8_to_utf16("\xF0\x9F\x94") == kU16R1);
+
+        CHECK(uni::to_nfc_utf8("\xC2") == kR1);
+        CHECK(uni::to_nfc_utf8("\xE2\x82") == kR1);
+        CHECK(uni::to_nfc_utf8("\xF0\x9F\x94") == kR1);
+        CHECK(uni::to_nfd_utf8("\xC2") == kR1);
+        CHECK(uni::to_nfd_utf8("\xE2\x82") == kR1);
+        CHECK(uni::to_nfd_utf8("\xF0\x9F\x94") == kR1);
+        CHECK(uni::to_casefold_utf8("\xC2") == kR1);
+        CHECK(uni::to_casefold_utf8("\xE2\x82") == kR1);
+        CHECK(uni::to_casefold_utf8("\xF0\x9F\x94") == kR1);
+
+        // Unpaired UTF-16 surrogates
+        CHECK(uni::utf16_to_utf8(std::u16string{0xD800}) == kR1);
+        CHECK(uni::utf16_to_utf8(std::u16string{0xDC00}) == kR1);
+        CHECK(uni::utf16_to_utf8(std::u16string{0xDC00, 0xD800}) == kR2);
+        CHECK(uni::utf16_to_utf8(std::u16string{u'a', 0xD800, u'b'}) == "a" + kR1 + "b");
+    }
+
+    SUBCASE("NFC/NFD normalization, full case folding, code-point ordering, and transitivity")
+    {
+        // NFC / NFD normalization
+        CHECK(uni::to_nfc_utf8("e\xCC\x81") == "\xC3\xA9");
+        CHECK(uni::to_nfd_utf8("\xC3\xA9") == "e\xCC\x81");
+        CHECK(uni::to_nfc_utf8("a\xCC\xA3\xCC\x82") == uni::to_nfc_utf8("a\xCC\x82\xCC\xA3"));
+        CHECK(uni::to_nfd_utf8("a\xCC\xA3\xCC\x82") == uni::to_nfd_utf8("a\xCC\x82\xCC\xA3"));
+
+        // Full Unicode Default Case Folding
+        CHECK(uni::to_casefold_utf8("\xC3\x9F") == "ss");           // 'ß' -> "ss"
+        CHECK(uni::to_casefold_utf8("\xC4\xB0") == "i\xCC\x87");    // 'İ' -> "i\u0307"
+        CHECK(uni::to_casefold_utf8("\xF0\x90\x90\x80") == "\xF0\x90\x90\xA8");    // '𐐀' -> '𐐨'
+
+        // Unicode code-point ordering (critical for B-tree parity across uni-algo and ICU):
+        // U+E000 < U+FFFD < U+10000 < U+10400 (folded to U+10428)
+        const std::string u_e000 = "\xEE\x80\x80";
+        const std::string u_fffd = "\xEF\xBF\xBD";
+        const std::string u_10000 = "\xF0\x90\x80\x80";
+        const std::string u_10400 = "\xF0\x90\x90\x80";
+        const std::string u_10428 = "\xF0\x90\x90\xA8";
+
+        CHECK(uni::caseless_compare_utf8(u_e000, u_10000) < 0);
+        CHECK(uni::caseless_compare_utf8(u_10000, u_e000) > 0);
+        CHECK(uni::caseless_compare_utf8(u_e000, u_10400) < 0);
+        CHECK(uni::caseless_compare_utf8(u_10400, u_e000) > 0);
+        CHECK(uni::caseless_compare_utf8(u_fffd, u_10000) < 0);
+        CHECK(uni::caseless_compare_utf8(u_10000, u_fffd) > 0);
+        CHECK(uni::caseless_compare_utf8(u_10400, u_10428) == 0);
+
+        // Full reflexivity, antisymmetry, and transitivity across mixed valid + invalid UTF-8
+        const std::vector<std::string> samples = {
+            "",
+            std::string("\0", 1),
+            std::string("a\0b", 3),
+            std::string("A\0c", 3),
+            "a",
+            "A",
+            "ss",
+            "\xC3\x9F",
+            "i\xCC\x87",
+            "\xC4\xB0",
+            u_e000,
+            u_fffd,
+            u_10000,
+            u_10400,
+            u_10428,
+            "\xC0\xAF",
+            "\xE0\x80\xAF",
+            "\xC2",
+            "\xE2\x82",
+            "\xF0\x9F\x94",
+            "\xED\xA0\x80",
+            "\xFF",
+            "a\xFF"
+            "b",
+        };
+
+        for (size_t i = 0; i < samples.size(); ++i)
+        {
+            CHECK(uni::caseless_compare_utf8(samples[i], samples[i]) == 0);
+            for (size_t j = 0; j < samples.size(); ++j)
+            {
+                const int ij = sign_of(uni::caseless_compare_utf8(samples[i], samples[j]));
+                const int ji = sign_of(uni::caseless_compare_utf8(samples[j], samples[i]));
+                CHECK(ij == -ji);
+                for (size_t k = 0; k < samples.size(); ++k)
+                {
+                    const int jk = sign_of(uni::caseless_compare_utf8(samples[j], samples[k]));
+                    if (ij <= 0 && jk <= 0)
+                    {
+                        const int ik = sign_of(uni::caseless_compare_utf8(samples[i], samples[k]));
+                        CHECK(ik <= 0);
+                    }
+                }
+            }
         }
     }
 }
