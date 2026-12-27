@@ -640,11 +640,15 @@ public:
         {
             m1 = std::unique_lock<FileBase>{f1};
         }
+        else if (std::less<FileBase*>{}(&f1, &f2))
+        {
+            m1 = std::unique_lock<FileBase>{f1};
+            m2 = std::unique_lock<FileBase>{f2};
+        }
         else
         {
-            std::lock(f1, f2);
-            m1 = {f1, std::adopt_lock};
-            m2 = {f2, std::adopt_lock};
+            m1 = std::unique_lock<FileBase>{f2};
+            m2 = std::unique_lock<FileBase>{f1};
         }
     }
     ~DoubleFileLockGuard() ABSL_UNLOCK_FUNCTION() {}
