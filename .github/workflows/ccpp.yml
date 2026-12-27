@@ -139,3 +139,19 @@ jobs:
             **/*.out
             **/*.err
             !**/bazel_root/*
+
+  build-debian-apt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        debian_base:
+          - docker.io/library/debian:testing-slim
+          - docker.io/library/debian:sid-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test against Debian apt packages
+        env:
+          DEBIAN_BASE: ${{ matrix.debian_base }}
+        run: ./scripts/podman-debian.sh test-all

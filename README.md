@@ -45,7 +45,15 @@ Download from the Release page.
 
 ### Build from source
 
-First you need to install [vcpkg](https://vcpkg.io). Then run `python3 build.py --enable_unit_test`.
+`securefs` requires a C++20 compiler.
+
+- **With vcpkg (default, cross-platform)**: Install [vcpkg](https://vcpkg.io), then run `python3 build.py --enable_unit_test`.
+- **With system / Debian apt packages (zero vcpkg)**: Configure with `-DSECUREFS_USE_VCPKG=OFF` (uses `ICU::uc` automatically via `SECUREFS_UNICODE_BACKEND=AUTO`, or override with `-DSECUREFS_UNICODE_BACKEND=UNI_ALGO|ICU`). Requires Abseil >= 20250814 (`ABSL_OPTION_USE_STD_STRING_VIEW=1`), such as Debian `testing` (`forky`) or `sid`:
+  ```bash
+  cmake -S . -B build -G Ninja -DSECUREFS_USE_VCPKG=OFF
+  cmake --build build
+  ```
+  You can also build and test in a clean Debian container via `./scripts/podman-debian.sh test-all` (see [Container Documentation](docs/container.md)).
 
 ### Container (Podman / Docker)
 
