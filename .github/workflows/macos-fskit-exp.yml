@@ -1,0 +1,190 @@
+name: macOS FSKit Integration Test Experiment
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - exp/macos-fskit-ci
+
+env:
+  PYTHONUTF8: 1
+  VCPKG_ROOT: "${{ github.workspace }}/vcpkg"
+  VCPKG_VERSION: '2026.06.24'
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  macos-fskit-test:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      SECUREFS_TEST_FORCE_XATTR: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Inspect macOS runner environment
+        run: |
+          sw_vers
+          uname -a
+          id
+          csrutil status || true
+          launchctl managername || true
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: macos-fskit-brew-macfuse-v1
+
+      - name: Install macFUSE 5
+        run: |
+          brew install --cask macfuse
+          ls -la /usr/local/lib/pkgconfig/ || true
+          cat /usr/local/lib/pkgconfig/fuse3.pc || true
+          find /Library/Filesystems/macfuse.fs /Applications/macFUSE.app -maxdepth 4 2>/dev/null || true
+
+      - name: Inspect and register FSKit extensions via documented CLI
+        run: |
+          echo "=== Before registration: all FSKit modules ==="
+          pluginkit -m -A -D -v -p com.apple.fskit.fsmodule || true
+          pluginkit -m -A -D -v -i io.macfuse.app.fsmodule.macfuse || true
+          pluginkit -m -A -D -v -i io.macfuse.app.fsmodule.macfuse-local || true
+
+          echo "=== Find macFUSE app & appex bundles ==="
+          APP_PATH="$(find /Library/Filesystems/macfuse.fs /Applications -maxdepth 4 -iname 'macfuse.app' 2>/dev/null | head -n 1 || true)"
+          echo "APP_PATH=$APP_PATH"
+          if [ -n "$APP_PATH" ]; then
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH" || true
+          fi
+
+          for ext in $(find /Library/Filesystems/macfuse.fs /Applications/macFUSE.app -maxdepth 5 \( -name '*.appex' -o -name '*.appext' \) 2>/dev/null); do
+            echo "Registering extension: $ext"
+            pluginkit -v -a "$ext" || true
+            sudo pluginkit -v -a "$ext" || true
+          done
+
+          echo "=== Try pluginkit -e use ==="
+          for bid in io.macfuse.app.fsmodule.macfuse io.macfuse.app.fsmodule.macfuse-local; do
+            pluginkit -e use -i "$bid" || true
+            sudo pluginkit -e use -i "$bid" || true
+          done
+
+          echo "=== After registration: FSKit modules ==="
+          pluginkit -m -A -D -v -p com.apple.fskit.fsmodule || true
+          pluginkit -m -A -D -v -i io.macfuse.app.fsmodule.macfuse || true
+          pluginkit -m -A -D -v -i io.macfuse.app.fsmodule.macfuse-local || true
+
+      - name: Cache compiled securefs binary
+        id: bin-cache
+        uses: actions/cache@v4
+        with:
+          path: build/securefs
+          key: macos-fskit-bin-arm64-${{ hashFiles('CMakeLists.txt', 'main.cpp', 'sources/**', 'protos/**', 'vcpkg.json') }}
+
+      - name: Checkout vcpkg
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg
+          repository: microsoft/vcpkg
+          ref: '${{ env.VCPKG_VERSION }}'
+          fetch-depth: 1
+
+      - name: Restore warm vcpkg cache from master
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/vcpkg_installed
+          key: release-macOS-arm64-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+
+      - name: Build securefs (no LTO, fast)
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        run: |
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH}"
+          python3 build.py --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=arm64-osx --build_root=./build \
+            --build_type Release --cmake_defines CMAKE_OSX_ARCHITECTURES=arm64
+
+      - name: Cache Python venv with xattr
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: macos-fskit-venv-arm64-v1
+
+      - name: Setup Python venv
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -U xattr
+
+      - name: Smoke test macFUSE FSKit mount
+        run: |
+          set +e
+          ./build/securefs version
+          TMPBASE="$(mktemp -d /tmp/sfs_fskit_smoke.XXXXXX)"
+          DATA="$TMPBASE/data"
+          MNT="$TMPBASE/mnt"
+          mkdir -p "$MNT"
+          ./build/securefs create "$DATA" --pass abc --argon2-t 2 --argon2-m 16 --argon2-p 2
+
+          try_mount() {
+            local label="$1"
+            shift
+            echo "=========================================="
+            echo "Trying mount ($label): $*"
+            echo "=========================================="
+            local log="$TMPBASE/${label}.log"
+            ./build/securefs mount "$DATA" "$MNT" --pass abc --verbose --trace --log "$log" "$@" >"$TMPBASE/${label}.out" 2>&1 &
+            local pid=$!
+            local mounted=0
+            for i in $(seq 1 20); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                break
+              fi
+              if mount | grep -Fq "$MNT"; then
+                mounted=1
+                break
+              fi
+              sleep 0.5
+            done
+            echo "mounted=$mounted"
+            if [ "$mounted" -eq 1 ]; then
+              echo "SUCCESS! Testing basic I/O..."
+              mount | grep -F "$MNT" || true
+              echo "hello-fskit" > "$MNT/hello.txt"
+              cat "$MNT/hello.txt"
+              ls -la "$MNT"
+              ./build/securefs unmount "$MNT" || umount "$MNT" || true
+              wait "$pid" || true
+              return 0
+            else
+              kill -INT "$pid" 2>/dev/null || true
+              sleep 1
+              kill -KILL "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              echo "--- stdout/stderr ---"
+              cat "$TMPBASE/${label}.out" || true
+              echo "--- securefs log ---"
+              tail -n 60 "$log" 2>/dev/null || true
+              return 1
+            fi
+          }
+
+          if try_mount "fskit_local" -o backend=fskit -o local; then
+            echo "FSKIT_MODE=local" >> "$GITHUB_ENV"
+          elif try_mount "fskit_default" -o backend=fskit; then
+            echo "FSKIT_MODE=default" >> "$GITHUB_ENV"
+          elif try_mount "macfuse_auto"; then
+            echo "FSKIT_MODE=auto" >> "$GITHUB_ENV"
+          else
+            echo "FSKIT_MODE=failed" >> "$GITHUB_ENV"
+          fi
+
+          echo "=== macOS Unified Logs (FSKit / PlugInKit / macfuse) ==="
+          log show --last 3m --style compact --predicate 'subsystem == "com.apple.FSKit" OR subsystem == "com.apple.PlugInKit" OR process == "fskitd" OR process CONTAINS[c] "macfuse"' 2>/dev/null | tail -n 120 || true
+          rm -rf "$TMPBASE"
+          if [ "${FSKIT_MODE:-failed}" = "failed" ]; then
+            exit 1
+          fi

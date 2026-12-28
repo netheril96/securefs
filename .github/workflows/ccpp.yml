@@ -1,12 +1,7 @@
 name: C/C++ CI
 
 on:
-  schedule:
-    - cron: '41 7 * * 0,3'
-  pull_request:
-  push:
-    branches:
-      - '**'
+  workflow_dispatch:
 env:
   PYTHONUTF8: 1
   GITHUB_TOKEN: ${{ github.token }}

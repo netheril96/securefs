@@ -2,13 +2,6 @@ name: Build release binaries
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '41 7 * * 2,6'
-  push:
-    branches:
-      - '**'
-    tags:
-      - '**'
 env:
   PYTHONUTF8: 1
   GITHUB_TOKEN: ${{ github.token }}

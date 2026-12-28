@@ -1,23 +1,6 @@
 name: Publish dev container
 
 on:
-  schedule:
-    # Weekly rebuild on Mondays at 07:41 UTC to pick up Debian security updates
-    - cron: '41 7 * * 1'
-  push:
-    branches:
-      - master
-    paths:
-      - Containerfile.dev
-      - vcpkg.json
-      - overlay_triplets/x64-linux-asan.cmake
-      - .github/workflows/dev-container.yml
-  pull_request:
-    paths:
-      - Containerfile.dev
-      - vcpkg.json
-      - overlay_triplets/x64-linux-asan.cmake
-      - .github/workflows/dev-container.yml
   workflow_dispatch:
 
 concurrency:
