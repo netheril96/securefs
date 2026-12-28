@@ -20,7 +20,7 @@ concurrency:
 jobs:
   macos-fskit-test:
     runs-on: macos-26-intel
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       SECUREFS_TEST_FORCE_XATTR: 1
     steps:
@@ -80,12 +80,12 @@ jobs:
           pluginkit -m -A -D -v -i io.macfuse.app.fsmodule.macfuse || true
           pluginkit -m -A -D -v -i io.macfuse.app.fsmodule.macfuse-local || true
 
-      - name: Cache compiled securefs binary
+      - name: Restore compiled securefs binary cache
         id: bin-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: build/securefs
-          key: macos-fskit-bin-amd64-${{ hashFiles('CMakeLists.txt', 'main.cpp', 'sources/**', 'protos/**', 'vcpkg.json') }}
+          key: macos26-fskit-bin-amd64-${{ hashFiles('CMakeLists.txt', 'main.cpp', 'sources/**', 'protos/**', 'vcpkg.json') }}
 
       - name: Checkout vcpkg
         if: steps.bin-cache.outputs.cache-hit != 'true'
@@ -96,12 +96,13 @@ jobs:
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
 
-      - name: Restore warm vcpkg cache from master
+      - name: Restore macos-26-intel vcpkg cache
+        id: vcpkg-cache
         if: steps.bin-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
-          key: release-macOS-amd64-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+          key: macos26-intel-vcpkg-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
 
       - name: Build securefs (no LTO, fast)
         if: steps.bin-cache.outputs.cache-hit != 'true'
@@ -109,6 +110,20 @@ jobs:
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH}"
           python3 build.py --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=x64-osx --build_root=./build \
             --build_type Release --cmake_defines CMAKE_OSX_ARCHITECTURES=x86_64
+
+      - name: Save macos-26-intel vcpkg cache
+        if: always() && steps.bin-cache.outputs.cache-hit != 'true' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/build/vcpkg_installed
+          key: macos26-intel-vcpkg-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+
+      - name: Save compiled securefs binary cache
+        if: steps.bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/securefs
+          key: macos26-fskit-bin-amd64-${{ hashFiles('CMakeLists.txt', 'main.cpp', 'sources/**', 'protos/**', 'vcpkg.json') }}
 
       - name: Cache Python venv with xattr
         id: venv-cache
