@@ -4295,7 +4295,9 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
             for e in (getattr(errno, "ENODATA", None), getattr(errno, "ENOATTR", None))
             if e is not None
         )
-        big_val = _make_deterministic_bytes(4096, seed=0x4096)
+        # Use 2048 bytes rather than 4096 so value + AES-GCM IV/MAC + encrypted xattr
+        # name + sibling user.k1 fit comfortably within ext4's single 4 KiB xattr block.
+        big_val = _make_deterministic_bytes(2048, seed=0x2048)
 
         for fmt, case in self._ALL_CONFIGS:
             with self.subTest(fmt=fmt, case=case):
@@ -4315,7 +4317,7 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
                         os.mkdir(xdir)
                         xattr.xattr(xdir).set("user.dir_key", b"dir-xattr-value")
 
-                        # 2. XATTR_CREATE, XATTR_REPLACE, missing get, 4 KiB value.
+                        # 2. XATTR_CREATE, XATTR_REPLACE, missing get, 2 KiB value.
                         xfile = os.path.join(mount_point, "xfile.bin")
                         with open(xfile, "wb") as f:
                             f.write(b"xattr-host")
@@ -4339,8 +4341,8 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
                         xa.set("user.k1", b"v2", options=xattr.XATTR_REPLACE)
                         self.assertEqual(xa.get("user.k1"), b"v2")
 
-                        xa.set("user.big4k", big_val)
-                        self.assertEqual(xa.get("user.big4k"), big_val)
+                        xa.set("user.big2k", big_val)
+                        self.assertEqual(xa.get("user.big2k"), big_val)
 
                         # 3. Xattr on Lite long-name file.
                         if fmt == RepoFormat.LITE and not is_freebsd():
@@ -4361,7 +4363,7 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
                         )
                         xa2 = xattr.xattr(os.path.join(mount_point, "xfile.bin"))
                         self.assertEqual(xa2.get("user.k1"), b"v2")
-                        self.assertEqual(xa2.get("user.big4k"), big_val)
+                        self.assertEqual(xa2.get("user.big2k"), big_val)
                         if fmt == RepoFormat.LITE and not is_freebsd():
                             self.assertEqual(
                                 xattr.xattr(
@@ -4374,9 +4376,23 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
         sys.platform == "win32", "Windows-only case-insensitive Full getpath test"
     )
     def test_windows_case_insensitive_full_getpath(self):
+        import msvcrt
+
+        VOLUME_NAME_NONE = 0x8  # FILE_NAME_NORMALIZED (0x0) | VOLUME_NAME_NONE (0x8)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_final_path = kernel32.GetFinalPathNameByHandleW
+        get_final_path.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        get_final_path.restype = ctypes.c_uint32
+
         with make_temp_dir(prefix="sfs_win_getpath_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.FULL, tmp_root)
             mount_point = get_mount_point(tmp_root)
+            trace_log = os.path.join(tmp_root, "getpath_trace.log")
             securefs_create(
                 data_dir=data_dir,
                 fmt=RepoFormat.FULL,
@@ -4384,19 +4400,47 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
                 case=Sensitivity.INSENSITIVE,
             )
 
-            with mounted_repo(data_dir, mount_point, password="abc"):
+            with mounted_repo(
+                data_dir,
+                mount_point,
+                password="abc",
+                extra_args=["--trace", "--log", trace_log],
+            ):
                 nested_dir = os.path.join(mount_point, "AbcDefG", "888llM")
                 os.makedirs(nested_dir)
                 with open(os.path.join(nested_dir, "System.txt"), "wb") as f:
                     f.write(b"getpath-payload")
 
                 query = os.path.join(mount_point, "abcdefg", "888llm", "system.txt")
-                resolved = os.path.realpath(query)
+                # WinFsp directory mount points lack a DOS drive letter, so os.path.realpath()
+                # (VOLUME_NAME_DOS) falls back to the un-normalized input string. Querying with
+                # VOLUME_NAME_NONE | FILE_NAME_NORMALIZED reads WinFsp's NormalizedName directly.
+                with open(query, "rb") as f:
+                    self.assertEqual(f.read(), b"getpath-payload")
+                    handle = msvcrt.get_osfhandle(f.fileno())
+                    buf = ctypes.create_unicode_buffer(1024)
+                    nchars = get_final_path(handle, buf, len(buf), VOLUME_NAME_NONE)
+                    self.assertGreater(
+                        nchars,
+                        0,
+                        f"GetFinalPathNameByHandleW failed with WinError {ctypes.get_last_error()}",
+                    )
+                    self.assertLess(nchars, len(buf))
+                    resolved = buf.value
+
                 expected_suffix = os.path.join("AbcDefG", "888llM", "System.txt")
                 self.assertTrue(
                     resolved.endswith(expected_suffix),
-                    f"Expected realpath {resolved!r} to end with {expected_suffix!r}",
+                    f"Expected normalized path {resolved!r} to end with {expected_suffix!r}",
                 )
+
+            with open(trace_log, "r", encoding="utf-8", errors="replace") as f:
+                log_text = f.read()
+            self.assertRegex(
+                log_text,
+                r"\[getpath:\d+\]\s+Function ends with arguments .* and return code 0",
+                "Expected WinFsp to invoke securefs getpath and succeed",
+            )
 
 
 def _parallel_dir_ops_worker(
