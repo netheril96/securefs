@@ -24,6 +24,9 @@
 #include <type_traits>
 
 #include <fuse.h>
+#if !defined(_WIN32) && (!defined(FUSE_MAJOR_VERSION) || FUSE_MAJOR_VERSION < 3)
+#error "Expected libfuse3 headers (FUSE_MAJOR_VERSION >= 3), but found older FUSE headers"
+#endif
 
 #ifdef _WIN32
 #include <Windows.h>

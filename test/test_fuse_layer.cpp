@@ -1301,41 +1301,41 @@ namespace
             ts_now.tv_nsec = UTIME_NOW;
 #endif
 
-            REQUIRE(trace::FuseTracer::traced_call(
-                        []() -> int { return 0; },
-                        "null_and_struct",
-                        __LINE__,
-                        {
-                            {"cstr", {static_cast<const char*>(nullptr)}},
-                            {"vptr", {static_cast<const void*>(nullptr)}},
-                            {"st_null", {static_cast<const fuse_stat*>(nullptr)}},
-                            {"fi_null", {static_cast<const fuse_file_info*>(nullptr)}},
-                            {"ts_null", {static_cast<const fuse_timespec*>(nullptr)}},
-                            {"svfs_null", {static_cast<const fuse_statvfs*>(nullptr)}},
-                            {"filler_null", {static_cast<fuse_fill_dir_t>(nullptr)}},
-                            {"plain_null", {trace::PlainRawBuffer{nullptr, 0}}},
-                            {"plain_null_nonzero", {trace::PlainRawBuffer{nullptr, 16}}},
-                            {"redacted_null", {trace::RedactedRawBuffer{nullptr, 0}}},
-                            {"st", {&st}},
-                            {"fi", {&fi}},
-                            {"ts", {&ts}},
+            const int rc = trace::FuseTracer::traced_call(
+                []() -> int { return 0; },
+                "null_and_struct",
+                __LINE__,
+                {
+                    {"cstr", {static_cast<const char*>(nullptr)}},
+                    {"vptr", {static_cast<const void*>(nullptr)}},
+                    {"st_null", {static_cast<const fuse_stat*>(nullptr)}},
+                    {"fi_null", {static_cast<const fuse_file_info*>(nullptr)}},
+                    {"ts_null", {static_cast<const fuse_timespec*>(nullptr)}},
+                    {"svfs_null", {static_cast<const fuse_statvfs*>(nullptr)}},
+                    {"filler_null", {static_cast<fuse_fill_dir_t>(nullptr)}},
+                    {"plain_null", {trace::PlainRawBuffer{nullptr, 0}}},
+                    {"plain_null_nonzero", {trace::PlainRawBuffer{nullptr, 16}}},
+                    {"redacted_null", {trace::RedactedRawBuffer{nullptr, 0}}},
+                    {"st", {&st}},
+                    {"fi", {&fi}},
+                    {"ts", {&ts}},
 #ifdef UTIME_OMIT
-                            {"ts_omit", {&ts_omit}},
+                    {"ts_omit", {&ts_omit}},
 #endif
 #ifdef UTIME_NOW
-                            {"ts_now", {&ts_now}},
+                    {"ts_now", {&ts_now}},
 #endif
-                            {"svfs", {&svfs}},
-                            {"rd_none", {ReaddirFlags::kNone}},
-                            {"rd_plus", {ReaddirFlags::kPlus}},
-                            {"rd_other", {static_cast<ReaddirFlags>(2)}},
-                            {"rn_none", {RenameFlags::kNone}},
-                            {"rn_noreplace", {RenameFlags::kNoReplace}},
-                            {"rn_exchange", {RenameFlags::kExchange}},
-                            {"rn_other", {static_cast<RenameFlags>(3)}},
-                        },
-                        logger.get())
-                    == 0);
+                    {"svfs", {&svfs}},
+                    {"rd_none", {ReaddirFlags::kNone}},
+                    {"rd_plus", {ReaddirFlags::kPlus}},
+                    {"rd_other", {static_cast<ReaddirFlags>(2)}},
+                    {"rn_none", {RenameFlags::kNone}},
+                    {"rn_noreplace", {RenameFlags::kNoReplace}},
+                    {"rn_exchange", {RenameFlags::kExchange}},
+                    {"rn_other", {static_cast<RenameFlags>(3)}},
+                },
+                logger.get());
+            REQUIRE(rc == 0);
 
             const std::string log = testing::read_all_file(*tmp_os, "null_args.log");
             REQUIRE(log.find("Function starts with arguments") != std::string::npos);

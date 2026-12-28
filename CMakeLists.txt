@@ -197,10 +197,14 @@ if(UNIX)
         set(SECUREFS_FUSE_USE_VERSION 35)
     endif()
 
-    target_include_directories(securefs-static SYSTEM AFTER
+    # Place FUSE 3 include dirs BEFORE other include paths (and pass only
+    # FUSE_CFLAGS_OTHER to avoid duplicate -I flags) so macFUSE 5's
+    # /usr/local/include/fuse3/fuse.h is found before its legacy FUSE 2
+    # compatibility header /usr/local/include/fuse.h.
+    target_include_directories(securefs-static BEFORE
                                PUBLIC ${FUSE_INCLUDE_DIRS})
     target_link_libraries(securefs-static PUBLIC ${FUSE_LDFLAGS})
-    target_compile_options(securefs-static PUBLIC ${FUSE_CFLAGS})
+    target_compile_options(securefs-static PUBLIC ${FUSE_CFLAGS_OTHER})
     target_compile_definitions(
         securefs-static PUBLIC -D_FILE_OFFSET_BITS=64
                                -DFUSE_USE_VERSION=${SECUREFS_FUSE_USE_VERSION})

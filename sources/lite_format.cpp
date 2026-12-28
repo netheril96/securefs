@@ -1432,8 +1432,9 @@ int FuseHighLevelOps::vrename(const char* from,
 
     if (flags == RenameFlags::kNoReplace && enc_from == enc_to)
     {
-        // Same path under RENAME_NOREPLACE always fails (EEXIST / ENOENT, or EINVAL on platforms
-        // without atomic noreplace); avoid touching .long_names.db at all.
+        // Same path under RENAME_NOREPLACE / RENAME_EXCL either fails (EEXIST / ENOENT on Linux,
+        // EINVAL on platforms without atomic noreplace) or is a no-op (0 on macOS if the entry
+        // exists); avoid touching .long_names.db at all.
         root_->rename_noreplace(enc_from, enc_to);
         return 0;
     }
