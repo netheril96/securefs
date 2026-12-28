@@ -2478,7 +2478,12 @@ namespace
             expect_vrename_errno("/short_a.txt", "/short_new.txt", RenameFlags::kNoReplace, EINVAL);
 #else
             expect_vrename_errno("/short_a.txt", "/short_b.txt", RenameFlags::kNoReplace, EEXIST);
+#ifdef __APPLE__
+            // Darwin renameatx_np(..., RENAME_EXCL) treats renaming a file onto itself as a no-op.
+            CHECK(ops->vrename("/short_a.txt", "/short_a.txt", RenameFlags::kNoReplace, &ctx) == 0);
+#else
             expect_vrename_errno("/short_a.txt", "/short_a.txt", RenameFlags::kNoReplace, EEXIST);
+#endif
             expect_vrename_errno("/missing.txt", "/short_new.txt", RenameFlags::kNoReplace, ENOENT);
             REQUIRE(ops->vrename("/short_a.txt", "/short_moved.txt", RenameFlags::kNoReplace, &ctx)
                     == 0);
@@ -2486,7 +2491,14 @@ namespace
 
             // Long-name kNoReplace collision must roll back .long_names.db cleanly
             expect_vrename_errno("/" + long_a, "/" + long_b, RenameFlags::kNoReplace, EEXIST);
+#ifdef __APPLE__
+            // Darwin renameatx_np(..., RENAME_EXCL) treats renaming a file onto itself as a no-op.
+            CHECK(ops->vrename(
+                      ("/" + long_a).c_str(), ("/" + long_a).c_str(), RenameFlags::kNoReplace, &ctx)
+                  == 0);
+#else
             expect_vrename_errno("/" + long_a, "/" + long_a, RenameFlags::kNoReplace, EEXIST);
+#endif
             CHECK(read_file("/" + long_a) == "long-a");
             CHECK(read_file("/" + long_b) == "long-b");
             auto listing_after_eexist = list_dir(*ops, "/");

@@ -4906,7 +4906,11 @@ class Fuse3NullpathOpenUnlinkedTestCase(unittest.TestCase):
                                 self.assertEqual(int(st1.st_atime), 1700000300)
                                 self.assertEqual(int(st1.st_mtime), 1700000400)
                             except OSError as exc:
-                                self.assertEqual(exc.errno, errno.ESTALE)
+                                # libfuse3 >= 3.12 returns ESTALE when getattr arrives without
+                                # FUSE_GETATTR_FH for an open-unlinked inode under hard_remove=1;
+                                # older libfuse3 (e.g. 3.10.5 on Ubuntu 22.04) returns ENOENT.
+                                # Neither may ever fail with EINVAL.
+                                self.assertIn(exc.errno, (errno.ESTALE, errno.ENOENT))
 
                             # Parent dir can be removed while unlinked child FD is still open.
                             os.rmdir(sub)
@@ -5056,9 +5060,12 @@ class Fuse3RenameFlagsAndFsyncdirTestCase(unittest.TestCase):
                         with open(dst, "wb") as f:
                             f.write(b"beta")
 
-                        # RENAME_NOREPLACE: existing -> EEXIST, same-path -> EEXIST, missing -> ENOENT, absent -> ok
+                        # RENAME_NOREPLACE / RENAME_EXCL: existing -> EEXIST, same-path -> EEXIST (Linux) or no-op (macOS), missing -> ENOENT, absent -> ok
                         self._assert_rename_errno(src, dst, noreplace, (errno.EEXIST,))
-                        self._assert_rename_errno(src, src, noreplace, (errno.EEXIST,))
+                        if sys.platform == "darwin":
+                            _rename_with_flags(src, src, noreplace)
+                        else:
+                            self._assert_rename_errno(src, src, noreplace, (errno.EEXIST,))
                         self._assert_rename_errno(
                             missing, moved, noreplace, (errno.ENOENT,)
                         )
