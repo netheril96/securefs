@@ -84,10 +84,8 @@ run_integration_tests() {
     local fuse_security_args=(
         --security-opt seccomp=unconfined
         --security-opt label=disable
+        --security-opt apparmor=unconfined
     )
-    if [ "$CONTAINER_TOOL_NAME" = "docker" ]; then
-        fuse_security_args+=(--security-opt apparmor=unconfined)
-    fi
 
     echo "==> Running FUSE 3 integration tests (simple_test) in '${IMAGE_TAG}'..."
     "$CONTAINER_TOOL" run --rm \

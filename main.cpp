@@ -5,6 +5,7 @@
 
 #include <absl/debugging/failure_signal_handler.h>
 #include <absl/debugging/symbolize.h>
+#include <absl/synchronization/mutex.h>
 
 #include <clocale>
 
@@ -12,6 +13,14 @@
 
 int wmain(int argc, wchar_t** wargv)
 {
+#ifdef NDEBUG
+    // When linking a Release (-DNDEBUG) build against a system shared libabsl compiled
+    // without NDEBUG (e.g. Debian's libabsl_synchronization.so), absl::Mutex::~Mutex()
+    // inlines an empty Mutex::Dtor() while lock() still populates the process-global
+    // deadlock graph. Freed heap mutexes then leak graph entries and trigger spurious
+    // SIGABRT deadlock cycles upon address reuse. Match Abseil's intended Release mode.
+    absl::SetMutexDeadlockDetectionMode(absl::OnDeadlockCycle::kIgnore);
+#endif
     auto str_argv = securefs::make_unique_array<std::string>(argc);
     for (int i = 0; i < argc; ++i)
         str_argv[i] = securefs::narrow_string(wargv[i]);
@@ -32,6 +41,14 @@ int wmain(int argc, wchar_t** wargv)
 #else
 int main(int argc, char** argv)
 {
+#ifdef NDEBUG
+    // When linking a Release (-DNDEBUG) build against a system shared libabsl compiled
+    // without NDEBUG (e.g. Debian's libabsl_synchronization.so), absl::Mutex::~Mutex()
+    // inlines an empty Mutex::Dtor() while lock() still populates the process-global
+    // deadlock graph. Freed heap mutexes then leak graph entries and trigger spurious
+    // SIGABRT deadlock cycles upon address reuse. Match Abseil's intended Release mode.
+    absl::SetMutexDeadlockDetectionMode(absl::OnDeadlockCycle::kIgnore);
+#endif
     absl::InitializeSymbolizer(argv[0]);
     absl::FailureSignalHandlerOptions options;
     options.use_alternate_stack = true;
