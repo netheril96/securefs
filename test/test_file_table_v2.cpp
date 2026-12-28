@@ -481,6 +481,57 @@ namespace
         }
     }
 
+    TEST_CASE("FileTableCloser concurrent reopen and unlink close has no use-after-free")
+    {
+        FileTableFixture fx;
+        auto ft = fx.make_table();
+
+        for (int round = 0; round < 60; ++round)
+        {
+            auto initial = ft->create_as(RegularFile::class_type());
+            {
+                FileLockGuard lg(*initial);
+                initial->initialize_empty(S_IFREG | 0644, 0, 0);
+                initial->unlink();
+            }
+            const id_type id = initial->get_id();
+
+            std::atomic<bool> go{false};
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t)
+            {
+                threads.emplace_back(
+                    [&]
+                    {
+                        while (!go.load(std::memory_order_acquire))
+                        {
+                        }
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            try
+                            {
+                                auto h = ft->open_as(id, RegularFile::class_type());
+                                (void)h;
+                            }
+                            catch (const VFSException& ex)
+                            {
+                                CHECK(ex.error_number() == ENOENT);
+                                break;
+                            }
+                        }
+                    });
+            }
+
+            go.store(true, std::memory_order_release);
+            initial.reset();
+            for (auto& th : threads)
+            {
+                th.join();
+            }
+            CHECK(fx.io->unlink_count(id) == 1);
+        }
+    }
+
     TEST_CASE("FileTableIOVersion1 and FileTableIOVersion2 directory sharding, unlink, and "
               "readonly")
     {

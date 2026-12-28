@@ -391,9 +391,15 @@ namespace
 
 void FileTableCloser::operator()(FileBase* fb) const
 {
-    if (fb && table_ && fb->decref() <= 0)
+    if (fb && table_)
     {
-        table_->close(fb->get_id());
+        // Copy id by value BEFORE decref(): once decref() drops the refcount to 0, another
+        // thread may reopen, close, and destroy *fb before table_->close() runs.
+        const id_type id = fb->get_id();
+        if (fb->decref() <= 0)
+        {
+            table_->close(id);
+        }
     }
 }
 std::shared_ptr<FileTableIO> make_table_io(std::shared_ptr<OSService> os_service,
