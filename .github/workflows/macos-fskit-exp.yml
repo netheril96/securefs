@@ -13,9 +13,13 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
 
+concurrency:
+  group: macos-fskit-exp
+  cancel-in-progress: true
+
 jobs:
   macos-fskit-test:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     env:
       SECUREFS_TEST_FORCE_XATTR: 1
