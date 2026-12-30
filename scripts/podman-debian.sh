@@ -87,15 +87,19 @@ run_integration_tests() {
         --security-opt apparmor=unconfined
     )
 
+    # Run from /tmp so temporary mount points live under /tmp/tmp/..., which is
+    # permitted by Ubuntu 25.04+/26.04 host AppArmor /etc/apparmor.d/fusermount3
+    # profiles (path-based profiles attach on exec of /usr/bin/fusermount3 even
+    # inside an apparmor=unconfined container and deny non-standard prefixes like /build).
     echo "==> Running FUSE 3 integration tests (simple_test) in '${IMAGE_TAG}'..."
     "$CONTAINER_TOOL" run --rm \
         "${fuse_security_args[@]}" \
         --device /dev/fuse \
         --cap-add SYS_ADMIN \
         -e SECUREFS_TEST_FORCE_XATTR="${SECUREFS_TEST_FORCE_XATTR:-1}" \
-        -w /build \
+        -w /tmp \
         "$IMAGE_TAG" \
-        ctest --test-dir /build -R '^simple_test$' --output-on-failure "$@"
+        env SECUREFS_BINARY=/build/securefs python3 /src/test/simple_test.py "$@"
 }
 
 show_help() {
@@ -109,8 +113,8 @@ Base image: $DEBIAN_BASE (tag: $IMAGE_TAG)
 Subcommands:
   build                      Build Containerfile.debian (${IMAGE_TAG})
   test [CTEST_ARGS...]       Run unit tests (sec_test) via ctest in /build
-  test-integration [CTEST_ARGS...]
-                             Run FUSE 3 integration tests (simple_test) in /build
+  test-integration [PYTEST/UNITTEST_ARGS...]
+                             Run FUSE 3 integration tests (simple_test.py) from /tmp
                              with /dev/fuse, SYS_ADMIN, and SECUREFS_TEST_FORCE_XATTR=1
   test-all                   Run build, test, and test-integration in sequence
   shell [CMD...]             Open interactive bash shell (or execute CMD) in ${IMAGE_TAG}
