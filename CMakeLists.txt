@@ -208,6 +208,14 @@ if(UNIX)
     target_compile_definitions(
         securefs-static PUBLIC -D_FILE_OFFSET_BITS=64
                                -DFUSE_USE_VERSION=${SECUREFS_FUSE_USE_VERSION})
+    if(APPLE)
+        # macFUSE 5's libfuse3 defaults FUSE_DARWIN_ENABLE_EXTENSIONS=1, which
+        # swaps struct stat/statvfs/fuse_fill_dir_t for Darwin-specific types
+        # (fuse_darwin_attr, statfs, fuse_darwin_fill_dir_t). Disable extensions
+        # so securefs builds against the standard cross-platform libfuse3 API.
+        target_compile_definitions(securefs-static
+                                   PUBLIC -DFUSE_DARWIN_ENABLE_EXTENSIONS=0)
+    endif()
 else()
     # Windows remains on WinFsp's public FUSE 2.8 API (inc/fuse) because
     # WinFsp's struct fuse3_operations omits `getpath`, which Full-format
