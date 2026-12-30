@@ -1,0 +1,98 @@
+# Containerized Ubuntu 22.04 release build and test image (vcpkg + LTO).
+#
+# Uses Ubuntu 22.04 (glibc 2.35) so dynamically-linked Linux release binaries
+# remain compatible with older Linux distributions (Ubuntu 22.04+, Debian 12+,
+# etc.) even when built on newer CI runners (e.g. ubuntu-24.04 / ubuntu-24.04-arm).
+
+ARG UBUNTU_BASE=docker.io/library/ubuntu:22.04
+FROM ${UBUNTU_BASE} AS builder
+
+ARG MAX_GLIBC_VERSION=2.35
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        tar \
+        bzip2 \
+        xz-utils \
+        zip \
+        unzip \
+        pkg-config \
+        build-essential \
+        autoconf \
+        automake \
+        autoconf-archive \
+        libtool \
+        m4 \
+        ninja-build \
+        fuse \
+        libfuse-dev \
+        python3 \
+        python3-pip \
+        python3-xattr && \
+    rm -rf /var/lib/apt/lists/*
+
+# Ubuntu 22.04 apt ships CMake 3.22.1, while vcpkg ports (e.g. argon2) require
+# CMake >= 3.25. Install CMake 3.x via pip (official manylinux wheels exist for
+# both amd64 and arm64) so VCPKG_FORCE_SYSTEM_BINARIES=1 works on both arches.
+RUN pip3 install --no-cache-dir "cmake>=3.25,<4"
+
+ENV VCPKG_FORCE_SYSTEM_BINARIES=1 \
+    VCPKG_DEFAULT_BINARY_CACHE=/root/.cache/vcpkg \
+    CMAKE_GENERATOR=Ninja
+
+RUN mkdir -p /root/.cache/vcpkg
+
+# Fetch vcpkg at the pinned baseline commit in vcpkg.json and bootstrap
+RUN git clone https://github.com/microsoft/vcpkg.git /opt/vcpkg && \
+    cd /opt/vcpkg && \
+    git checkout cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3 && \
+    ./bootstrap-vcpkg.sh -disableMetrics
+
+# Pre-install dependencies using the vcpkg manifest and LTO overlay triplets
+WORKDIR /src
+COPY vcpkg.json /src/
+COPY overlay_triplets /src/overlay_triplets
+RUN /opt/vcpkg/vcpkg install \
+    --x-manifest-root=/src \
+    --x-install-root=/build/vcpkg_installed \
+    --overlay-triplets=/src/overlay_triplets
+
+# Copy source tree, compile securefs with LTO, and run unit tests
+COPY . /src
+WORKDIR /build
+RUN python3 /src/build.py \
+    --lto \
+    --enable_unit_test \
+    --vcpkg_root=/opt/vcpkg \
+    --build_root=/build \
+    --cmake_defines CMAKE_INSTALL_PREFIX=/usr/local && \
+    cmake --install /build
+
+# Post-build sanity checks: verify libfuse linkage and max required GLIBC version
+RUN bash -euo pipefail -c ' \
+    version_out="$(/usr/local/bin/securefs version)"; \
+    printf "%s\n" "$version_out"; \
+    grep -Eq "^libfuse 2[0-9]$" <<< "$version_out"; \
+    ldd_out="$(ldd /usr/local/bin/securefs)"; \
+    printf "%s\n" "$ldd_out"; \
+    grep -Fq "libfuse.so.2" <<< "$ldd_out"; \
+    max_glibc="$(objdump -T /usr/local/bin/securefs | grep -oE "GLIBC_[0-9]+\\.[0-9]+(\\.[0-9]+)?" | sed "s/^GLIBC_//" | sort -V | tail -n 1)"; \
+    echo "Max GLIBC version required: ${max_glibc:-none}"; \
+    if [ -n "'"${MAX_GLIBC_VERSION}"'" ] && [ -n "${max_glibc}" ]; then \
+        newest="$(printf "%s\n%s\n" "'"${MAX_GLIBC_VERSION}"'" "${max_glibc}" | sort -V | tail -n 1)"; \
+        if [ "${newest}" != "'"${MAX_GLIBC_VERSION}"'" ]; then \
+            echo "ERROR: binary requires GLIBC_${max_glibc} > GLIBC_'"${MAX_GLIBC_VERSION}"'" >&2; \
+            exit 1; \
+        fi; \
+    fi \
+'
+
+# Stage 2: binary
+FROM scratch AS binary
+
+COPY --from=builder /usr/local/bin/securefs /securefs

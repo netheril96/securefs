@@ -17,46 +17,45 @@ env:
 
 jobs:
   build-ubuntu:
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:
       matrix:
         include:
-          - os: ubuntu-22.04
-            arch: amd64
-          - os: ubuntu-22.04-arm
-            arch: arm64
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     env:
       SECUREFS_TEST_FORCE_XATTR: 1
+      SECUREFS_VCPKG_CACHE_VOLUME: /tmp/vcpkg-binary-cache
     steps:
       - uses: actions/checkout@v4
-      - name: install
-        run: sudo apt update && sudo apt install -y fuse libfuse-dev clang-15 python3-venv
-      - name: venv
-        run: |
-          python3 -m venv .venv;
-          .venv/bin/pip install -U xattr;
-      - name: checkout-vcpkg
-        uses: actions/checkout@v4
-        with:
-          path: ${{ github.workspace }}/vcpkg
-          repository: microsoft/vcpkg
-          ref: '${{ env.VCPKG_VERSION }}'
-          fetch-depth: 1
-      - name: cache-vcpkg
+      - name: Cache vcpkg binary cache
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}/build/vcpkg_installed
-          key: release-${{ matrix.os }}-${{ matrix.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
-      - name: build-test
-        run: |
-          source .venv/bin/activate
-          python build.py --lto --enable_unit_test --enable_integration_test --vcpkg_root=${{ github.workspace }}/vcpkg --build_root=./build
+          path: /tmp/vcpkg-binary-cache
+          key: release-ubuntu-22.04-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'overlay_triplets/*') }}
+          restore-keys: |
+            release-ubuntu-22.04-${{ matrix.arch }}-
+      - name: Ensure vcpkg cache directory
+        run: mkdir -p /tmp/vcpkg-binary-cache
+      - name: Build container image
+        run: ./scripts/podman-ubuntu.sh build
+      - name: Fix vcpkg cache permissions for actions/cache
+        if: always()
+        run: podman unshare chmod -R a+rX /tmp/vcpkg-binary-cache || true
+      - name: Extract release binary
+        run: ./scripts/podman-ubuntu.sh extract ./build
       - name: upload
         uses: actions/upload-artifact@v4
         with:
           path: build/securefs
           name: securefs-linux-${{ matrix.arch }}-release
+      - name: Run unit tests
+        run: ./scripts/podman-ubuntu.sh test
+      - name: Run integration tests
+        run: ./scripts/podman-ubuntu.sh test-integration
       - name: Upload Logs Always
         if: always()
         uses: actions/upload-artifact@v4
