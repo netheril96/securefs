@@ -151,9 +151,8 @@ namespace
 {
     bool is_valid_virtual_filename_component(std::string_view name) noexcept
     {
-        return !name.empty() && name != "." && name != ".."
-            && name.find('/') == std::string_view::npos
-            && name.find('\0') == std::string_view::npos;
+        return !name.empty() && name != "." && name != ".." && !absl::StrContains(name, '/')
+            && !absl::StrContains(name, '\0');
     }
 
     class InvalidFilenameException : public VerificationException

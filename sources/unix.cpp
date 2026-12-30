@@ -882,7 +882,7 @@ OSService::execute_child_process_with_data(absl::Span<const std::string_view> ar
     {
         throwInvalidArgumentException("Empty argument list");
     }
-    if (args[0].empty() || args[0][0] != '/' || args[0].find('\0') != std::string_view::npos)
+    if (args[0].empty() || args[0][0] != '/' || absl::StrContains(args[0], '\0'))
     {
         throwInvalidArgumentException("Executable path must be absolute");
     }

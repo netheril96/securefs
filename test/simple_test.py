@@ -4378,16 +4378,19 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
     def test_windows_case_insensitive_full_getpath(self):
         import msvcrt
 
-        VOLUME_NAME_NONE = 0x8  # FILE_NAME_NORMALIZED (0x0) | VOLUME_NAME_NONE (0x8)
+        # FILE_INFO_BY_HANDLE_CLASS: FileNameInfo = 2, FileNormalizedNameInfo = 24.
+        # typedef struct _FILE_NAME_INFO { DWORD FileNameLength; WCHAR FileName[1]; } FILE_NAME_INFO;
+        FILE_NAME_INFO_CLASS = 2
+        FILE_NORMALIZED_NAME_INFO_CLASS = 24
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_final_path = kernel32.GetFinalPathNameByHandleW
-        get_final_path.argtypes = [
+        get_file_info_ex = kernel32.GetFileInformationByHandleEx
+        get_file_info_ex.argtypes = [
             ctypes.c_void_p,
-            ctypes.c_wchar_p,
-            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_void_p,
             ctypes.c_uint32,
         ]
-        get_final_path.restype = ctypes.c_uint32
+        get_file_info_ex.restype = ctypes.c_int
 
         with make_temp_dir(prefix="sfs_win_getpath_") as tmp_root:
             data_dir = get_data_dir(RepoFormat.FULL, tmp_root)
@@ -4412,21 +4415,30 @@ class RenameAndErrorPathTestCase(unittest.TestCase):
                     f.write(b"getpath-payload")
 
                 query = os.path.join(mount_point, "abcdefg", "888llm", "system.txt")
-                # WinFsp directory mount points lack a DOS drive letter, so os.path.realpath()
-                # (VOLUME_NAME_DOS) falls back to the un-normalized input string. Querying with
-                # VOLUME_NAME_NONE | FILE_NAME_NORMALIZED reads WinFsp's NormalizedName directly.
+                # WinFsp directory mounts are not registered with Windows Mount Manager, so
+                # GetFinalPathNameByHandleW fails with ERROR_UNRECOGNIZED_VOLUME (1005).
+                # GetFileInformationByHandleEx(FileNormalizedNameInfo / FileNameInfo) queries
+                # WinFsp's FSD directly for the canonical path populated by securefs getpath.
                 with open(query, "rb") as f:
                     self.assertEqual(f.read(), b"getpath-payload")
                     handle = msvcrt.get_osfhandle(f.fileno())
-                    buf = ctypes.create_unicode_buffer(1024)
-                    nchars = get_final_path(handle, buf, len(buf), VOLUME_NAME_NONE)
-                    self.assertGreater(
-                        nchars,
-                        0,
-                        f"GetFinalPathNameByHandleW failed with WinError {ctypes.get_last_error()}",
+                    buf = ctypes.create_string_buffer(4096)
+                    ok = get_file_info_ex(
+                        handle, FILE_NORMALIZED_NAME_INFO_CLASS, buf, len(buf)
                     )
-                    self.assertLess(nchars, len(buf))
-                    resolved = buf.value
+                    if not ok:
+                        ok = get_file_info_ex(
+                            handle, FILE_NAME_INFO_CLASS, buf, len(buf)
+                        )
+                    self.assertNotEqual(
+                        ok,
+                        0,
+                        f"GetFileInformationByHandleEx failed with WinError {ctypes.get_last_error()}",
+                    )
+                    name_byte_len = int.from_bytes(buf.raw[:4], "little")
+                    self.assertGreater(name_byte_len, 0)
+                    self.assertLessEqual(4 + name_byte_len, len(buf))
+                    resolved = buf.raw[4 : 4 + name_byte_len].decode("utf-16-le")
 
                 expected_suffix = os.path.join("AbcDefG", "888llM", "System.txt")
                 self.assertTrue(
