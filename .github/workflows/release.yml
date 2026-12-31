@@ -111,19 +111,9 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            is_fuse_t: false
             triplet: x64-osx
             cmake_osx_arch: x86_64
           - arch: arm64
-            is_fuse_t: false
-            triplet: arm64-osx
-            cmake_osx_arch: arm64
-          - arch: amd64
-            is_fuse_t: true
-            triplet: x64-osx
-            cmake_osx_arch: x86_64
-          - arch: arm64
-            is_fuse_t: true
             triplet: arm64-osx
             cmake_osx_arch: arm64
     steps:
@@ -134,13 +124,6 @@ jobs:
         run: |
           python3 -m venv .venv;
           .venv/bin/pip install -U xattr;
-      - name: install
-        run: |
-          if [ "${{ matrix.is_fuse_t }}" = "true" ]; then
-            brew tap macos-fuse-t/homebrew-cask && brew install fuse-t;
-          else
-            brew install macfuse;
-          fi
       - name: checkout-vcpkg
         uses: actions/checkout@v4
         with:
@@ -152,25 +135,52 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
-          key: release-macOS-${{ matrix.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
-      - name: build
+          key: release-macos-15-${{ matrix.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+      - name: Install macFUSE
+        run: brew install macfuse
+      - name: Build and test (macFUSE)
         run: |
           source .venv/bin/activate
-          python build.py --lto --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build \
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH}"
+          python build.py --lto ${{ matrix.arch == 'arm64' && '--enable_unit_test' || '' }} \
+            --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build \
             --build_type Release --test_timeout 1500 \
-            --cmake_defines CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_osx_arch }} \
-                ${{ matrix.is_fuse_t && 'SECUREFS_USE_FUSET=ON' || '' }} \
-            ${{ matrix.arch == 'arm64' && '--enable_unit_test' || '' }}
-      - name: upload
+            --cmake_defines CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_osx_arch }}
+          otool -L build/securefs
+          otool -L build/securefs | grep -Fq "libfuse.2.dylib"
+          ! otool -L build/securefs | grep -Fq "fuse-t"
+      - name: Upload macFUSE binary
         uses: actions/upload-artifact@v4
         with:
           path: build/securefs
-          name: securefs-macos-${{ matrix.arch }}${{ matrix.is_fuse_t && '-fuse-t' || '' }}-release
+          name: securefs-macos-${{ matrix.arch }}-release
+      - name: Switch from macFUSE to FUSE-T
+        run: |
+          brew uninstall --cask macfuse
+          brew tap macos-fuse-t/homebrew-cask && brew install fuse-t
+      - name: Build and test (FUSE-T)
+        run: |
+          source .venv/bin/activate
+          export PKG_CONFIG_PATH="/Library/Application Support/fuse-t/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH}"
+          python build.py --lto ${{ matrix.arch == 'arm64' && '--enable_unit_test' || '' }} \
+            --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=${{ matrix.triplet }} --build_root=./build-fuse-t \
+            --build_type Release --test_timeout 1500 \
+            --cmake_defines CMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_osx_arch }} \
+                SECUREFS_USE_FUSET=ON \
+                VCPKG_INSTALLED_DIR=${{ github.workspace }}/build/vcpkg_installed \
+                VCPKG_MANIFEST_INSTALL=OFF
+          otool -L build-fuse-t/securefs
+          ! otool -L build-fuse-t/securefs | grep -Fq "libfuse.2.dylib"
+      - name: Upload FUSE-T binary
+        uses: actions/upload-artifact@v4
+        with:
+          path: build-fuse-t/securefs
+          name: securefs-macos-${{ matrix.arch }}-fuse-t-release
       - name: Upload Logs Always
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-mac-${{ matrix.arch }}${{ matrix.is_fuse_t && '-fuse-t' || '' }}-logs
+          name: build-mac-${{ matrix.arch }}-logs
           path: |
             **/*.log
             **/*.out
