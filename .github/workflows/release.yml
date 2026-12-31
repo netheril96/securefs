@@ -30,9 +30,9 @@ jobs:
       SECUREFS_TEST_FORCE_XATTR: 1
       SECUREFS_VCPKG_CACHE_VOLUME: /tmp/vcpkg-binary-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache vcpkg binary cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/vcpkg-binary-cache
           key: release-ubuntu-22.04-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'overlay_triplets/*') }}
@@ -48,7 +48,7 @@ jobs:
       - name: Extract release binary
         run: ./scripts/podman-ubuntu.sh extract ./build
       - name: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/securefs
           name: securefs-linux-${{ matrix.arch }}-release
@@ -58,7 +58,7 @@ jobs:
         run: ./scripts/podman-ubuntu.sh test-integration
       - name: Upload Logs Always
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ github.job }}-${{ matrix.arch }}-logs
           path: |
@@ -77,13 +77,13 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build container images
         run: ./scripts/podman-build.sh build
       - name: Extract static binary
         run: ./scripts/podman-build.sh extract ./build
       - name: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/securefs
           name: securefs-linux-${{ matrix.arch }}-musl-static-release
@@ -93,7 +93,7 @@ jobs:
         run: ./scripts/podman-build.sh test-integration
       - name: Upload Logs Always
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ github.job }}-${{ matrix.arch }}-logs
           path: |
@@ -117,7 +117,7 @@ jobs:
             triplet: arm64-osx
             cmake_osx_arch: arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - name: venv
@@ -125,14 +125,14 @@ jobs:
           python3 -m venv .venv;
           .venv/bin/pip install -U xattr;
       - name: checkout-vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ${{ github.workspace }}/vcpkg
           repository: microsoft/vcpkg
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
       - name: cache-vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
           key: release-macos-15-${{ matrix.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
@@ -150,7 +150,7 @@ jobs:
           otool -L build/securefs | grep -Fq "libfuse.2.dylib"
           ! otool -L build/securefs | grep -Fq "fuse-t"
       - name: Upload macFUSE binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/securefs
           name: securefs-macos-${{ matrix.arch }}-release
@@ -172,13 +172,13 @@ jobs:
           otool -L build-fuse-t/securefs
           ! otool -L build-fuse-t/securefs | grep -Fq "libfuse.2.dylib"
       - name: Upload FUSE-T binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build-fuse-t/securefs
           name: securefs-macos-${{ matrix.arch }}-fuse-t-release
       - name: Upload Logs Always
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-mac-${{ matrix.arch }}-logs
           path: |
@@ -190,8 +190,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: install
@@ -199,27 +199,27 @@ jobs:
       - name: Enable Developer Mode
         run:  reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 1
       - name: checkout-vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ${{ github.workspace }}/vcpkg
           repository: microsoft/vcpkg
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
       - name: cache-vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
           key: release-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
       - name: build-test
         run: python3 build.py --lto --enable_unit_test --enable_integration_test --test_timeout 1500 --vcpkg_root=${{ github.workspace }}/vcpkg --triplet=x64-windows-static-md --build_root=./build
       - name: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: build/Release/securefs.exe
           name: securefs-windows-amd64-release
       - name: Upload Logs Always
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ github.job }}-logs
           path: |
@@ -234,44 +234,46 @@ jobs:
     env:
       VCPKG_FORCE_DOWNLOADED_BINARIES: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: checkout-vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ${{ github.workspace }}/vcpkg
           repository: microsoft/vcpkg
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
       - name: cache-vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
           key: release-freebsd-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
-      - name: Test in FreeBSD
-        id: freebsd
-        uses: cross-platform-actions/action@v0.27.0
+      - name: Start FreeBSD VM
+        uses: cross-platform-actions/action@v1
         with:
           environment_variables: GITHUB_TOKEN VCPKG_ROOT
           operating_system: freebsd
           version: '14.2'
           shell: bash
-          run: |
-            sudo pkg upgrade -y
-            sudo pkg install -y cmake git python311 zip curl pkgconf ninja fusefs-libs patchelf
-            if ! sudo kldstat -m fusefs > /dev/null 2>&1; then
-               sudo kldload fusefs
-            fi
-            export LD_LIBRARY_PATH=/usr/local/lib
-            LDFLAGS="-Wl,-rpath,/usr/local/lib" sh $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
-            cd ${{ github.workspace }} && python3.11 build.py --enable_unit_test --vcpkg_root=$VCPKG_ROOT --build_root=./build --lto
+      - name: Test in FreeBSD
+        id: freebsd
+        shell: cpa.sh {0}
+        run: |
+          sudo pkg upgrade -y
+          sudo pkg install -y cmake git python311 zip curl pkgconf ninja fusefs-libs patchelf
+          if ! sudo kldstat -m fusefs > /dev/null 2>&1; then
+             sudo kldload fusefs
+          fi
+          export LD_LIBRARY_PATH=/usr/local/lib
+          LDFLAGS="-Wl,-rpath,/usr/local/lib" sh $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
+          cd ${{ github.workspace }} && python3.11 build.py --enable_unit_test --vcpkg_root=$VCPKG_ROOT --build_root=./build --lto
       - name: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           path: ${{ github.workspace }}/build/securefs
           name: securefs-freebsd-amd64-release
       - name: Upload Logs Always
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ github.job }}-logs
           path: |

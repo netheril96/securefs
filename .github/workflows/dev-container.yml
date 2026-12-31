@@ -44,7 +44,7 @@ jobs:
             preset: dev-debug
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set image name
         run: |
@@ -52,7 +52,7 @@ jobs:
           echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/vcpkg-binary-cache
           key: dev-container-vcpkg-${{ matrix.arch }}-${{ hashFiles('Containerfile.dev', 'vcpkg.json', 'overlay_triplets/x64-linux-asan.cmake') }}
