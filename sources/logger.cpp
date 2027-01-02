@@ -54,10 +54,10 @@ Logger::Logger(FILE* fp, bool close_on_exit)
     m_console_color = ConsoleColourSetter::create_setter(m_fp);
 }
 
-void Logger::prelog(LoggingLevel level, const char* funcsig, int lineno) noexcept
+bool Logger::prelog(LoggingLevel level, const char* funcsig, int lineno) noexcept
 {
     if (!m_fp || level < this->get_level())
-        return;
+        return false;
 
     struct tm now{};
     int now_ns = 0;
@@ -92,6 +92,7 @@ void Logger::prelog(LoggingLevel level, const char* funcsig, int lineno) noexcep
             now_ns,
             funcsig,
             lineno);
+    return true;
 }
 
 void Logger::postlog(LoggingLevel level) noexcept
@@ -111,9 +112,8 @@ void Logger::log_v2(LoggingLevel level,
                     int lineno,
                     absl::FunctionRef<void(std::FILE*)> output_fun)
 {
-    if (!m_fp || level < this->get_level())
+    if (!prelog(level, funcsig, lineno))
         return;
-    prelog(level, funcsig, lineno);
     DEFER(postlog(level));
     try
     {

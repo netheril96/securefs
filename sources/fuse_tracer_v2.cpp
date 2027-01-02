@@ -186,9 +186,8 @@ void FuseTracer::print_function_starts(Logger* logger,
 {
     try
     {
-        if (logger && logger->get_level() <= LoggingLevel::kLogTrace)
+        if (logger && logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno))
         {
-            logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno);
             DEFER(logger->postlog(LoggingLevel::kLogTrace));
 
             fputs("Function starts with arguments ", logger->m_fp);
@@ -209,9 +208,8 @@ void FuseTracer::print_function_returns(Logger* logger,
 {
     try
     {
-        if (logger && logger->get_level() <= LoggingLevel::kLogTrace)
+        if (logger && logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno))
         {
-            logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno);
             DEFER(logger->postlog(LoggingLevel::kLogTrace));
 
             fputs("Function ends with arguments ", logger->m_fp);
@@ -248,9 +246,8 @@ void FuseTracer::print_function_exception(Logger* logger,
                 return;
             }
         }
-        if (logger->get_level() <= LoggingLevel::kLogError)
+        if (logger->prelog(LoggingLevel::kLogError, funcsig, lineno))
         {
-            logger->prelog(LoggingLevel::kLogError, funcsig, lineno);
             DEFER(logger->postlog(LoggingLevel::kLogError));
 
             fputs("Function fails with arguments ", logger->m_fp);
@@ -276,9 +273,8 @@ void FuseTracer::print_function_unknown_exception(Logger* logger,
 {
     try
     {
-        if (logger && logger->get_level() <= LoggingLevel::kLogError)
+        if (logger && logger->prelog(LoggingLevel::kLogError, funcsig, lineno))
         {
-            logger->prelog(LoggingLevel::kLogError, funcsig, lineno);
             DEFER(logger->postlog(LoggingLevel::kLogError));
 
             fputs("Function fails with arguments ", logger->m_fp);

@@ -4,6 +4,7 @@
 #include <absl/functional/function_ref.h>
 #include <absl/strings/str_format.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <stdio.h>
@@ -36,14 +37,14 @@ class Logger
     friend class trace::FuseTracer;
 
 private:
-    LoggingLevel m_level;
+    std::atomic<LoggingLevel> m_level;
     FILE* m_fp;
     std::unique_ptr<ConsoleColourSetter> m_console_color;
     bool m_close_on_exit;
 
     explicit Logger(FILE* fp, bool close_on_exit);
 
-    void prelog(LoggingLevel level, const char* funcsig, int lineno) noexcept;
+    bool prelog(LoggingLevel level, const char* funcsig, int lineno) noexcept;
     void postlog(LoggingLevel level) noexcept;
 
     void log_v2(LoggingLevel level,
@@ -70,8 +71,8 @@ public:
                [&](std::FILE* fp) { absl::FPrintF(fp, fms, std::forward<Args>(args)...); });
     }
 
-    LoggingLevel get_level() const noexcept { return m_level; }
-    void set_level(LoggingLevel lvl) noexcept { m_level = lvl; }
+    LoggingLevel get_level() const noexcept { return m_level.load(std::memory_order_relaxed); }
+    void set_level(LoggingLevel lvl) noexcept { m_level.store(lvl, std::memory_order_relaxed); }
 
     ~Logger();
 };
