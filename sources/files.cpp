@@ -139,17 +139,21 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
         throwInvalidArgumentException("Max padding size exceeds 64 MiB");
     }
     warn_if_key_not_random(key_, __FILE__, __LINE__);
-    std::array<key_type, 4> generated_keys;
-    static_assert(sizeof(generated_keys) == 4 * KEY_LENGTH,
-                  "generated_keys must be tightly packed");
+    PODArray<byte, 4 * KEY_LENGTH> raw_keys;
+    const size_t num_keys = max_padding_size > 0 ? 4 : 3;
     hkdf(key_.data(),
          key_.size(),
          nullptr,
          0,
          id_.data(),
          id_.size(),
-         generated_keys.data()->data(),
-         max_padding_size > 0 ? 4 * KEY_LENGTH : 3 * KEY_LENGTH);
+         raw_keys.data(),
+         num_keys * KEY_LENGTH);
+    std::array<key_type, 4> generated_keys;
+    for (size_t i = 0; i < num_keys; ++i)
+    {
+        memcpy(generated_keys[i].data(), raw_keys.data() + i * KEY_LENGTH, KEY_LENGTH);
+    }
     auto crypt = make_cryptstream_aes_gcm(std::static_pointer_cast<StreamBase>(data_stream),
                                           std::static_pointer_cast<StreamBase>(meta_stream),
                                           generated_keys[0],
@@ -174,8 +178,7 @@ FileBase::FileBase(std::shared_ptr<FileStream> data_stream,
 
     if (max_padding_size > 0)
     {
-        warn_if_key_not_random(
-            generated_keys.data()->data(), sizeof(generated_keys), __FILE__, __LINE__);
+        warn_if_key_not_random(raw_keys.data(), raw_keys.size(), __FILE__, __LINE__);
         auto padding_size = big_endian_modulo(generated_keys[3], max_padding_size + 1);
         m_stream = std::make_shared<PaddedStream>(std::move(m_stream), padding_size, mode);
     }
