@@ -858,6 +858,147 @@ namespace
                 CHECK(page[i] == 0);
             }
         }
+
+        SUBCASE("Corrupted nodes fail with CorruptedDirectoryException during remove/rebalance")
+        {
+            // Helper: build a valid 2-level tree (root on page 2, left leaf on page 0, right leaf
+            // on page 1) and then corrupt specific pages before calling remove_entry.
+            auto make_two_level_tree = [&]()
+            {
+                auto data = std::make_shared<testing::MemoryFileStream>();
+                auto meta = std::make_shared<testing::MemoryFileStream>();
+                {
+                    auto dir = make_mem_btree(data, meta);
+                    FileLockGuard lg(*dir);
+                    for (int i = 0; i < 20; ++i)
+                    {
+                        REQUIRE(dir->add_entry(absl::StrFormat("k_%02d", i),
+                                               make_test_id(static_cast<uint32_t>(i + 1)),
+                                               RegularFile::class_type()));
+                    }
+                    dir->flush();
+                }
+                return std::make_pair(data, meta);
+            };
+
+            // 1. Empty left leaf when deleting separator from internal root
+            // (replace_with_sub_entry)
+            {
+                auto [data, meta] = make_two_level_tree();
+                std::string root_entry;
+                {
+                    auto raw = make_mem_raw(data, meta);
+                    FileLockGuard lg(*raw);
+                    BtreeNode root(INVALID_PAGE, 2);
+                    read_page_node(*raw, 2, root);
+                    REQUIRE_FALSE(root.is_leaf());
+                    root_entry = root.entries().front().filename;
+
+                    BtreeNode empty_leaf(2, root.children().front());
+                    write_page_node(*raw, root.children().front(), empty_leaf);
+                    raw->flush();
+                }
+                auto dir = make_mem_btree(data, meta);
+                FileLockGuard lg(*dir);
+                id_type got_id{};
+                int got_type = 0;
+                CHECK_THROWS_AS(dir->remove_entry(root_entry, got_id, got_type),
+                                CorruptedDirectoryException);
+            }
+
+            // 2. Non-root leaf becomes empty during balance_up
+            {
+                auto [data, meta] = make_two_level_tree();
+                {
+                    auto raw = make_mem_raw(data, meta);
+                    FileLockGuard lg(*raw);
+                    BtreeNode root(INVALID_PAGE, 2);
+                    read_page_node(*raw, 2, root);
+                    const uint32_t lpage = root.children().front();
+                    BtreeNode one_entry_leaf(2, lpage);
+                    one_entry_leaf.mutable_entries().push_back(
+                        DirEntry{"k_00", make_test_id(1), RegularFile::class_type()});
+                    write_page_node(*raw, lpage, one_entry_leaf);
+                    raw->flush();
+                }
+                auto dir = make_mem_btree(data, meta);
+                FileLockGuard lg(*dir);
+                id_type got_id{};
+                int got_type = 0;
+                CHECK_THROWS_AS(dir->remove_entry("k_00", got_id, got_type),
+                                CorruptedDirectoryException);
+            }
+
+            // 3. Duplicate child page IDs in parent (find_sibling self-aliasing guard)
+            {
+                auto [data, meta] = make_two_level_tree();
+                {
+                    auto raw = make_mem_raw(data, meta);
+                    FileLockGuard lg(*raw);
+                    BtreeNode root(INVALID_PAGE, 2);
+                    read_page_node(*raw, 2, root);
+                    const uint32_t lpage = root.children().front();
+                    root.mutable_children().assign(root.children().size(), lpage);
+                    write_page_node(*raw, 2, root);
+
+                    BtreeNode small_leaf(2, lpage);
+                    small_leaf.mutable_entries().push_back(
+                        DirEntry{"k_00", make_test_id(1), RegularFile::class_type()});
+                    small_leaf.mutable_entries().push_back(
+                        DirEntry{"k_01", make_test_id(2), RegularFile::class_type()});
+                    write_page_node(*raw, lpage, small_leaf);
+                    raw->flush();
+                }
+                auto dir = make_mem_btree(data, meta);
+                FileLockGuard lg(*dir);
+                id_type got_id{};
+                int got_type = 0;
+                CHECK_THROWS_AS(dir->remove_entry("k_00", got_id, got_type),
+                                CorruptedDirectoryException);
+            }
+
+            // 4. Sibling leaf/internal mismatch during rotate
+            {
+                auto [data, meta] = make_two_level_tree();
+                {
+                    auto raw = make_mem_raw(data, meta);
+                    FileLockGuard lg(*raw);
+                    BtreeNode root(INVALID_PAGE, 2);
+                    read_page_node(*raw, 2, root);
+                    const uint32_t lpage = root.children().at(0);
+                    const uint32_t rpage = root.children().at(1);
+
+                    // Left leaf has 6 entries -> deleting one triggers balance_up -> rotate
+                    // because right sibling has 10 entries (5 + 10 >= BTREE_MAX_NUM_ENTRIES).
+                    BtreeNode lnode(2, lpage);
+                    for (int i = 0; i < 6; ++i)
+                    {
+                        lnode.mutable_entries().push_back(DirEntry{absl::StrFormat("k_%02d", i),
+                                                                   make_test_id(i + 1),
+                                                                   RegularFile::class_type()});
+                    }
+                    write_page_node(*raw, lpage, lnode);
+
+                    // Corrupt right sibling to have 10 entries and 1 child (non-leaf mismatch)
+                    BtreeNode rnode(2, rpage);
+                    for (int i = 10; i < 20; ++i)
+                    {
+                        rnode.mutable_entries().push_back(DirEntry{absl::StrFormat("k_%02d", i),
+                                                                   make_test_id(i + 1),
+                                                                   RegularFile::class_type()});
+                    }
+                    rnode.mutable_children().push_back(0);
+                    write_page_node(*raw, rpage, rnode);
+                    raw->flush();
+                }
+                auto dir = make_mem_btree(data, meta);
+                FileLockGuard lg(*dir);
+                id_type got_id{};
+                int got_type = 0;
+                CHECK_THROWS_AS(dir->remove_entry("k_00", got_id, got_type),
+                                CorruptedDirectoryException);
+            }
+        }
     }
 
 }    // namespace

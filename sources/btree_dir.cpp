@@ -81,6 +81,7 @@ static byte* write_little_endian_and_forward(const T& value, byte* buffer, const
 template <class Container>
 static void slice(Container& c1, Container& c2, size_t index)
 {
+    dir_check(&c1 != &c2 && index <= c1.size());
     typedef std::move_iterator<typename Container::iterator> iterator;
     c2.assign(iterator(c1.begin() + index), iterator(c1.end()));
     c1.erase(c1.begin() + index, c1.end());
@@ -89,6 +90,7 @@ static void slice(Container& c1, Container& c2, size_t index)
 template <class Container>
 static void steal(Container& c1, Container& c2)
 {
+    dir_check(&c1 != &c2);
     typedef std::move_iterator<typename Container::iterator> iterator;
     c1.insert(c1.end(), iterator(c2.begin()), iterator(c2.end()));
 }
@@ -96,6 +98,7 @@ static void steal(Container& c1, Container& c2)
 template <class Container>
 static void steal(Container& c1, const Container& c2)
 {
+    dir_check(&c1 != &c2);
     c1.insert(c1.end(), c2.begin(), c2.end());
 }
 
@@ -463,6 +466,7 @@ void BtreeDirectory::adjust_children_in_cache(BtreeNode* n, uint32_t parent)
 // This function assumes that every parent node of n is already in the cache
 void BtreeDirectory::insert_and_balance(BtreeNode* n, Entry e, uint32_t additional_child, int depth)
 {
+    dir_check(n != nullptr);
     dir_check(depth < BTREE_MAX_DEPTH);
     auto iter = std::lower_bound(
         n->mutable_entries().begin(), n->mutable_entries().end(), e, dir_entry_cmp());
@@ -473,6 +477,7 @@ void BtreeDirectory::insert_and_balance(BtreeNode* n, Entry e, uint32_t addition
     if (n->entries().size() > BTREE_MAX_NUM_ENTRIES)
     {
         Node* sibling = retrieve_node(n->parent_page_number(), allocate_page());
+        dir_check(sibling != n);
         auto middle_index = n->entries().size() / 2 - 1;
         e = std::move(n->mutable_entries()[middle_index]);
         if (!n->is_leaf())
@@ -486,6 +491,7 @@ void BtreeDirectory::insert_and_balance(BtreeNode* n, Entry e, uint32_t addition
         {
             auto new_root_page = allocate_page();
             Node* root = retrieve_node(INVALID_PAGE, new_root_page);
+            dir_check(root != n && root != sibling);
             root->mutable_children().push_back(n->page_number());
             root->mutable_children().push_back(sibling->page_number());
             root->mutable_entries().push_back(std::move(e));
@@ -495,10 +501,9 @@ void BtreeDirectory::insert_and_balance(BtreeNode* n, Entry e, uint32_t addition
         }
         else
         {
-            insert_and_balance(retrieve_existing_node(n->parent_page_number()),
-                               std::move(e),
-                               sibling->page_number(),
-                               depth + 1);
+            Node* parent = retrieve_existing_node(n->parent_page_number());
+            dir_check(parent != nullptr);
+            insert_and_balance(parent, std::move(e), sibling->page_number(), depth + 1);
         }
     }
 }
@@ -513,9 +518,18 @@ BtreeNode* BtreeDirectory::replace_with_sub_entry(BtreeNode* n, ptrdiff_t index,
     }
     else
     {
+        dir_check(index >= 0 && static_cast<size_t>(index) < n->children().size()
+                  && static_cast<size_t>(index) < n->entries().size());
         Node* lchild = retrieve_node(n->page_number(), n->children().at(index));
+        int cur_depth = depth + 1;
         while (!lchild->is_leaf())
+        {
+            dir_check(cur_depth < BTREE_MAX_DEPTH);
+            dir_check(!lchild->children().empty());
             lchild = retrieve_node(lchild->page_number(), lchild->children().back());
+            ++cur_depth;
+        }
+        dir_check(!lchild->entries().empty());
         n->mutable_entries().at(index) = std::move(lchild->mutable_entries().back());
         lchild->mutable_entries().pop_back();
         return lchild;
@@ -538,17 +552,24 @@ std::pair<ptrdiff_t, BtreeNode*> BtreeDirectory::find_sibling(const BtreeNode* p
     auto iter = std::find(child_indices.begin(), child_indices.end(), node->page_number());
     auto index = iter - child_indices.begin();
     dir_check(iter != child_indices.end());
+    dir_check(child_indices.size() >= 2);
 
-    if (iter + 1 == child_indices.end())
-        return std::make_pair(
-            index - 1, retrieve_node(parent->page_number(), parent->children().at(index - 1)));
-
-    return std::make_pair(index,
-                          retrieve_node(parent->page_number(), parent->children().at(index + 1)));
+    const bool is_last = (iter + 1 == child_indices.end());
+    const ptrdiff_t entry_index = is_last ? (index - 1) : index;
+    const ptrdiff_t sibling_child_index = is_last ? (index - 1) : (index + 1);
+    BtreeNode* sibling = retrieve_node(
+        parent->page_number(), parent->children().at(static_cast<size_t>(sibling_child_index)));
+    dir_check(sibling != node);
+    return std::make_pair(entry_index, sibling);
 }
 
 void BtreeDirectory::rotate(BtreeNode* left, BtreeNode* right, Entry& separator)
 {
+    dir_check(left != right);
+    const bool left_is_leaf = left->is_leaf();
+    const bool right_is_leaf = right->is_leaf();
+    dir_check(left_is_leaf == right_is_leaf);
+
     std::vector<Entry> temp_entries;
     temp_entries.reserve(left->entries().size() + right->entries().size() + 1);
 
@@ -565,13 +586,14 @@ void BtreeDirectory::rotate(BtreeNode* left, BtreeNode* right, Entry& separator)
     right->mutable_entries().assign(entry_move_iterator(temp_entries.begin() + middle + 1),
                                     entry_move_iterator(temp_entries.end()));
 
-    if (!left->children().empty() && !right->children().empty())
+    if (!left_is_leaf)
     {
         std::vector<uint32_t> temp_children;
         temp_children.reserve(left->children().size() + right->children().size());
         steal(temp_children, left->children());
         steal(temp_children, right->children());
 
+        dir_check(middle + 1 <= temp_children.size());
         left->mutable_children().assign(temp_children.begin(), temp_children.begin() + middle + 1);
         right->mutable_children().assign(temp_children.begin() + middle + 1, temp_children.end());
         adjust_children_in_cache(left);
@@ -584,11 +606,16 @@ void BtreeDirectory::merge(BtreeNode* left,
                            BtreeNode* parent,
                            ptrdiff_t entry_index)
 {
+    dir_check(left != right && left != parent && right != parent);
+    dir_check(left->is_leaf() == right->is_leaf());
+    dir_check(entry_index >= 0 && static_cast<size_t>(entry_index) < parent->entries().size());
+    auto child_iter = std::find(
+        parent->mutable_children().begin(), parent->mutable_children().end(), right->page_number());
+    dir_check(child_iter != parent->mutable_children().end());
+
     left->mutable_entries().push_back(std::move(parent->mutable_entries().at(entry_index)));
     securefs::erase(parent->mutable_entries(), entry_index);
-    parent->mutable_children().erase(std::find(parent->mutable_children().begin(),
-                                               parent->mutable_children().end(),
-                                               right->page_number()));
+    parent->mutable_children().erase(child_iter);
     steal(left->mutable_entries(), right->mutable_entries());
     this->adjust_children_in_cache(right, left->page_number());
     steal(left->mutable_children(), right->mutable_children());
@@ -617,6 +644,9 @@ void BtreeDirectory::balance_up(BtreeNode* n, int depth)
     ptrdiff_t entry_index;
     BtreeNode* sibling;
     std::tie(entry_index, sibling) = find_sibling(parent, n);
+    dir_check(sibling != n);
+    dir_check(!n->entries().empty() && !sibling->entries().empty());
+    dir_check(entry_index >= 0 && static_cast<size_t>(entry_index) < parent->entries().size());
 
     if (n->entries().size() + sibling->entries().size() < BTREE_MAX_NUM_ENTRIES)
     {
