@@ -817,7 +817,7 @@ native_string_type OSService::concat_and_norm(std::string_view base_dir, std::st
             absl::StrCat("base_dir must be an absolute path, yet we received ", base_dir));
     }
     std::vector<char> buffer;
-    buffer.reserve(2 * (base_dir.size() + path.size()) + 15);
+    buffer.reserve(base_dir.size() + path.size() + 1);
     buffer.insert(buffer.end(), base_dir.begin(), base_dir.end());
     buffer.push_back('\\');
     buffer.insert(buffer.end(), path.begin(), path.end());
@@ -856,24 +856,22 @@ native_string_type OSService::concat_and_norm(std::string_view base_dir, std::st
             pieces.push_back(p);
         }
     }
-    size_t offset = buffer.size();
-
+    std::string normalized;
+    normalized.reserve(base_dir.size() + path.size() + 8);
     if (!has_long_path_prefix)
     {
-        buffer.push_back('\\');
-        buffer.push_back('\\');
-        buffer.push_back('?');
+        normalized.append(R"(\\?)");
     }
     else
     {
-        buffer.push_back('\\');
+        normalized.push_back('\\');
     }
     for (std::string_view p : pieces)
     {
-        buffer.push_back('\\');
-        buffer.insert(buffer.end(), p.begin(), p.end());
+        normalized.push_back('\\');
+        normalized.append(p);
     }
-    return widen_string(std::string_view(buffer.data() + offset, buffer.size() - offset));
+    return widen_string(normalized);
 }
 
 OSService::OSService(const std::string& path)
