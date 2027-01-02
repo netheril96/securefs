@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -241,6 +242,19 @@ namespace
 #else
         REQUIRE(contains_option_pair(args, "-o", "big_writes"));
 #endif
+
+        SUBCASE("attr_timeout rejects negative and overflow-inducing values")
+        {
+            FuseArgsInputs bad = inputs;
+            bad.attr_timeout = -1;
+            REQUIRE_THROWS_AS(build_fuse_args(bad), InvalidArgumentException);
+
+            bad.attr_timeout = std::numeric_limits<int>::max() / 1000 + 1;
+            REQUIRE_THROWS_AS(build_fuse_args(bad), InvalidArgumentException);
+
+            bad.attr_timeout = std::numeric_limits<int>::max() / 1000;
+            REQUIRE_NOTHROW(build_fuse_args(bad));
+        }
     }
 
     TEST_CASE("format_params_info masks and unmasks FullFormatParams and LiteFormatParams")

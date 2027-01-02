@@ -6,6 +6,8 @@
 #include <absl/strings/str_format.h>
 #include <google/protobuf/util/json_util.h>
 
+#include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace securefs
@@ -158,6 +160,12 @@ MountOptions build_mount_options(const MountOptionInputs& inputs)
 
 std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
 {
+    constexpr int kMaxAttrTimeoutSeconds = std::numeric_limits<int>::max() / 1000;
+    if (inputs.attr_timeout < 0 || inputs.attr_timeout > kMaxAttrTimeoutSeconds)
+    {
+        throwInvalidArgumentException(absl::StrFormat(
+            "attr_timeout (%d) must be in [0, %d]", inputs.attr_timeout, kMaxAttrTimeoutSeconds));
+    }
 #ifdef _WIN32
     const bool network_mount = is_network_mount(inputs.mount_point);
 #endif
@@ -212,14 +220,15 @@ std::vector<std::string> build_fuse_args(const FuseArgsInputs& inputs)
     {
         fuse_args.emplace_back("--VolumePrefix=" + inputs.mount_point.substr(1));
     }
+    const int64_t attr_timeout_ms = static_cast<int64_t>(inputs.attr_timeout) * 1000;
     fuse_args.emplace_back("-o");
-    fuse_args.emplace_back(absl::StrFormat("FileInfoTimeout=%d", inputs.attr_timeout * 1000));
+    fuse_args.emplace_back(absl::StrFormat("FileInfoTimeout=%d", attr_timeout_ms));
     fuse_args.emplace_back("-o");
-    fuse_args.emplace_back(absl::StrFormat("DirInfoTimeout=%d", inputs.attr_timeout * 1000));
+    fuse_args.emplace_back(absl::StrFormat("DirInfoTimeout=%d", attr_timeout_ms));
     fuse_args.emplace_back("-o");
-    fuse_args.emplace_back(absl::StrFormat("EaTimeout=%d", inputs.attr_timeout * 1000));
+    fuse_args.emplace_back(absl::StrFormat("EaTimeout=%d", attr_timeout_ms));
     fuse_args.emplace_back("-o");
-    fuse_args.emplace_back(absl::StrFormat("VolumeInfoTimeout=%d", inputs.attr_timeout * 1000));
+    fuse_args.emplace_back(absl::StrFormat("VolumeInfoTimeout=%d", attr_timeout_ms));
 #else
     fuse_args.emplace_back("-o");
     fuse_args.emplace_back("big_writes");
