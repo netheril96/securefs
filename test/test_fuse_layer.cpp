@@ -852,11 +852,15 @@ namespace
                                                    {},
                                                    logger.get())
                     == -EPERM);
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { throw 42; }, "unknown_op", __LINE__, {}, logger.get())
+                    == -EIO);
 
             const std::string log = testing::read_all_file(*tmp_os, "errno.log");
             REQUIRE(log.find("vfs_op") == std::string::npos);
             REQUIRE(log.find("posix_op") != std::string::npos);
             REQUIRE(log.find("std_op") != std::string::npos);
+            REQUIRE(log.find("unknown_op") != std::string::npos);
         }
 
         SUBCASE("nullptr logger is safe on normal return and exception")

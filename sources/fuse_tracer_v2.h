@@ -48,14 +48,14 @@ private:
                                       const char* funcsig,
                                       int lineno,
                                       const WrappedFuseArg* args,
-                                      size_t arg_size);
+                                      size_t arg_size) noexcept;
 
     static void print_function_returns(Logger* logger,
                                        const char* funcsig,
                                        int lineno,
                                        const WrappedFuseArg* args,
                                        size_t arg_size,
-                                       int rc);
+                                       int rc) noexcept;
 
     static void print_function_exception(Logger* logger,
                                          const char* funcsig,
@@ -63,7 +63,14 @@ private:
                                          const WrappedFuseArg* args,
                                          size_t arg_size,
                                          const std::exception& e,
-                                         int rc);
+                                         int rc) noexcept;
+
+    static void print_function_unknown_exception(Logger* logger,
+                                                 const char* funcsig,
+                                                 int lineno,
+                                                 const WrappedFuseArg* args,
+                                                 size_t arg_size,
+                                                 int rc) noexcept;
 
 public:
     template <class ActualFunction>
@@ -71,7 +78,8 @@ public:
                                    const char* funcsig,
                                    int lineno,
                                    const std::initializer_list<WrappedFuseArg>& args,
-                                   Logger* logger = global_logger.get()) -> decltype(func())
+                                   Logger* logger = global_logger.get()) noexcept
+        -> decltype(func())
     {
         print_function_starts(logger, funcsig, lineno, args.begin(), args.size());
         try
@@ -96,6 +104,13 @@ public:
         {
             int rc = -EPERM;
             print_function_exception(logger, funcsig, lineno, args.begin(), args.size(), e, rc);
+            return rc;
+        }
+        catch (...)
+        {
+            int rc = -EIO;
+            print_function_unknown_exception(
+                logger, funcsig, lineno, args.begin(), args.size(), rc);
             return rc;
         }
     }

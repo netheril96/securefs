@@ -163,16 +163,25 @@ void FuseTracer::print(FILE* fp, const WrappedFuseArg* args, size_t arg_size)
     fputc(')', fp);
 }
 
-void FuseTracer::print_function_starts(
-    Logger* logger, const char* funcsig, int lineno, const WrappedFuseArg* args, size_t arg_size)
+void FuseTracer::print_function_starts(Logger* logger,
+                                       const char* funcsig,
+                                       int lineno,
+                                       const WrappedFuseArg* args,
+                                       size_t arg_size) noexcept
 {
-    if (logger && logger->get_level() <= LoggingLevel::kLogTrace)
+    try
     {
-        logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno);
-        DEFER(logger->postlog(LoggingLevel::kLogTrace));
+        if (logger && logger->get_level() <= LoggingLevel::kLogTrace)
+        {
+            logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno);
+            DEFER(logger->postlog(LoggingLevel::kLogTrace));
 
-        fputs("Function starts with arguments ", logger->m_fp);
-        print(logger->m_fp, args, arg_size);
+            fputs("Function starts with arguments ", logger->m_fp);
+            print(logger->m_fp, args, arg_size);
+        }
+    }
+    catch (...)
+    {
     }
 }
 
@@ -181,16 +190,22 @@ void FuseTracer::print_function_returns(Logger* logger,
                                         int lineno,
                                         const WrappedFuseArg* args,
                                         size_t arg_size,
-                                        int rc)
+                                        int rc) noexcept
 {
-    if (logger && logger->get_level() <= LoggingLevel::kLogTrace)
+    try
     {
-        logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno);
-        DEFER(logger->postlog(LoggingLevel::kLogTrace));
+        if (logger && logger->get_level() <= LoggingLevel::kLogTrace)
+        {
+            logger->prelog(LoggingLevel::kLogTrace, funcsig, lineno);
+            DEFER(logger->postlog(LoggingLevel::kLogTrace));
 
-        fputs("Function ends with arguments ", logger->m_fp);
-        print(logger->m_fp, args, arg_size);
-        absl::FPrintF(logger->m_fp, " and return code %lld", rc);
+            fputs("Function ends with arguments ", logger->m_fp);
+            print(logger->m_fp, args, arg_size);
+            absl::FPrintF(logger->m_fp, " and return code %lld", rc);
+        }
+    }
+    catch (...)
+    {
     }
 }
 
@@ -200,34 +215,65 @@ void FuseTracer::print_function_exception(Logger* logger,
                                           const WrappedFuseArg* args,
                                           size_t arg_size,
                                           const std::exception& e,
-                                          int rc)
+                                          int rc) noexcept
 {
-    if (!logger)
+    try
     {
-        return;
-    }
-    if (logger->get_level() > LoggingLevel::kLogVerbose)
-    {
-        auto ee = dynamic_cast<const ExceptionBase*>(&e);
-        if (ee && ee->error_number() == EEXIST)
+        if (!logger)
         {
-            // "Already exists" is a common error not worth logging.
-            // Only logs it if logging level is verbose enough.
             return;
         }
-    }
-    if (logger->get_level() <= LoggingLevel::kLogError)
-    {
-        logger->prelog(LoggingLevel::kLogError, funcsig, lineno);
-        DEFER(logger->postlog(LoggingLevel::kLogError));
+        if (logger->get_level() > LoggingLevel::kLogVerbose)
+        {
+            auto ee = dynamic_cast<const ExceptionBase*>(&e);
+            if (ee && ee->error_number() == EEXIST)
+            {
+                // "Already exists" is a common error not worth logging.
+                // Only logs it if logging level is verbose enough.
+                return;
+            }
+        }
+        if (logger->get_level() <= LoggingLevel::kLogError)
+        {
+            logger->prelog(LoggingLevel::kLogError, funcsig, lineno);
+            DEFER(logger->postlog(LoggingLevel::kLogError));
 
-        fputs("Function fails with arguments ", logger->m_fp);
-        print(logger->m_fp, args, arg_size);
-        absl::FPrintF(logger->m_fp,
-                      " with return code %d because it encounters exception %s: %s",
-                      rc,
-                      get_type_name(e).get(),
-                      e.what());
+            fputs("Function fails with arguments ", logger->m_fp);
+            print(logger->m_fp, args, arg_size);
+            absl::FPrintF(logger->m_fp,
+                          " with return code %d because it encounters exception %s: %s",
+                          rc,
+                          get_type_name(e).get(),
+                          e.what());
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void FuseTracer::print_function_unknown_exception(Logger* logger,
+                                                  const char* funcsig,
+                                                  int lineno,
+                                                  const WrappedFuseArg* args,
+                                                  size_t arg_size,
+                                                  int rc) noexcept
+{
+    try
+    {
+        if (logger && logger->get_level() <= LoggingLevel::kLogError)
+        {
+            logger->prelog(LoggingLevel::kLogError, funcsig, lineno);
+            DEFER(logger->postlog(LoggingLevel::kLogError));
+
+            fputs("Function fails with arguments ", logger->m_fp);
+            print(logger->m_fp, args, arg_size);
+            absl::FPrintF(
+                logger->m_fp, " with return code %d because it encounters unknown exception", rc);
+        }
+    }
+    catch (...)
+    {
     }
 }
 

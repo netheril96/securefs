@@ -436,12 +436,32 @@ fuse_operations FuseHighLevelOpsBase::build_ops(const FuseHighLevelOpsBase* op)
         enable_if_capable(info, FUSE_CAP_IOCTL_DIR);
 #endif
         auto op = static_cast<FuseHighLevelOpsBase*>(fuse_get_context()->private_data);
-        op->initialize(info);
-        INFO_LOG("Fuse operations initialized");
-        TRACE_LOG("Initalize with fuse op class %s", typeid(*op).name());
+        try
+        {
+            op->initialize(info);
+            INFO_LOG("Fuse operations initialized");
+            TRACE_LOG("Initalize with fuse op class %s", typeid(*op).name());
+        }
+        catch (const std::exception& e)
+        {
+            ERROR_LOG("Fuse init failed with exception: %s", e.what());
+        }
+        catch (...)
+        {
+            ERROR_LOG("Fuse init failed with unknown exception");
+        }
         return op;
     };
-    opt.destroy = [](void* data) { INFO_LOG("Fuse operations destroyed"); };
+    opt.destroy = [](void* data)
+    {
+        try
+        {
+            INFO_LOG("Fuse operations destroyed");
+        }
+        catch (...)
+        {
+        }
+    };
     opt.statfs = op->has_statfs() ? &FuseHighLevelOpsBase::static_statfs : nullptr;
     opt.getattr = op->has_getattr() ? &FuseHighLevelOpsBase::static_getattr : nullptr;
     opt.fgetattr = op->has_fgetattr() ? &FuseHighLevelOpsBase::static_fgetattr : nullptr;
