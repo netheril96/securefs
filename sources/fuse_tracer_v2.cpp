@@ -121,17 +121,32 @@ void AbslStringify(Sink& sink, const RedactedRawBuffer& value)
     absl::Format(&sink, "<buffer at %p with size %d>", value.data, value.size);
 }
 
-void FuseTracer::print(FILE* fp, const WrappedFuseArg& arg)
+void FuseTracer::print(FILE* fp, const WrappedFuseArg& arg, bool format_outputs)
 {
     absl::FPrintF(fp, "%s=", arg.name);
     std::visit(
-        [fp](auto value)
+        [fp, format_outputs](auto value)
         {
-            if constexpr (std::is_convertible_v<decltype(value), fuse_fill_dir_t>)
+            using T = decltype(value);
+            if constexpr (std::is_convertible_v<T, fuse_fill_dir_t>)
             {
                 absl::FPrintF(fp, "%p", value);
             }
-            else if constexpr (std::is_pointer_v<decltype(value)>)
+            else if constexpr (std::is_same_v<T, const fuse_stat*>
+                               || std::is_same_v<T, const fuse_statvfs*>)
+            {
+                // fuse_stat* and fuse_statvfs* are pure output parameters; only dereference them
+                // after the FUSE handler succeeds (rc == 0) to avoid reading indeterminate fields.
+                if (value == nullptr || !format_outputs)
+                {
+                    absl::FPrintF(fp, "%p", static_cast<const void*>(value));
+                }
+                else
+                {
+                    absl::FPrintF(fp, "%v", Wrapped<T>{value});
+                }
+            }
+            else if constexpr (std::is_pointer_v<T>)
             {
                 if (value == nullptr)
                 {
@@ -139,7 +154,7 @@ void FuseTracer::print(FILE* fp, const WrappedFuseArg& arg)
                 }
                 else
                 {
-                    absl::FPrintF(fp, "%v", Wrapped<decltype(value)>{value});
+                    absl::FPrintF(fp, "%v", Wrapped<T>{value});
                 }
             }
             else
@@ -149,7 +164,7 @@ void FuseTracer::print(FILE* fp, const WrappedFuseArg& arg)
         },
         arg.value);
 }
-void FuseTracer::print(FILE* fp, const WrappedFuseArg* args, size_t arg_size)
+void FuseTracer::print(FILE* fp, const WrappedFuseArg* args, size_t arg_size, bool format_outputs)
 {
     fputc('(', fp);
     for (size_t i = 0; i < arg_size; ++i)
@@ -158,7 +173,7 @@ void FuseTracer::print(FILE* fp, const WrappedFuseArg* args, size_t arg_size)
         {
             fputs(", ", fp);
         }
-        print(fp, args[i]);
+        print(fp, args[i], format_outputs);
     }
     fputc(')', fp);
 }
@@ -177,7 +192,7 @@ void FuseTracer::print_function_starts(Logger* logger,
             DEFER(logger->postlog(LoggingLevel::kLogTrace));
 
             fputs("Function starts with arguments ", logger->m_fp);
-            print(logger->m_fp, args, arg_size);
+            print(logger->m_fp, args, arg_size, /*format_outputs=*/false);
         }
     }
     catch (...)
@@ -200,7 +215,7 @@ void FuseTracer::print_function_returns(Logger* logger,
             DEFER(logger->postlog(LoggingLevel::kLogTrace));
 
             fputs("Function ends with arguments ", logger->m_fp);
-            print(logger->m_fp, args, arg_size);
+            print(logger->m_fp, args, arg_size, /*format_outputs=*/rc == 0);
             absl::FPrintF(logger->m_fp, " and return code %lld", rc);
         }
     }
@@ -239,7 +254,7 @@ void FuseTracer::print_function_exception(Logger* logger,
             DEFER(logger->postlog(LoggingLevel::kLogError));
 
             fputs("Function fails with arguments ", logger->m_fp);
-            print(logger->m_fp, args, arg_size);
+            print(logger->m_fp, args, arg_size, /*format_outputs=*/false);
             absl::FPrintF(logger->m_fp,
                           " with return code %d because it encounters exception %s: %s",
                           rc,
@@ -267,7 +282,7 @@ void FuseTracer::print_function_unknown_exception(Logger* logger,
             DEFER(logger->postlog(LoggingLevel::kLogError));
 
             fputs("Function fails with arguments ", logger->m_fp);
-            print(logger->m_fp, args, arg_size);
+            print(logger->m_fp, args, arg_size, /*format_outputs=*/false);
             absl::FPrintF(
                 logger->m_fp, " with return code %d because it encounters unknown exception", rc);
         }

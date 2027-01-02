@@ -41,8 +41,8 @@ struct WrappedFuseArg
 class FuseTracer
 {
 private:
-    static void print(FILE* fp, const WrappedFuseArg& arg);
-    static void print(FILE* fp, const WrappedFuseArg* args, size_t arg_size);
+    static void print(FILE* fp, const WrappedFuseArg& arg, bool format_outputs);
+    static void print(FILE* fp, const WrappedFuseArg* args, size_t arg_size, bool format_outputs);
 
     static void print_function_starts(Logger* logger,
                                       const char* funcsig,

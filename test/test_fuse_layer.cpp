@@ -1007,6 +1007,36 @@ namespace
             REQUIRE(log.find("st_size=128") != std::string::npos);
             REQUIRE(log.find("f_bsize=4096") != std::string::npos);
         }
+
+        SUBCASE("output structs are not dereferenced on entry or failure")
+        {
+            const std::string out_path = tmp.path() + "/out_params.log";
+            auto logger = Logger::create_file_logger(out_path);
+            logger->set_level(LoggingLevel::kLogTrace);
+
+            fuse_stat uninit_st;
+            fuse_statvfs uninit_svfs;
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { return -ENOENT; },
+                        "getattr_fail",
+                        __LINE__,
+                        {{"st", {static_cast<const fuse_stat*>(&uninit_st)}},
+                         {"svfs", {static_cast<const fuse_statvfs*>(&uninit_svfs)}}},
+                        logger.get())
+                    == -ENOENT);
+            REQUIRE(trace::FuseTracer::traced_call(
+                        []() -> int { throw POSIXException(EIO, "boom"); },
+                        "getattr_throw",
+                        __LINE__,
+                        {{"st", {static_cast<const fuse_stat*>(&uninit_st)}},
+                         {"svfs", {static_cast<const fuse_statvfs*>(&uninit_svfs)}}},
+                        logger.get())
+                    == -EIO);
+
+            const std::string log = testing::read_all_file(*tmp_os, "out_params.log");
+            REQUIRE(log.find("st_size=") == std::string::npos);
+            REQUIRE(log.find("f_bsize=") == std::string::npos);
+        }
     }
 }    // namespace
 }    // namespace securefs
