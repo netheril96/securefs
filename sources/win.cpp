@@ -509,9 +509,11 @@ static void stat_file_handle(HANDLE hd, fuse_stat* st)
     st->st_gid = securefs::OSService::getgid();
     st->st_dev = info.dwVolumeSerialNumber;
     st->st_ino = convert_dword_pair(info.nFileIndexLow, info.nFileIndexHigh);
-    st->st_size = convert_dword_pair(info.nFileSizeLow, info.nFileSizeHigh);
+    const uint64_t file_size = convert_dword_pair(info.nFileSizeLow, info.nFileSizeHigh);
+    st->st_size = static_cast<decltype(st->st_size)>(file_size);
     st->st_blksize = 4096;
-    st->st_blocks = (st->st_size + 4095) / 4096 * (4096 / 512);
+    st->st_blocks = static_cast<decltype(st->st_blocks)>(
+        (file_size / 4096 + (file_size % 4096 != 0 ? 1 : 0)) * (4096 / 512));
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     {
         st->st_mode = S_IFLNK | 0777;
