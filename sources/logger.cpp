@@ -59,7 +59,7 @@ void Logger::prelog(LoggingLevel level, const char* funcsig, int lineno) noexcep
     if (!m_fp || level < this->get_level())
         return;
 
-    struct tm now;
+    struct tm now{};
     int now_ns = 0;
     OSService::get_current_time_in_tm(&now, &now_ns);
 

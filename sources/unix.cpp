@@ -507,7 +507,10 @@ int64_t OSService::raise_fd_limit() noexcept
 
 void OSService::get_current_time(fuse_timespec& current_time)
 {
-    clock_gettime(CLOCK_REALTIME, &current_time);
+    if (clock_gettime(CLOCK_REALTIME, &current_time) != 0)
+    {
+        current_time = {};
+    }
 }
 
 bool OSService::is_process_running(pid_t pid)
@@ -659,10 +662,12 @@ void OSService::read_password_no_confirmation(const char* prompt,
 
 void OSService::get_current_time_in_tm(struct tm* tm, int* nanoseconds)
 {
-    timespec now;
+    timespec now{};
     get_current_time(now);
-    if (tm)
-        gmtime_r(&now.tv_sec, tm);
+    if (tm && !gmtime_r(&now.tv_sec, tm))
+    {
+        *tm = {};
+    }
     if (nanoseconds)
         *nanoseconds = static_cast<int>(now.tv_nsec);
 }

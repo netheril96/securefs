@@ -1230,11 +1230,17 @@ void OSService::get_current_time(fuse_timespec& current_time)
 
 void OSService::get_current_time_in_tm(struct tm* tm, int* ns)
 {
-    fuse_timespec spec;
+    fuse_timespec spec{};
     get_current_time(spec);
     time_t tts = spec.tv_sec;
-    gmtime_s(tm, &tts);
-    *ns = spec.tv_nsec;
+    if (tm && gmtime_s(tm, &tts) != 0)
+    {
+        *tm = {};
+    }
+    if (ns)
+    {
+        *ns = static_cast<int>(spec.tv_nsec);
+    }
 }
 
 void OSService::read_password_no_confirmation(const char* prompt,
