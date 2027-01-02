@@ -35,8 +35,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/vcpkg-binary-cache
-          key: release-ubuntu-22.04-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'overlay_triplets/*') }}
+          key: release-ubuntu-22.04-v1-${{ matrix.arch }}-${{ hashFiles('Containerfile.ubuntu', 'vcpkg.json', 'overlay_triplets/*') }}
           restore-keys: |
+            release-ubuntu-22.04-v1-${{ matrix.arch }}-
             release-ubuntu-22.04-${{ matrix.arch }}-
       - name: Ensure vcpkg cache directory
         run: mkdir -p /tmp/vcpkg-binary-cache
@@ -76,8 +77,19 @@ jobs:
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
+    env:
+      SECUREFS_VCPKG_CACHE_VOLUME: /tmp/vcpkg-binary-cache
     steps:
       - uses: actions/checkout@v7
+      - name: Cache vcpkg binary cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vcpkg-binary-cache
+          key: release-alpine-v1-${{ matrix.arch }}-${{ hashFiles('Containerfile', 'vcpkg.json', 'overlay_triplets/*') }}
+          restore-keys: |
+            release-alpine-v1-${{ matrix.arch }}-
+      - name: Ensure vcpkg cache directory
+        run: mkdir -p /tmp/vcpkg-binary-cache
       - name: Build container images
         run: ./scripts/podman-build.sh build
       - name: Extract static binary
@@ -91,6 +103,9 @@ jobs:
         run: ./scripts/podman-build.sh test
       - name: Run integration tests
         run: ./scripts/podman-build.sh test-integration
+      - name: Fix vcpkg cache permissions for actions/cache
+        if: always()
+        run: podman unshare chmod -R a+rX /tmp/vcpkg-binary-cache || true
       - name: Upload Logs Always
         if: always()
         uses: actions/upload-artifact@v7
@@ -238,6 +253,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
+      FREEBSD_VERSION: '14.2'
       VCPKG_FORCE_DOWNLOADED_BINARIES: 1
     steps:
       - uses: actions/checkout@v7
@@ -248,17 +264,22 @@ jobs:
           repository: microsoft/vcpkg
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
+      - name: cache-vcpkg-tool
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/vcpkg/vcpkg
+          key: release-freebsd-${{ env.FREEBSD_VERSION }}-vcpkg-tool-${{ env.VCPKG_VERSION }}
       - name: cache-vcpkg
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
-          key: release-freebsd-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+          key: release-freebsd-${{ env.FREEBSD_VERSION }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
       - name: Start FreeBSD VM
         uses: cross-platform-actions/action@v1
         with:
           environment_variables: GITHUB_TOKEN VCPKG_ROOT
           operating_system: freebsd
-          version: '14.2'
+          version: '${{ env.FREEBSD_VERSION }}'
           shell: bash
       - name: Test in FreeBSD
         id: freebsd
@@ -270,7 +291,13 @@ jobs:
              sudo kldload fusefs
           fi
           export LD_LIBRARY_PATH=/usr/local/lib
-          LDFLAGS="-Wl,-rpath,/usr/local/lib" sh $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
+          export VCPKG_DISABLE_METRICS=1
+          if [ -f "$VCPKG_ROOT/vcpkg" ]; then
+            chmod +x "$VCPKG_ROOT/vcpkg"
+          fi
+          if [ ! -x "$VCPKG_ROOT/vcpkg" ] || ! "$VCPKG_ROOT/vcpkg" --version >/dev/null 2>&1; then
+            LDFLAGS="-Wl,-rpath,/usr/local/lib" sh "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          fi
           cd ${{ github.workspace }} && python3.11 build.py --enable_unit_test --vcpkg_root=$VCPKG_ROOT --build_root=./build --lto
       - name: upload
         uses: actions/upload-artifact@v7
