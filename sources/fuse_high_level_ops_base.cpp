@@ -8,6 +8,7 @@
 
 #include <absl/functional/function_ref.h>
 #include <cerrno>
+#include <cstring>
 #include <memory>
 
 #if __has_include(<sys/ioctl.h>)
@@ -802,7 +803,12 @@ public:
                 throw_runtime_error("Invalid coding for ioctl!!! A programming error!!!");
             }
 #endif
-            *(unsigned*)data = OSService::get_magic_for_mounted_status();
+            if (!data)
+            {
+                return -EFAULT;
+            }
+            const unsigned magic = OSService::get_magic_for_mounted_status();
+            std::memcpy(data, &magic, sizeof(magic));
             TRACE_LOG("Received request for magic status");
             return 0;
         }

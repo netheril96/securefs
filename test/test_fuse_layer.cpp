@@ -515,6 +515,27 @@ namespace
                                     nullptr)
                     == 0);
             REQUIRE(magic == OSService::get_magic_for_mounted_status());
+            REQUIRE(wrapped->vioctl("/",
+                                    static_cast<int>(OSService::get_cmd_for_query_ioctl()),
+                                    nullptr,
+                                    nullptr,
+                                    0,
+                                    nullptr,
+                                    nullptr)
+                    == -EFAULT);
+            // Verify unaligned byte buffer write succeeds without UB
+            char unaligned_buf[sizeof(unsigned) + 1]{};
+            REQUIRE(wrapped->vioctl("/",
+                                    static_cast<int>(OSService::get_cmd_for_query_ioctl()),
+                                    nullptr,
+                                    nullptr,
+                                    0,
+                                    unaligned_buf + 1,
+                                    nullptr)
+                    == 0);
+            unsigned unaligned_magic = 0;
+            std::memcpy(&unaligned_magic, unaligned_buf + 1, sizeof(unaligned_magic));
+            REQUIRE(unaligned_magic == OSService::get_magic_for_mounted_status());
             REQUIRE(shutdown_calls == 0);
             REQUIRE(fake->calls.empty());
 
