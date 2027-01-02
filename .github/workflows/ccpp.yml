@@ -54,11 +54,14 @@ jobs:
           repository: microsoft/vcpkg
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
+      - name: Compute toolchain fingerprint
+        id: toolchain
+        run: python3 scripts/ci_toolchain_fingerprint.py --platform linux
       - name: cache-vcpkg
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
-          key: ccpp-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+          key: ccpp-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_VERSION }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
       - name: build-test
         env:
           CC: clang
@@ -122,11 +125,14 @@ jobs:
           repository: microsoft/vcpkg
           ref: '${{ env.VCPKG_VERSION }}'
           fetch-depth: 1
+      - name: Compute toolchain fingerprint
+        id: toolchain
+        run: python3 scripts/ci_toolchain_fingerprint.py --platform windows
       - name: cache-vcpkg
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/build/vcpkg_installed
-          key: ccpp-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_VERSION }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
+          key: ccpp-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_VERSION }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('vcpkg.json', 'overlay_*/*') }}
       - name: build-test
         run: python3 build.py --clang_cl --enable_unit_test --vcpkg_root=${{ github.workspace }}/vcpkg --build_root=./build --build_type Release
       - name: Upload Logs Always
