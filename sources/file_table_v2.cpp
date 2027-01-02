@@ -96,18 +96,26 @@ FilePtrHolder FileTable::open_as(const id_type& id, int type)
         it != s.cache.end())
     {
         verify_expected_type(**it, type);
-        auto holder = create_holder(*it);
-        auto unique_base = std::move(*it);
+        // Reserve the live_map slot before moving out of cache or creating FilePtrHolder so
+        // an allocation failure cannot trigger UAF or re-entrant locking of s.mu while unwinding.
+        auto [live_it, inserted] = s.live_map.try_emplace(id, nullptr);
+        if (!inserted)
+        {
+            throw_runtime_error("Duplicate live FileBase entry");
+        }
+        live_it->second = std::move(*it);
         s.cache.erase(it);
-        s.live_map.emplace(id, std::move(unique_base));
-        return holder;
+        return create_holder(live_it->second);
     }
     auto [data, meta] = io_->open(id);
     auto unique_base
         = construct(type, std::move(data), std::move(meta), id, StreamOpenMode::kOpenExisting);
-    auto holder = create_holder(unique_base);
-    s.live_map.emplace(id, std::move(unique_base));
-    return holder;
+    auto [live_it, inserted] = s.live_map.emplace(id, std::move(unique_base));
+    if (!inserted)
+    {
+        throw_runtime_error("Duplicate live FileBase entry");
+    }
+    return create_holder(live_it->second);
 }
 FileTable::Shard& FileTable::find_shard(const id_type& id)
 {
@@ -125,9 +133,12 @@ FilePtrHolder FileTable::create_as(int type)
     LockGuard<Mutex> lg(s.mu);
     auto [data, meta] = io_->create(id);
     auto fp = construct(type, std::move(data), std::move(meta), id, StreamOpenMode::kCreateNew);
-    auto holder = create_holder(fp);
-    s.live_map.emplace(id, std::move(fp));
-    return holder;
+    auto [live_it, inserted] = s.live_map.emplace(id, std::move(fp));
+    if (!inserted)
+    {
+        throw_runtime_error("Duplicate live FileBase entry");
+    }
+    return create_holder(live_it->second);
 }
 std::unique_ptr<FileBase> FileTable::construct(int type,
                                                std::shared_ptr<FileStream> data_stream,
