@@ -31,7 +31,7 @@ template <class T>
 static const byte* read_and_forward(const byte* buffer, const byte* end, T& value)
 {
     static_assert(std::is_trivially_copyable<T>::value, "value must be trivially copyable");
-    dir_check(buffer + sizeof(value) <= end);
+    dir_check(buffer <= end && static_cast<size_t>(end - buffer) >= sizeof(value));
     memcpy(&value, buffer, sizeof(value));
     return buffer + sizeof(value);
 }
@@ -39,16 +39,17 @@ static const byte* read_and_forward(const byte* buffer, const byte* end, T& valu
 template <class T, size_t size>
 static const byte* read_and_forward(const byte* buffer, const byte* end, PODArray<T, size>& value)
 {
-    dir_check(buffer + size <= end);
-    memcpy(value.data(), buffer, size);
-    return buffer + size;
+    constexpr size_t byte_size = sizeof(T) * size;
+    dir_check(buffer <= end && static_cast<size_t>(end - buffer) >= byte_size);
+    memcpy(value.data(), buffer, byte_size);
+    return buffer + byte_size;
 }
 
 template <class T>
 static byte* write_and_forward(const T& value, byte* buffer, const byte* end)
 {
     static_assert(std::is_trivially_copyable<T>::value, "value must be trivially copyable");
-    dir_check(buffer + sizeof(value) <= end);
+    dir_check(buffer <= end && static_cast<size_t>(end - buffer) >= sizeof(value));
     memcpy(buffer, &value, sizeof(value));
     return buffer + sizeof(value);
 }
@@ -56,15 +57,16 @@ static byte* write_and_forward(const T& value, byte* buffer, const byte* end)
 template <class T, size_t size>
 static byte* write_and_forward(const PODArray<T, size>& value, byte* buffer, const byte* end)
 {
-    dir_check(buffer + size <= end);
-    memcpy(buffer, value.data(), sizeof(value));
-    return buffer + size;
+    constexpr size_t byte_size = sizeof(T) * size;
+    dir_check(buffer <= end && static_cast<size_t>(end - buffer) >= byte_size);
+    memcpy(buffer, value.data(), byte_size);
+    return buffer + byte_size;
 }
 
 template <class T>
 static T read_little_endian_and_forward(const byte** buffer, const byte* end)
 {
-    dir_check(*buffer + sizeof(T) <= end);
+    dir_check(*buffer <= end && static_cast<size_t>(end - *buffer) >= sizeof(T));
     auto v = from_little_endian<T>(*buffer);
     *buffer += sizeof(T);
     return v;
@@ -73,7 +75,7 @@ static T read_little_endian_and_forward(const byte** buffer, const byte* end)
 template <class T>
 static byte* write_little_endian_and_forward(const T& value, byte* buffer, const byte* end)
 {
-    dir_check(buffer + sizeof(T) <= end);
+    dir_check(buffer <= end && static_cast<size_t>(end - buffer) >= sizeof(T));
     to_little_endian(value, buffer);
     return buffer + sizeof(T);
 }
