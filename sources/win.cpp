@@ -1276,7 +1276,7 @@ void OSService::read_password_with_confirmation(const char* prompt,
     CryptoPP::AlignedSecByteBlock another;
     read_password_no_confirmation("Again: ", &another);
     if (output->size() != another.size()
-        || memcmp(output->data(), another.data(), another.size()) != 0)
+        || (another.size() > 0 && memcmp(output->data(), another.data(), another.size()) != 0))
         throw_runtime_error("Password mismatch!");
 }
 
