@@ -155,16 +155,20 @@ std::ostream& operator<<(std::ostream& os, const BacktickEscapedString& value)
         {
             os << "`t";
         }
-        else if (std::isprint(ch))
-        {
-            os << ch;
-        }
         else
         {
-            os << "`x" << std::hex << std::setw(2) << std::setfill('0');
-            os << static_cast<unsigned>(ch);
-            os << std::dec;
-            os << std::setfill(' ');
+            const auto uch = static_cast<unsigned char>(ch);
+            if (std::isprint(uch))
+            {
+                os << ch;
+            }
+            else
+            {
+                os << "`x" << std::hex << std::setw(2) << std::setfill('0');
+                os << static_cast<unsigned>(uch);
+                os << std::dec;
+                os << std::setfill(' ');
+            }
         }
     }
     return os;
