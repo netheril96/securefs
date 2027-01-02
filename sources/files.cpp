@@ -433,6 +433,9 @@ void FileBase::setxattr(const char* name, const char* value, size_t size, int fl
 
 void FileBase::removexattr(const char* name)
 {
+    if (!name)
+        throwVFSException(EFAULT);
+
     std::string wrapped_name
         = generic_xattr::encrypt_xattr_name(m_xattr_name_cryptor.value(), name);
 

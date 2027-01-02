@@ -794,7 +794,8 @@ namespace
             std::sort(names.begin(), names.end());
             CHECK(names == std::vector<std::string>{"user.bin", "user.empty"});
 
-            // Remove user.empty
+            // Remove user.empty (and reject null xattr name)
+            CHECK_VFS_ERROR(file->removexattr(nullptr), EFAULT);
             file->removexattr("user.empty");
             CHECK_VFS_ERROR(file->getxattr("user.empty", nullptr, 0), ENOENT);
             file->flush();

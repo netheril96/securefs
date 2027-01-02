@@ -839,6 +839,7 @@ TEST_CASE("myutils bit/hash/key helpers")
         warn_if_key_not_random(ones_key, __FILE__, __LINE__);
         warn_if_key_not_random(random_key, __FILE__, __LINE__);
         warn_if_key_not_random(zero_key.data(), zero_key.size(), __FILE__, __LINE__);
+        warn_if_key_not_random(nullptr, 0, __FILE__, __LINE__);
     }
 
     SUBCASE("PODArray automatic alignment without tail padding")

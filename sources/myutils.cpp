@@ -190,6 +190,8 @@ size_t popcount(const byte* data, size_t size) noexcept
 
 void warn_if_key_not_random(const byte* key, size_t size, const char* file, int line) noexcept
 {
+    if (size == 0)
+        return;
     size_t pp = popcount(key, size);
     if (pp <= size || pp >= 7 * size)
     {
